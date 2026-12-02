@@ -411,10 +411,17 @@ class CI(unittest.TestCase):
         self.assertIn("2 of 3", text)
         self.assertIn("fmt: cancelled (rerun it)", text)
 
-    def test_stage_from_draft(self):
-        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(draft=1)])), "ci")
-        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr()])), "codex")
-        # the agent's report wins when it is further along
+    def test_stage_from_pr_checks(self):
+        # ready PR with pending/failing/missing checks stays in ci
+        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(checks="pending")])), "ci")
+        self.assertEqual(gj.stage_of(effort(stage="ci", stage_at=0, prs=[pr(checks="fail")])), "ci")
+        self.assertEqual(gj.stage_of(effort(stage="ci", stage_at=0, prs=[pr(checks="")])), "ci")
+        # draft PR stays in ci even when checks pass
+        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(draft=1, checks="pass")])), "ci")
+        # ready PR with green checks advances to codex
+        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(checks="pass")])), "codex")
+        # the agent's report wins when it is further along, even while checks re-run
+        self.assertEqual(gj.stage_of(effort(stage="codex", stage_at=0, prs=[pr(checks="pending")])), "codex")
         self.assertEqual(gj.stage_of(effort(stage="final", stage_at=0, prs=[pr()])), "final")
 
     def test_wait(self):
