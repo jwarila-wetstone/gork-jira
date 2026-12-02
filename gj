@@ -465,11 +465,11 @@ def stage_of(e):
         if STAGES.index(x) > rank:
             s, rank = x, STAGES.index(x)
     open_prs = [p for p in e["prs"] if p["state"] in ("OPEN", "")]
-    # a draft is still getting CI green; Codex reviews once it is marked ready
-    if any(p["state"] == "MERGED" or (p["state"] in ("OPEN", "") and not p["draft"]) for p in e["prs"]):
-        reach("codex")
-    elif any(p["state"] in ("OPEN", "") for p in e["prs"]):
+    # an open PR starts in ci; once CI passes on a ready PR, Codex is next
+    if open_prs or any(p["state"] == "MERGED" for p in e["prs"]):
         reach("ci")
+    if open_prs and all(p["checks"] == "pass" and not p["draft"] for p in open_prs):
+        reach("codex")
     if open_prs and all(p["review"] == "APPROVED" for p in open_prs):
         reach("merge")
     if e["prs"] and not open_prs and any(p["state"] == "MERGED" for p in e["prs"]):
@@ -2255,8 +2255,8 @@ For building work, do this without being asked:
    | `plan` | Ask the questions whose answers change the design. Then propose a plan: the change, its risks, and **how you will verify it** (which tests, E2E run, or environment rehearsal). Keep it to a few lines for a small change. Stop and wait. | The user approves it. If the request already settles the approach, say so and go on. |
    | `build` | Implement the plan. | It is built. |
    | `verify` | Run the verification the plan named, in the most realistic environment it calls for. | It passes: `gj stage review --note "<what you ran, where, and the result>"`. If it fails, go back to `build`. |
-   | `review` | Review your own diff once (`/code-review` in Claude Code) and fix what is real. One pass. | Open the PR **as a draft** (`gh pr create --draft`; Codex doesn't review drafts), run `gj pr <url>`, then `gj stage ci`. |
-   | `ci` | Drive the required checks to green: the CI loop below. | It is green: `gh pr ready` (this starts Codex's review), then `gj stage codex`. |
+   | `review` | Review your own diff once (`/code-review` in Claude Code) and fix what is real. One pass. | Open the PR ready for review (`gh pr create`, not `--draft`, so Codex runs while CI does), run `gj pr <url>`, then `gj stage ci`. |
+   | `ci` | Drive the required checks to green: the CI loop below. | It is green: `gj stage codex`. |
    | `codex` | The Codex review loop below. | `gj stage final` |
    | `final` | The CI loop again, on the commits the review added. If nothing was pushed since CI went green, there is nothing to do. | It is green: `gj stage human`, and summarize what is still open for the human reviewer. |
    | `human` | Watch the PR until it merges: the merge watch below. | It merges: tell the user. gj closes the effort. |
@@ -2274,12 +2274,13 @@ For building work, do this without being asked:
      if it fails again, tell the user.
    - Stop after 3 pushes that don't turn CI green: `gj status blocked --note "<which check, and why>"`.
 4. **Codex review loop.** Drive it yourself; don't wait for the user to tell you a review is in.
-   Codex reviews the PR on GitHub when it is marked ready. Each round:
-   - Wait for the review with `gj codex-wait`. It watches GitHub without using tokens and prints the
-     review when it lands: the round, and each finding with its file and line. In Claude Code, run it
-     as a background command (`run_in_background`); you are woken when it finishes, so end your turn
-     meanwhile. Elsewhere, run it in the foreground with a 45-minute command timeout.
-     Never write your own sleep or polling loop.
+   Codex starts reviewing automatically when the PR opens, so it usually finishes during `ci`. Each round:
+   - Wait for the review with `gj codex-wait` — or `gj codex-wait --request` if you pushed commits during
+     `ci` so Codex reviews the latest head. It watches GitHub without using tokens and prints the review
+     when it lands (or right away if it already landed): the round, and each finding with its file and
+     line. In Claude Code, run it as a background command (`run_in_background`); you are woken when it
+     finishes, so end your turn meanwhile. Elsewhere, run it in the foreground with a 45-minute command
+     timeout. Never write your own sleep or polling loop.
    - If it reports no major issues, the loop is done.
    - Otherwise fix the real findings and re-run the verification the fix touches. Reply on the thread to
      any finding you disagree with, saying why. Push, then run `gj codex-wait --request`: it comments

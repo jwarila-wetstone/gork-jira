@@ -106,9 +106,10 @@ gj scan [--force]                    # read transcripts now (--force: even sessi
 
 Commands with no `--id` act on the effort registered by the calling agent session.
 
-Stages are plan › build › verify › review › ci › codex › final › human › merge. A PR opens as
-a draft so CI goes green (`ci`) before Codex reviews it, and CI goes green again after the review
-(`final`). In `human` the agent runs `gj merge-wait` in the background. It polls GitHub
+Stages are plan › build › verify › review › ci › codex › final › human › merge. A PR opens ready
+for review so Codex runs while CI goes green (`ci`), then `codex` handles any findings and CI
+goes green again after review commits (`final`). In `human` the agent runs `gj merge-wait` in
+the background. It polls GitHub
 without using tokens for up to 3 days and wakes the agent only for the merge, for feedback from
 someone other than the PR's author, for a merge conflict, or for a failing required check.
 Approval alone keeps it waiting, and the board doesn't count the watch as the agent working.
