@@ -27,7 +27,7 @@ from pathlib import Path
 HOME = Path.home()
 DB_PATH = Path(os.environ.get("GJ_DB", HOME / ".local/share/gj/gj.db"))
 STALE_DAYS = float(os.environ.get("GJ_STALE_DAYS", "3"))
-AGENTS = ("claude", "codex", "grok")
+AGENTS = ("claude", "codex", "grok", "gemini")
 STATUSES = ("active", "review", "blocked", "done", "dropped")
 OPEN_STATUSES = ("active", "review", "blocked")
 # The path every effort follows. Agents report plan..review with `gj stage`;
@@ -118,24 +118,36 @@ CREATE TABLE IF NOT EXISTS scans (      -- transcripts already read, by their mt
 
 # ---------------------------------------------------------------- storage
 
+_db_init_lock = threading.Lock()
+_db_initialized = set()
+
+
 def db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 10000")
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.executescript(SCHEMA)
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
-    if "auto_merge" not in cols:
-        conn.execute("ALTER TABLE prs ADD COLUMN auto_merge TEXT NOT NULL DEFAULT ''")
-    conn.execute("UPDATE efforts SET stage = 'ci' WHERE stage = 'pr'")   # pr became ci
-    if "closed_at" not in cols:
-        conn.execute("ALTER TABLE prs ADD COLUMN closed_at REAL NOT NULL DEFAULT 0")
-    ecols = {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
-    if "stage" not in ecols:
-        conn.execute("ALTER TABLE efforts ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
-    if "stage_at" not in ecols:
-        conn.execute("ALTER TABLE efforts ADD COLUMN stage_at REAL NOT NULL DEFAULT 0")
+    key = (str(DB_PATH), DB_PATH.stat().st_ino)
+    if key not in _db_initialized:
+        with _db_init_lock:
+            if key not in _db_initialized:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.executescript(SCHEMA)
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
+                if "auto_merge" not in cols:
+                    conn.execute("ALTER TABLE prs ADD COLUMN auto_merge TEXT NOT NULL DEFAULT ''")
+                if "closed_at" not in cols:
+                    conn.execute("ALTER TABLE prs ADD COLUMN closed_at REAL NOT NULL DEFAULT 0")
+                ecols = {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
+                if "stage" not in ecols:
+                    conn.execute("ALTER TABLE efforts ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
+                if "stage_at" not in ecols:
+                    conn.execute("ALTER TABLE efforts ADD COLUMN stage_at REAL NOT NULL DEFAULT 0")
+                if conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone():
+                    conn.execute("UPDATE efforts SET stage = 'ci' WHERE stage = 'pr'")   # pr became ci
+                conn.commit()
+                _db_initialized.add(key)
     return conn
 
 
@@ -185,13 +197,21 @@ def ancestors():
     return chain
 
 
+def antigravity_dir():
+    return Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (HOME / ".gemini/antigravity"))
+
+
 def detect_agent():
     """Which agent is running us, and its pid. Env vars win over the process tree."""
     if os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDECODE"):
         return "claude", int(os.environ.get("CLAUDE_PID") or 0)
     if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID"):
         return "codex", 0
+    if os.environ.get("ANTIGRAVITY_AGENT") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "gemini", 0
     for pid, comm in ancestors():
+        if "antigravity" in comm.lower():
+            return "gemini", pid
         for a in AGENTS:
             if comm == a or comm.startswith(a + "-") or comm.startswith(a + "."):
                 return a, pid
@@ -244,8 +264,19 @@ def grok_session(cwd, pid):
     return same_dir[0]["session_id"] if same_dir else ""
 
 
+def gemini_session(cwd, pid):
+    sid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    if sid:
+        return sid
+    brain = antigravity_dir() / "brain"
+    files = sorted(brain.glob("*/.system_generated/logs/transcript.jsonl"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[0].parents[2].name if files else ""
+
+
 def detect_session(agent, cwd, pid):
-    fn = {"claude": claude_session, "codex": codex_session, "grok": grok_session}.get(agent)
+    fn = {"claude": claude_session, "codex": codex_session, "grok": grok_session,
+          "gemini": gemini_session}.get(agent)
     return fn(cwd, pid) if fn else ""
 
 
@@ -280,6 +311,17 @@ def first_user_prompt(agent, session_id, cwd):
                     q = re.search(r"<user_query>(.*?)</user_query>", text, re.S)
                     if q:
                         return q.group(1).strip()
+        elif agent == "gemini":
+            p = antigravity_dir() / "brain" / session_id / ".system_generated/logs/transcript.jsonl"
+            with open(p) as f:
+                for line in f:
+                    m = json.loads(line)
+                    if m.get("type") == "USER_INPUT":
+                        raw = m.get("content") or ""
+                        q = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, re.S)
+                        text = (q.group(1) if q else raw).strip()
+                        if text:
+                            return text
     except (OSError, ValueError, sqlite3.Error):
         pass
     return ""
@@ -301,6 +343,8 @@ def resume_cmd(e):
         return cd + ("codex resume %s" % sid if sid else "codex resume --last")
     if e["agent"] == "grok":
         return cd + ("grok --resume %s" % sid if sid else "grok --continue")
+    if e["agent"] == "gemini":
+        return "conversation://%s" % e["session_id"] if e["session_id"] else cd.rstrip("& ")
     return cd.rstrip("& ") if cd else ""
 
 
@@ -740,10 +784,14 @@ def session_log(e):
             p = next((HOME / ".claude/projects").glob("*/%s.jsonl" % sid), None)
     elif e["agent"] == "codex":
         p = next((HOME / ".codex/sessions").glob("*/*/*/rollout-*%s.jsonl" % sid), None)
+        if not p:
+            p = next((HOME / ".codex/archived_sessions").glob("rollout-*%s.jsonl" % sid), None)
     elif e["agent"] == "grok":
         p = HOME / ".grok/sessions" / urllib.parse.quote(cwd, safe="") / sid / "chat_history.jsonl"
         if not p.exists():
             p = next((HOME / ".grok/sessions").glob("*/%s/chat_history.jsonl" % sid), None)
+    elif e["agent"] == "gemini":
+        p = antigravity_dir() / "brain" / sid / ".system_generated/logs/transcript.jsonl"
     if p and p.exists():
         _log_paths[key] = p
         return p
@@ -812,6 +860,35 @@ def grok_turn(entries):
     return bool(done), clip(doing)
 
 
+def gemini_turn(entries):
+    done, doing = None, ""
+    for d in reversed(entries):
+        t = d.get("type")
+        if t not in ("PLANNER_RESPONSE", "USER_INPUT", "GENERIC"):
+            continue
+        calls = d.get("tool_calls") or []
+        if done is None:
+            done = t == "PLANNER_RESPONSE" and not calls
+        if not doing and t == "PLANNER_RESPONSE":
+            if calls:
+                c = calls[-1]
+                args = c.get("args") or c.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                detail = (args.get("toolSummary") or args.get("focus") or args.get("CommandLine")
+                          or args.get("Path") or "") if isinstance(args, dict) else ""
+                name = c.get("name", "")
+                doing = "%s: %s" % (name, detail) if detail else name
+            elif (d.get("content") or "").strip():
+                doing = d["content"]
+        if done is not None and doing:
+            break
+    return bool(done), clip(doing)
+
+
 def liveness(e):
     """{'seen': ts, 'state': working|stalled|done|'' , 'doing': str} for an effort's session."""
     p = session_log(e)
@@ -827,7 +904,8 @@ def liveness(e):
                 pass
     except OSError:
         return {"seen": 0, "state": "", "doing": ""}
-    fn = {"claude": claude_turn, "codex": codex_turn, "grok": grok_turn}[e["agent"]]
+    fn = {"claude": claude_turn, "codex": codex_turn, "grok": grok_turn,
+          "gemini": gemini_turn}[e["agent"]]
     done, doing = fn(entries)
     if done:
         state = "done"
@@ -1403,25 +1481,73 @@ def claude_items(path):
     return items + list(usage.values())
 
 
+CODEX_BOILERPLATE = (
+    "# AGENTS.md", "<environment_context>", "<permissions", "<collaboration",
+    "<turn_aborted", "The following is the Codex agent history",
+)
+CODEX_ERR_RE = re.compile(
+    r"(?:^|\n)Script (?:failed|timed out)\b|Exit code:\s*-?[1-9]|"
+    r"Process exited with code\s+-?[1-9]|\"exit_code\"\s*:\s*-?[1-9]",
+    re.M,
+)
+
+
 def codex_items(path):
-    items, prev = [], {}
+    items, legacy_said, resp_said, prev = [], [], [], {}
     for d in jsonl(path):
         p = d.get("payload") or {}
-        if d.get("type") != "event_msg":
-            continue
         ts = parse_ts(d.get("timestamp"))
-        if p.get("type") == "token_count":
-            t = (p.get("info") or {}).get("total_token_usage")
-            if t:   # cumulative for the session; cached input is part of input
-                cur = _tokens(input=(t.get("input_tokens") or 0) - (t.get("cached_input_tokens") or 0),
-                              output=t.get("output_tokens"), cache_read=t.get("cached_input_tokens"),
-                              cache_write=t.get("cache_write_input_tokens"))
-                items.append((ts, "tokens", {k: max(0, v - prev.get(k, 0)) for k, v in cur.items()}))
-                prev = cur
-        elif p.get("type") == "user_message" and (p.get("message") or "").strip():
-            items.append((ts, "said", p["message"].strip()))
-        elif p.get("type") == "turn_aborted" and p.get("reason") == "interrupted":
-            items.append((ts, "interrupt", None))
+        typ = d.get("type")
+        if typ == "event_msg":
+            if p.get("type") == "token_count":
+                t = (p.get("info") or {}).get("total_token_usage")
+                if t:   # cumulative for the session; cached input is part of input
+                    cur = _tokens(input=(t.get("input_tokens") or 0) - (t.get("cached_input_tokens") or 0),
+                                  output=t.get("output_tokens"), cache_read=t.get("cached_input_tokens"),
+                                  cache_write=t.get("cache_write_input_tokens"))
+                    items.append((ts, "tokens", {k: max(0, v - prev.get(k, 0)) for k, v in cur.items()}))
+                    prev = cur
+            elif p.get("type") == "user_message" and (p.get("message") or "").strip():
+                legacy_said.append((ts, "said", p["message"].strip()))
+            elif p.get("type") == "turn_aborted" and p.get("reason") == "interrupted":
+                items.append((ts, "interrupt", None))
+        elif typ == "response_item":
+            pt = p.get("type")
+            if pt == "message" and p.get("role") == "user":
+                parts = [c.get("text", "") for c in p.get("content") or []
+                         if isinstance(c, dict) and c.get("type") in ("input_text", "text")]
+                text = "\n".join(parts).strip()
+                if text and not text.startswith(CODEX_BOILERPLATE):
+                    resp_said.append((ts, "said", text))
+            elif pt in ("function_call_output", "custom_tool_call_output"):
+                out = p.get("output")
+                if isinstance(out, list):
+                    out = "\n".join(x.get("text", "") for x in out if isinstance(x, dict))
+                if isinstance(out, str) and CODEX_ERR_RE.search(out):
+                    items.append((ts, "tool_error", None))
+    return items + (legacy_said or resp_said)
+
+
+def gemini_items(path):
+    items = []
+    for d in jsonl(path):
+        ts = parse_ts(d.get("created_at"))
+        t = d.get("type")
+        if t == "USER_INPUT":
+            raw = d.get("content") or ""
+            q = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, re.S)
+            text = (q.group(1) if q else raw).strip()
+            if text:
+                items.append((ts, "said", text))
+        elif t == "PLANNER_RESPONSE":
+            if any(d.get(k) for k in ("input_tokens", "output_tokens", "cache_read_tokens")):
+                items.append((ts, "tokens", _tokens(
+                    input=d.get("input_tokens"), output=d.get("output_tokens"),
+                    cache_read=d.get("cache_read_tokens"), cache_write=0)))
+        elif t == "GENERIC":
+            c = str(d.get("content") or "")
+            if d.get("status") == "ERROR" or ("Command exited with code " in c and "Command exited with code 0" not in c):
+                items.append((ts, "tool_error", None))
     return items
 
 
@@ -1508,7 +1634,8 @@ def scan_transcripts(conn, force=False, only=None):
             row = conn.execute("SELECT mtime FROM scans WHERE session = ?", (key,)).fetchone()
             if (row and row["mtime"] >= mt) or (not force and now() - mt < SETTLE_SECS):
                 continue
-            items = {"claude": claude_items, "codex": codex_items, "grok": grok_items}[r["agent"]](p)
+            items = {"claude": claude_items, "codex": codex_items, "grok": grok_items,
+                     "gemini": gemini_items}[r["agent"]](p)
         except Exception as ex:   # one odd transcript must not stop the rest; it is retried next pass
             print("gj: couldn't read %s: %s" % (p, ex), file=sys.stderr)
             continue
@@ -1808,7 +1935,7 @@ a.chip:hover { text-decoration:underline }
 .path span + span::before { content:"›"; margin:0 5px; color:var(--line) }
 .path .d { color:var(--mut) } .path .c { color:var(--fg); font-weight:650 }
 .ag { flex:none; width:6px; height:6px; border-radius:50%; background:var(--faint); align-self:center }
-.ag.claude { background:#d97757 } .ag.codex { background:#10a37f } .ag.grok { background:var(--fg) }
+.ag.claude { background:#d97757 } .ag.codex { background:#10a37f } .ag.grok { background:var(--fg) } .ag.gemini { background:#4285f4 }
 
 /* ---- the quiet/closed column: one line per effort ---- */
 .row { display:flex; gap:6px; align-items:baseline; padding:4px 6px; border-radius:6px; cursor:pointer; font-size:12px }
@@ -2278,19 +2405,20 @@ For building work, do this without being asked:
    - Wait for the review with `gj codex-wait` — or `gj codex-wait --request` if you pushed commits during
      `ci` so Codex reviews the latest head. It watches GitHub without using tokens and prints the review
      when it lands (or right away if it already landed): the round, and each finding with its file and
-     line. In Claude Code, run it as a background command (`run_in_background`); you are woken when it
-     finishes, so end your turn meanwhile. Elsewhere, run it in the foreground with a 45-minute command
-     timeout. Never write your own sleep or polling loop.
+     line. In Claude Code (`run_in_background`) and Antigravity (`run_command` with
+     `WaitMsBeforeAsync: 500`), run it as a background command; you are woken when it finishes, so end
+     your turn meanwhile. Elsewhere, run it in the foreground with a 45-minute command timeout. Never
+     write your own sleep or polling loop.
    - If it reports no major issues, the loop is done.
    - Otherwise fix the real findings and re-run the verification the fix touches. Reply on the thread to
      any finding you disagree with, saying why. Push, then run `gj codex-wait --request`: it comments
      `@codex review` and waits for the next round.
    - Stop after 3 rounds with findings, or sooner when nothing Codex raises is a real problem. Then run
      `gj stage final`. If `gj codex-wait` times out, tell the user and stop.
-5. **Merge watch.** Once the PR is with the human reviewer, watch it until it merges. In Claude Code,
-   run `gj merge-wait` as a background command and end your turn. It watches GitHub without using tokens
-   for up to 3 days and wakes you only when there is something to do; approval alone doesn't. Elsewhere,
-   skip it: gj follows the merge on its own.
+5. **Merge watch.** Once the PR is with the human reviewer, watch it until it merges. In Claude Code
+   and Antigravity, run `gj merge-wait` as a background command and end your turn. It watches GitHub
+   without using tokens for up to 3 days and wakes you only when there is something to do; approval
+   alone doesn't. Elsewhere, skip it: gj follows the merge on its own.
    - Merged: tell the user in one line. gj closes the effort.
    - Feedback from a reviewer, or changes requested: it prints each comment. Address what is real
      (`gj stage build`, fix, verify) and reply on each thread with what you changed or why not. Push, run
@@ -2311,6 +2439,7 @@ TARGETS = {
     "claude": HOME / ".claude/CLAUDE.md",
     "codex": HOME / ".codex/AGENTS.md",
     "grok": HOME / ".grok/AGENTS.md",
+    "gemini": HOME / ".gemini/config/GEMINI.md",
 }
 
 
