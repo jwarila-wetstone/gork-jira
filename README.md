@@ -98,7 +98,7 @@ gj sync [--all]                   gj serve [--port 7777] [--open]
 gj service install|uninstall|status [--port 7777] [--open]
 gj codex-wait [PR] [--request] [--timeout 40]   # wait for Codex's next review and print it
 gj ci-wait [PR] [--timeout 60]                 # wait for required checks; print failures and logs
-gj merge-wait [PR] [--timeout 4320]            # watch a PR until it merges; wake on feedback, conflicts, red CI
+gj merge-wait [PR] [--timeout 4320]            # watch a PR until it merges or hands off to a human
 gj summary daily|weekly [--digest]   # --digest prints Claude's input without calling it
 gj history [--id N]                  # stages, Codex/CI rounds, tokens, and pushback for an effort
 gj scan [--force]                    # read transcripts now (--force: even sessions still running)
@@ -108,12 +108,13 @@ Commands with no `--id` act on the effort registered by the calling agent sessio
 
 Stages are plan › build › verify › review › ci › codex › final › human › merge. A PR opens ready
 for review so Codex runs while CI goes green (`ci`), then `codex` handles any findings and CI
-goes green again after review commits (`final`). In `human` the agent runs `gj merge-wait` in
-the background. It polls GitHub
-without using tokens for up to 3 days and wakes the agent only for the merge, for feedback from
-someone other than the PR's author, for a merge conflict, or for a failing required check.
-Approval alone keeps it waiting, and the board doesn't count the watch as the agent working.
-`gj install` writes the full rules.
+goes green again after review commits (`final`). `gj ci-wait` treats `review-gate` `ACTION_REQUIRED`
+as human approval needed rather than a CI failure. In `human` the agent runs `gj merge-wait` in
+the background. It polls GitHub without using tokens while checks or `review-gate` are pending or
+auto-merge is enabled, wakes the agent for feedback, merge conflicts, or failing CI checks, and
+exits cleanly to hand off to the user once the PR needs human approval (`review-gate`
+`ACTION_REQUIRED` or `REVIEW_REQUIRED`) or is ready to merge with auto-merge off. The board doesn't
+count the watch as the agent working. `gj install` writes the full rules.
 
 Statuses are `active`, `review`, `blocked`, `done`, and `dropped`. Epics are free text, and
 the dashboard groups efforts by epic.
