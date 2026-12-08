@@ -551,11 +551,57 @@ def cmd_rm(args):
 
 GH_FIELDS = ("closedAt,number,title,state,isDraft,reviewDecision,mergeable,statusCheckRollup,updatedAt,"
              "autoMergeRequest")
+REVIEW_GATE_CHECK = "review-gate"
+
+
+def is_review_gate_action_required(c):
+    """True when `c` is the review-gate check waiting on human action, not a CI failure."""
+    if (c.get("name") or "") != REVIEW_GATE_CHECK:
+        return False
+    state = (c.get("state") or c.get("conclusion") or "").upper()
+    return state == "ACTION_REQUIRED"
+
+
+def latest_checks(checks):
+    """Deduplicate statusCheckRollup entries by (workflowName, name/context), keeping the newest run.
+    Concurrency-cancelled workflow runs (such as review-gate's `gate` job) stay in statusCheckRollup
+    alongside the succeeding run that superseded them."""
+    out, idx = [], {}
+    for i, c in enumerate(checks or []):
+        name = c.get("name") or c.get("context") or ""
+        if not name:
+            out.append(c)
+            continue
+        key = (c.get("workflowName") or "", name)
+        raw_ts = c.get("startedAt") or c.get("completedAt") or c.get("createdAt") or ""
+        ts = parse_ts(raw_ts) if raw_ts and not raw_ts.startswith("0001-") else 0.0
+        if ts == 0.0 and (c.get("status") or c.get("state") or "").upper() in (
+                "QUEUED", "PENDING", "WAITING", "REQUESTED", "IN_PROGRESS"):
+            ts = float("inf")
+        prev = idx.get(key)
+        if prev is None:
+            idx[key] = (len(out), ts, i)
+            out.append(c)
+        elif (ts, i) >= (prev[1], prev[2]):
+            out[prev[0]] = c
+            idx[key] = (prev[0], ts, i)
+    return out
+
+
+def pr_review_decision(d):
+    decision = d.get("reviewDecision") or ""
+    if decision:
+        return decision
+    if any(is_review_gate_action_required(c) for c in latest_checks(d.get("statusCheckRollup"))):
+        return "REVIEW_REQUIRED"
+    return ""
 
 
 def rollup(checks):
     states = set()
-    for c in checks or []:
+    for c in latest_checks(checks):
+        if is_review_gate_action_required(c):
+            continue
         s = (c.get("conclusion") or c.get("state") or c.get("status") or "").upper()
         if s in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"):
             states.add("fail")
@@ -585,7 +631,7 @@ def sync_prs(conn, urls):
         conn.execute(
             "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
             "auto_merge=?, pr_updated_at=?, closed_at=?, synced_at=? WHERE url=?",
-            (d["title"], d["state"], int(d["isDraft"]), d.get("reviewDecision") or "",
+            (d["title"], d["state"], int(d["isDraft"]), pr_review_decision(d),
              rollup(d.get("statusCheckRollup")), d.get("mergeable") or "",
              (d.get("autoMergeRequest") or {}).get("mergeMethod") or "",
              parse_ts(d.get("updatedAt")), parse_ts(d.get("closedAt")), now(), url))
@@ -1242,15 +1288,58 @@ def failed_jobs(repo, runs, gates=()):
     return real or jobs
 
 
+def review_gate_detail(repo, sha):
+    """(title, summary) of the latest review-gate check run on sha, or ('', '')."""
+    if not sha:
+        return "", ""
+    out = run(["gh", "api",
+               "repos/%s/commits/%s/check-runs?check_name=%s&filter=latest"
+               % (repo, sha, REVIEW_GATE_CHECK)], timeout=30)
+    if not out:
+        return "", ""
+    try:
+        runs = json.loads(out).get("check_runs") or []
+    except ValueError:
+        return "", ""
+    if not runs:
+        return "", ""
+    r = max(runs, key=lambda x: x.get("id") or 0)
+    o = r.get("output") or {}
+    return (o.get("title") or "").strip(), (o.get("summary") or "").strip()
+
+
+def format_review_gate(title, summary, max_lines=25):
+    lines = []
+    if title:
+        lines.append("  " + title)
+    if summary:
+        slines = summary.splitlines()
+        if len(slines) > max_lines:
+            head = max_lines // 2
+            tail = max_lines - head
+            slines = slines[:head] + ["... (%d lines omitted) ..." % (len(slines) - max_lines)] + slines[-tail:]
+        lines += [("  " + l).rstrip() for l in slines]
+    return "\n".join(lines)
+
+
 def ci_report(checks):
-    """(done, green, text) for a list of required checks."""
+    """(done, green, text) for a list of required checks.
+    `review-gate` with ACTION_REQUIRED means human approval is needed, not a CI failure."""
     if any(c["bucket"] == "pending" for c in checks):
         return False, False, ""
-    bad = [c for c in checks if c["bucket"] in ("fail", "cancel")]
+    gate = [c for c in checks if is_review_gate_action_required(c)]
+    ci = [c for c in checks if not is_review_gate_action_required(c)]
+    bad = [c for c in ci if c["bucket"] in ("fail", "cancel")]
     if not bad:
-        return True, True, "CI green: %d required check(s) passed (%s)." % (
-            len(checks), ", ".join(c["name"] for c in checks))
-    return True, False, "CI failing: %d of %d required check(s).\n" % (len(bad), len(checks)) + "\n".join(
+        if ci:
+            msg = "CI green: %d required check(s) passed (%s)." % (
+                len(ci), ", ".join(c["name"] for c in ci))
+        else:
+            msg = "CI green: no CI checks failed."
+        if gate:
+            msg += "\nreview-gate requires human action (not a CI failure)."
+        return True, True, msg
+    return True, False, "CI failing: %d of %d required check(s).\n" % (len(bad), len(ci)) + "\n".join(
         "- %s: %s %s" % (c["name"], "cancelled (rerun it)" if c["bucket"] == "cancel" else "failed", c["link"])
         for c in bad)
 
@@ -1265,25 +1354,45 @@ def cmd_ci_wait(args):
             print("gj: %s has no required checks; nothing to wait for." % url)
             return
         if checks:
-            done, green, text = ci_report(checks)
-            if done:
-                print(text)
-                waited = round((now() - start) / 60, 1)
-                if green:
-                    record(url, "ci", "green", {"minutes": waited, "checks": [c["name"] for c in checks]})
-                    return
-                runs = sorted({m.group(1) for m in (JOB_RE.search(c["link"] or "") for c in checks
-                                                    if c["bucket"] == "fail") if m})
-                gates = {c["name"] for c in checks if c["bucket"] == "fail"}
-                jobs = failed_jobs(repo, runs, gates)
-                record(url, "ci", "failed", {"minutes": waited, "jobs": [j[0] for j in jobs], "checks": [
-                    c["name"] for c in checks if c["bucket"] in ("fail", "cancel")]})
-                for name, link in jobs[:3]:
-                    print("\n--- %s (%s), end of its failed log:\n%s" % (name, link, failed_log(repo, link)))
-                if runs:
-                    print("\nIf a failure is unrelated to this change, rerun it once: "
-                          + "; ".join("gh run rerun %s --failed -R %s" % (r, repo) for r in runs))
-                sys.exit(1)
+            ci = [c for c in checks if not is_review_gate_action_required(c)]
+            # review-gate posts ACTION_REQUIRED within seconds; wait for CI checks to register
+            if ci or now() - start > 180:
+                done, green, text = ci_report(checks)
+                if done and green:
+                    raw = run(["gh", "pr", "view", url, "--json", "headRefOid,statusCheckRollup"], timeout=60)
+                    try:
+                        info = json.loads(raw) if raw else None
+                    except ValueError:
+                        info = None
+                    if not isinstance(info, dict) or rollup(info.get("statusCheckRollup")) == "pending":
+                        done = False
+                if done:
+                    print(text)
+                    waited = round((now() - start) / 60, 1)
+                    if green:
+                        gate = any(is_review_gate_action_required(c) for c in checks)
+                        if gate:
+                            sha = info.get("headRefOid") or ""
+                            detail = format_review_gate(*review_gate_detail(repo, sha))
+                            if detail:
+                                print(detail)
+                        data = {"minutes": waited, "checks": [c["name"] for c in ci]}
+                        if gate:
+                            data["review_gate"] = "action_required"
+                        record(url, "ci", "green", data)
+                        return
+                    runs = sorted({m.group(1) for m in (JOB_RE.search(c["link"] or "") for c in ci
+                                                        if c["bucket"] == "fail") if m})
+                    gates = {c["name"] for c in ci if c["bucket"] == "fail"}
+                    jobs = failed_jobs(repo, runs, gates)
+                    record(url, "ci", "failed", {"minutes": waited, "jobs": [j[0] for j in jobs], "checks": [
+                        c["name"] for c in ci if c["bucket"] in ("fail", "cancel")]})
+                    for name, link in jobs[:3]:
+                        print("\n--- %s (%s), end of its failed log:\n%s" % (name, link, failed_log(repo, link)))
+                    if runs:
+                        print("\nIf a failure is unrelated to this change, rerun it once: "
+                              + "; ".join("gh run rerun %s --failed -R %s" % (r, repo) for r in runs))
+                    sys.exit(1)
         gone = pr_gone(url)
         if gone:
             print("gj: %s is %s; nothing to wait for." % (url, gone))
@@ -1354,11 +1463,12 @@ def cmd_merge_wait(args):
     url, repo, num = effort_pr(args)
     url = "https://github.com/%s/pull/%s" % (repo, num)
     since, start, approved = feedback_since(url), now(), False
-    print("gj: watching %s until it merges (up to %d h)" % (url, args.timeout // 60), flush=True)
+    print("gj: watching %s until it merges or needs a human (up to %d h)" % (url, args.timeout // 60), flush=True)
     while True:
         polled = now()
         out = run(["gh", "pr", "view", url, "--json",
-                   "state,reviewDecision,mergeable,headRefOid,author,mergedBy,latestReviews"], timeout=60)
+                   "state,reviewDecision,mergeable,headRefOid,author,mergedBy,latestReviews,autoMergeRequest,"
+                   "statusCheckRollup"], timeout=60)
         v = json.loads(out) if out else None
         fb = v and v["state"] == "OPEN" and human_feedback(repo, num, (v.get("author") or {}).get("login"), since)
         if v and v["state"] == "MERGED":
@@ -1390,14 +1500,52 @@ def cmd_merge_wait(args):
                   " `gj merge-wait` again." % url)
             sys.exit(1)
         checks = required_checks(url) if v else None
-        if checks:
-            done, green, text = ci_report(checks)
+        if v and checks is not None:
+            done, green, text = ci_report(checks) if checks else (True, True, "")
+            if done and green and rollup(v.get("statusCheckRollup")) == "pending":
+                done = False
             if done and not green and not reported(url, "red", v["headRefOid"]):
                 record(url, "merge", "red", {"sha": v["headRefOid"]})
                 print(text + "\nRun the CI loop (`gj stage final`; `gj ci-wait` prints the logs), then"
                       " `gj stage human` and `gj merge-wait` again. If it can't go green, tell the user;"
                       " running `gj merge-wait` again won't wake you for the same failure.")
                 sys.exit(1)
+            if done and green and fb is not None:
+                auto_merge = bool(v.get("autoMergeRequest"))
+                if any(is_review_gate_action_required(c) for c in checks):
+                    title, summary = review_gate_detail(repo, v["headRefOid"])
+                    record(url, "merge", "review-gate", {"sha": v["headRefOid"], "title": title})
+                    print("%s needs human action (review-gate):" % url)
+                    detail = format_review_gate(title, summary)
+                    if detail:
+                        print(detail)
+                    if auto_merge:
+                        print("Auto-merge is enabled; GitHub will merge it once approved.")
+                    print("Tell the user and stop waiting; do not re-run `gj merge-wait`.")
+                    return
+                if not auto_merge and v.get("mergeable") != "CONFLICTING":
+                    decision = v.get("reviewDecision") or ""
+                    if decision == "REVIEW_REQUIRED":
+                        record(url, "merge", "human", {"sha": v["headRefOid"], "reason": "review_required"})
+                        print("%s needs human approval (auto-merge is off). Tell the user and stop waiting;"
+                              " do not re-run `gj merge-wait`." % url)
+                        return
+                    if decision == "CHANGES_REQUESTED":
+                        record(url, "merge", "human", {"sha": v["headRefOid"], "reason": "changes_requested"})
+                        print("%s has changes requested (auto-merge is off). Tell the user and stop waiting;"
+                              " do not re-run `gj merge-wait`." % url)
+                        return
+                    gate_note = ""
+                    if any((c.get("name") or "") == REVIEW_GATE_CHECK for c in checks):
+                        title, _ = review_gate_detail(repo, v["headRefOid"])
+                        if title:
+                            gate_note = "; review-gate: %s" % title
+                    checks_note = "all required checks passed" if checks else "no required checks"
+                    record(url, "merge", "ready", {"sha": v["headRefOid"]})
+                    print("%s is ready to merge (%s%s; auto-merge is off)."
+                          " Tell the user and stop waiting; do not re-run `gj merge-wait`."
+                          % (url, checks_note, gate_note))
+                    return
         if v and v["reviewDecision"] == "APPROVED" and not approved:
             approved = True
             by = sorted(r["author"]["login"] for r in v.get("latestReviews") or []
@@ -2386,14 +2534,15 @@ For building work, do this without being asked:
    | `ci` | Drive the required checks to green: the CI loop below. | It is green: `gj stage codex`. |
    | `codex` | The Codex review loop below. | `gj stage final` |
    | `final` | The CI loop again, on the commits the review added. If nothing was pushed since CI went green, there is nothing to do. | It is green: `gj stage human`, and summarize what is still open for the human reviewer. |
-   | `human` | Watch the PR until it merges: the merge watch below. | It merges: tell the user. gj closes the effort. |
+   | `human` | Run the merge watch below until it hands off or merges. | It merges, or `gj merge-wait` hands off to the user: report the status and stop. |
    | `merge` | Nothing. gj sets it when the PR merges. | |
 
    A long effort goes around more than once. When one PR is out and the next piece starts, report
    `gj stage plan` (or `build`) again. The effort stays open while you report work after its last PR.
 3. **CI loop.** Drive it yourself. Each attempt:
    - Wait with `gj ci-wait`. It watches the PR's required checks on the latest commit without using tokens
-     and prints each failing check with its link and the end of its failed log. Run it the way you run
+     and prints each failing check with its link and the end of its failed log (`review-gate`
+     `ACTION_REQUIRED` counts as human approval needed, not a CI failure). Run it the way you run
      `gj codex-wait` (below), with a 65-minute command timeout outside Claude Code.
    - A failure your change caused: fix it, re-run the local check that covers it, push, and wait again.
    - A failure unrelated to your change (a flaky test, an outage, a registry 429): rerun the failed jobs
@@ -2415,11 +2564,14 @@ For building work, do this without being asked:
      `@codex review` and waits for the next round.
    - Stop after 3 rounds with findings, or sooner when nothing Codex raises is a real problem. Then run
      `gj stage final`. If `gj codex-wait` times out, tell the user and stop.
-5. **Merge watch.** Once the PR is with the human reviewer, watch it until it merges. In Claude Code
-   and Antigravity, run `gj merge-wait` as a background command and end your turn. It watches GitHub
-   without using tokens for up to 3 days and wakes you only when there is something to do; approval
-   alone doesn't. Elsewhere, skip it: gj follows the merge on its own.
+5. **Merge watch.** Once the PR is with the human reviewer, run `gj merge-wait` as a background
+   command in Claude Code and Antigravity and end your turn. Elsewhere, skip it: gj follows the merge
+   on its own. It polls GitHub without using tokens while checks or `review-gate` are still pending or
+   auto-merge is enabled, and exits once the PR is waiting on a human:
    - Merged: tell the user in one line. gj closes the effort.
+   - Waiting on a human (`review-gate` action required, human review required, or ready to merge with
+     auto-merge off): `gj merge-wait` prints the `review-gate` verdict and reasons (if any) and exits.
+     Summarize what the human needs to do and stop — do not re-run `gj merge-wait`.
    - Feedback from a reviewer, or changes requested: it prints each comment. Address what is real
      (`gj stage build`, fix, verify) and reply on each thread with what you changed or why not. Push, run
      the CI loop (`gj stage final`), then `gj stage human` and `gj merge-wait` again. Don't start another
@@ -2598,7 +2750,7 @@ def main(argv=None):
     p.add_argument("--id", type=int)
     p.set_defaults(fn=cmd_ci_wait)
 
-    p = sub.add_parser("merge-wait", help="watch an approved-for-review PR until it merges")
+    p = sub.add_parser("merge-wait", help="watch a PR until it merges or needs a human")
     p.add_argument("pr", nargs="?", help="PR url (default: this effort's open PR)")
     p.add_argument("--timeout", type=int, default=3 * 24 * 60, help="minutes (default 3 days)")
     p.add_argument("--interval", type=int, default=120, help=argparse.SUPPRESS)

@@ -55,6 +55,42 @@ class Misc(unittest.TestCase):
         self.assertEqual(gj.rollup([{"conclusion": "SUCCESS"}, {"conclusion": "FAILURE"}]), "fail")
         self.assertEqual(gj.rollup([{"state": "SUCCESS"}]), "pass")
         self.assertEqual(gj.rollup([]), "")
+        gate_req = {"name": "review-gate", "conclusion": "ACTION_REQUIRED"}
+        self.assertEqual(gj.rollup([{"name": "build", "conclusion": "SUCCESS"}, gate_req]), "pass")
+        self.assertEqual(gj.rollup([gate_req]), "")
+        self.assertEqual(gj.rollup([{"name": "build", "conclusion": "SUCCESS"},
+                                    {"name": "review-gate", "status": "IN_PROGRESS"}]), "pending")
+        self.assertEqual(gj.rollup([{"name": "other-check", "conclusion": "ACTION_REQUIRED"}]), "fail")
+        # superseded cancelled run in statusCheckRollup (e.g. review-gate's concurrency-cancelled gate job)
+        self.assertEqual(gj.rollup([
+            {"workflowName": "review-gate", "name": "gate", "startedAt": "2026-12-08T18:07:40Z",
+             "conclusion": "CANCELLED"},
+            {"workflowName": "review-gate", "name": "gate", "startedAt": "2026-12-08T18:07:54Z",
+             "conclusion": "SUCCESS"},
+            gate_req,
+        ]), "pass")
+        # older success superseded by newer failure still fails
+        self.assertEqual(gj.rollup([
+            {"workflowName": "CI", "name": "build", "startedAt": "2026-12-08T18:08:00Z", "conclusion": "FAILURE"},
+            {"workflowName": "CI", "name": "build", "startedAt": "2026-12-08T18:07:00Z", "conclusion": "SUCCESS"},
+        ]), "fail")
+        # queued rerun with GraphQL zero-timestamp supersedes older failed run
+        self.assertEqual(gj.rollup([
+            {"workflowName": "CI", "name": "build", "startedAt": "2026-12-08T18:07:00Z",
+             "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"workflowName": "CI", "name": "build", "startedAt": "0001-01-01T00:00:00Z",
+             "status": "QUEUED", "conclusion": ""},
+        ]), "pending")
+
+    def test_pr_review_decision(self):
+        gate_req = {"name": "review-gate", "conclusion": "ACTION_REQUIRED", "startedAt": "2026-12-08T18:00:00Z"}
+        gate_ok = {"name": "review-gate", "conclusion": "SUCCESS", "startedAt": "2026-12-08T18:05:00Z"}
+        self.assertEqual(gj.pr_review_decision({"reviewDecision": "APPROVED", "statusCheckRollup": [gate_req]}),
+                         "APPROVED")
+        self.assertEqual(gj.pr_review_decision({"reviewDecision": "", "statusCheckRollup": [gate_req]}),
+                         "REVIEW_REQUIRED")
+        self.assertEqual(gj.pr_review_decision({"reviewDecision": "", "statusCheckRollup": [gate_ok]}), "")
+        self.assertEqual(gj.pr_review_decision({"reviewDecision": "", "statusCheckRollup": [gate_req, gate_ok]}), "")
 
     def test_resume_cmds(self):
         self.assertEqual(gj.resume_cmd(effort()), "cd '/tmp/x y' && claude --resume abc")
@@ -411,7 +447,8 @@ class Codex(unittest.TestCase):
 
 class CI(unittest.TestCase):
     def test_report(self):
-        c = lambda name, bucket: {"name": name, "bucket": bucket, "state": "", "link": "https://x/actions/runs/5/job/6"}
+        c = lambda name, bucket, state="": {"name": name, "bucket": bucket, "state": state,
+                                            "link": "https://x/actions/runs/5/job/6"}
         self.assertEqual(gj.ci_report([c("lint", "pass"), c("build", "pending")])[:2], (False, False))
         done, green, text = gj.ci_report([c("lint", "pass"), c("build", "skipping")])
         self.assertEqual((done, green), (True, True))
@@ -420,6 +457,28 @@ class CI(unittest.TestCase):
         self.assertEqual((done, green), (True, False))
         self.assertIn("2 of 3", text)
         self.assertIn("fmt: cancelled (rerun it)", text)
+        # review-gate ACTION_REQUIRED is human approval needed, not a CI failure
+        gate_req = c("review-gate", "fail", "ACTION_REQUIRED")
+        done, green, text = gj.ci_report([c("lint", "pass"), gate_req])
+        self.assertEqual((done, green), (True, True))
+        self.assertIn("1 required check(s) passed (lint)", text)
+        self.assertIn("review-gate requires human action", text)
+        done, green, text = gj.ci_report([c("lint", "pass"), c("build", "fail"), gate_req])
+        self.assertEqual((done, green), (True, False))
+        self.assertIn("1 of 2", text)
+        self.assertNotIn("review-gate", text)
+        self.assertEqual(gj.ci_report([c("lint", "pass"), c("review-gate", "pending", "IN_PROGRESS")])[:2],
+                         (False, False))
+        done, green, _ = gj.ci_report([c("lint", "pass"), c("other", "fail", "ACTION_REQUIRED")])
+        self.assertEqual((done, green), (True, False))
+
+    def test_format_review_gate_trims_middle(self):
+        summary = "\n".join(["- `file_%d.py`" % i for i in range(35)] + ["", "**Requires 1 approval.**", "Why:", "- x"])
+        out = gj.format_review_gate("1 approval required", summary, max_lines=10)
+        self.assertIn("1 approval required", out)
+        self.assertIn("lines omitted", out)
+        self.assertIn("**Requires 1 approval.**", out)
+        self.assertIn("- x", out)
 
     def test_stage_from_pr_checks(self):
         # ready PR with pending/failing/missing checks stays in ci
@@ -458,6 +517,48 @@ class CI(unittest.TestCase):
         self.assertEqual(ex.exception.code, 1)
         self.assertIn("--- unit tests (https://x/actions/runs/5/job/7), end of its failed log:\nboom", out.getvalue())
         self.assertIn("gh run rerun 5 --failed -R a/b", out.getvalue())
+
+    def test_wait_review_gate_waits_for_ci_then_passes(self):
+        import io, contextlib
+        gate_req = {"name": "review-gate", "bucket": "fail", "state": "ACTION_REQUIRED", "link": "https://x"}
+        lint_ok = {"name": "code-lint-and-format", "bucket": "pass", "state": "SUCCESS", "link": ""}
+        polls = [
+            [gate_req],
+            [gate_req, lint_ok],
+            [gate_req, lint_ok, {"name": "build-and-test", "bucket": "pending", "state": "IN_PROGRESS", "link": ""}],
+            [gate_req, lint_ok, {"name": "build-and-test", "bucket": "pass", "state": "SUCCESS", "link": ""}],
+        ]
+        seen = []
+
+        def checks(url):
+            seen.append(1)
+            return polls[min(len(seen) - 1, len(polls) - 1)]
+
+        def run(cmd, **k):
+            if "check-runs" in " ".join(cmd):
+                return json.dumps({"check_runs": [{"id": 1, "output": {
+                    "title": "1 approval required, 0 counted",
+                    "summary": "**Requires 1 approval.**\n\nWhy:\n- Security path"}}]})
+            if cmd[:3] == ["gh", "pr", "view"] and "statusCheckRollup" in " ".join(cmd):
+                # On poll 2 an upstream job (validate-dockerfiles) is still running before build-and-test registers
+                rollup = ([{"name": "validate-dockerfiles", "status": "IN_PROGRESS", "conclusion": ""}]
+                          if len(seen) == 2 else
+                          [{"name": "build-and-test", "status": "COMPLETED", "conclusion": "SUCCESS"}])
+                return json.dumps({"headRefOid": "sha9", "statusCheckRollup": rollup})
+            return "OPEN"
+        real = gj.required_checks, gj.run, gj.time.sleep
+        gj.required_checks, gj.run, gj.time.sleep = checks, run, lambda s: None
+        args = type("A", (), dict(pr="https://github.com/a/b/pull/1", timeout=5, interval=0, id=None))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                gj.cmd_ci_wait(args)
+        finally:
+            gj.required_checks, gj.run, gj.time.sleep = real
+        self.assertEqual(len(seen), 4)
+        self.assertIn("2 required check(s) passed (code-lint-and-format, build-and-test)", out.getvalue())
+        self.assertIn("1 approval required, 0 counted", out.getvalue())
+        self.assertIn("- Security path", out.getvalue())
 
 
 class Summaries(unittest.TestCase):
@@ -511,10 +612,6 @@ class Summaries(unittest.TestCase):
         gj.make_summary(conn, "weekly", ask)
         self.assertEqual(len(calls), 3)
         self.assertEqual(gj.latest_summary(conn, "weekly")["text"], a["text"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class History(unittest.TestCase):
@@ -703,20 +800,31 @@ class History(unittest.TestCase):
 class MergeWait(unittest.TestCase):
     URL = "https://github.com/a/b/pull/5"
 
-    def watch(self, views, reviews=(), comments=(), checks=None):
+    def watch(self, views, reviews=(), comments=(), checks=None, gate_output=None, items_fn=None):
         import io, contextlib
         views = list(views)
+        check_seq = list(checks) if isinstance(checks, tuple) else None
         real = gj.run, gj.gh_items, gj.required_checks, gj.time.sleep
 
         def run(cmd, **k):
             if cmd[:3] == ["gh", "pr", "view"] and "--jq" not in cmd:
                 return json.dumps(views.pop(0) if len(views) > 1 else views[0])
+            if cmd[:2] == ["gh", "api"] and "check-runs" in cmd[2]:
+                out = gate_output or {"title": "1 approval required, 0 counted",
+                                      "summary": "**Requires 1 approval.**\n\nWhy:\n- Design doc change"}
+                return json.dumps({"check_runs": [{"id": 10, "output": out}]})
             return "sha1"
         gj.run = run
-        gj.gh_items = lambda p: ([{"path": "x.py", "line": 3, "body": "rename this"}] if "/reviews/2/" in p
-                                 else [] if "/reviews/" in p
-                                 else list(reviews) if p.endswith("/reviews") else list(comments))
-        gj.required_checks = lambda url: checks
+        if items_fn is not None:
+            gj.gh_items = items_fn
+        else:
+            gj.gh_items = lambda p: ([{"path": "x.py", "line": 3, "body": "rename this"}] if "/reviews/2/" in p
+                                     else [] if "/reviews/" in p
+                                     else list(reviews) if p.endswith("/reviews") else list(comments))
+        if check_seq is not None:
+            gj.required_checks = lambda url: check_seq.pop(0) if len(check_seq) > 1 else check_seq[0]
+        else:
+            gj.required_checks = lambda url: checks
         gj.time.sleep = lambda s: None
         out, code = io.StringIO(), 0
         try:
@@ -730,7 +838,7 @@ class MergeWait(unittest.TestCase):
 
     def view(self, **kw):
         v = dict(state="OPEN", reviewDecision="REVIEW_REQUIRED", mergeable="MERGEABLE", headRefOid="h1",
-                 author={"login": "me"}, mergedBy=None, latestReviews=[])
+                 author={"login": "me"}, mergedBy=None, latestReviews=[], autoMergeRequest=None)
         v.update(kw)
         return v
 
@@ -741,11 +849,14 @@ class MergeWait(unittest.TestCase):
         conn.commit()
         mine = {"user": {"login": "me", "type": "User"}, "state": "COMMENTED", "id": 1,
                 "submitted_at": "2026-11-01T00:00:00Z", "body": "replying to Codex"}
+        am = {"mergeMethod": "SQUASH"}
+        green = [{"name": "build", "bucket": "pass", "state": "SUCCESS", "link": ""}]
         code, out = self.watch([
-            self.view(),
-            self.view(reviewDecision="APPROVED", latestReviews=[{"state": "APPROVED", "author": {"login": "dana"}}]),
-            self.view(reviewDecision="APPROVED"),
-            self.view(state="MERGED", mergedBy={"login": "dana"})], reviews=[mine])
+            self.view(autoMergeRequest=am),
+            self.view(autoMergeRequest=am, reviewDecision="APPROVED",
+                      latestReviews=[{"state": "APPROVED", "author": {"login": "dana"}}]),
+            self.view(autoMergeRequest=am, reviewDecision="APPROVED"),
+            self.view(state="MERGED", mergedBy={"login": "dana"})], reviews=[mine], checks=green)
         self.assertEqual(code, 0)
         self.assertIn("approved by dana; waiting", out)
         self.assertIn("merged (by dana)", out)
@@ -771,7 +882,8 @@ class MergeWait(unittest.TestCase):
         self.assertNotIn("@codex", out)
         self.assertNotIn("sam", out)   # a bare approval is not feedback
         # the same feedback doesn't wake the agent again; a new comment does
-        code, out = self.watch([self.view(), self.view(state="MERGED")], reviews=[theirs])
+        am = {"mergeMethod": "SQUASH"}
+        code, out = self.watch([self.view(autoMergeRequest=am), self.view(state="MERGED")], reviews=[theirs])
         self.assertEqual(code, 0)
         later = {"user": {"login": "me", "type": "User"}, "created_at": "2099-11-03T00:00:00Z", "body": "also X"}
         code, out = self.watch([self.view()], reviews=[theirs], comments=[later])
@@ -788,7 +900,7 @@ class MergeWait(unittest.TestCase):
         code, out = self.watch([self.view(mergeable="CONFLICTING")])
         self.assertEqual(code, 1)
         self.assertIn("conflicts with its base branch", out)
-        red = [{"name": "build", "bucket": "fail", "link": ""}]
+        red = [{"name": "build", "bucket": "fail", "state": "FAILURE", "link": ""}]
         code, out = self.watch([self.view()], checks=red)
         self.assertEqual(code, 1)
         self.assertIn("CI failing", out)
@@ -797,3 +909,113 @@ class MergeWait(unittest.TestCase):
         self.assertEqual(code, 0)
         code, out = self.watch([self.view(state="CLOSED")])
         self.assertEqual(code, 3)
+
+    def test_review_gate_action_required_exits(self):
+        conn = gj.db()
+        eid = conn.execute("INSERT INTO efforts(title, created_at, updated_at) VALUES ('rg', 0, 0)").lastrowid
+        self.URL = "https://github.com/a/b/pull/7"
+        gj.add_pr(conn, eid, self.URL)
+        conn.commit()
+        pending = [
+            {"name": "build-and-test", "bucket": "pass", "state": "SUCCESS", "link": ""},
+            {"name": "review-gate", "bucket": "pending", "state": "IN_PROGRESS", "link": ""},
+        ]
+        gate_req = [
+            {"name": "build-and-test", "bucket": "pass", "state": "SUCCESS", "link": ""},
+            {"name": "review-gate", "bucket": "fail", "state": "ACTION_REQUIRED", "link": "https://x"},
+        ]
+        code, out = self.watch([self.view(reviewDecision=""), self.view(reviewDecision="")],
+                               checks=(pending, gate_req))
+        self.assertEqual(code, 0)
+        self.assertIn("needs human action (review-gate)", out)
+        self.assertIn("1 approval required, 0 counted", out)
+        self.assertIn("- Design doc change", out)
+        self.assertIn("do not re-run `gj merge-wait`", out)
+        kinds = [(r["kind"], r["value"]) for r in conn.execute(
+            "SELECT kind, value FROM events WHERE effort_id = ? ORDER BY id", (eid,))]
+        self.assertEqual(kinds, [("merge", "review-gate")])
+        # even with auto-merge enabled, review-gate ACTION_REQUIRED hands off to the human
+        code, out = self.watch([self.view(reviewDecision="", autoMergeRequest={"mergeMethod": "SQUASH"})],
+                               checks=gate_req)
+        self.assertEqual(code, 0)
+        self.assertIn("Auto-merge is enabled", out)
+        self.assertIn("do not re-run `gj merge-wait`", out)
+
+    def test_review_gate_waits_for_pending_ci_and_catches_failure(self):
+        self.URL = "https://github.com/a/b/pull/8"
+        gate_req = {"name": "review-gate", "bucket": "fail", "state": "ACTION_REQUIRED", "link": "https://x"}
+        lint_ok = {"name": "code-lint-and-format", "bucket": "pass", "state": "SUCCESS", "link": ""}
+        p1 = [gate_req, {"name": "build-and-test", "bucket": "pending", "state": "IN_PROGRESS", "link": ""}]
+        p2 = [gate_req, {"name": "build-and-test", "bucket": "fail", "state": "FAILURE", "link": "https://x"}]
+        code, out = self.watch([self.view(reviewDecision=""), self.view(reviewDecision="")], checks=(p1, p2))
+        self.assertEqual(code, 1)
+        self.assertIn("CI failing: 1 of 1", out)
+        self.assertNotIn("review-gate", out)
+        # upstream job still IN_PROGRESS in statusCheckRollup before build-and-test registers
+        self.URL = "https://github.com/a/b/pull/11"
+        v1 = self.view(reviewDecision="", statusCheckRollup=[
+            {"name": "validate-dockerfiles", "status": "IN_PROGRESS", "conclusion": ""},
+            {"name": "review-gate", "status": "COMPLETED", "conclusion": "ACTION_REQUIRED"},
+        ])
+        v2 = self.view(reviewDecision="", statusCheckRollup=[
+            {"name": "validate-dockerfiles", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"name": "build-and-test", "status": "COMPLETED", "conclusion": "FAILURE"},
+        ])
+        code, out = self.watch([v1, v2], checks=([gate_req, lint_ok], [gate_req, lint_ok, p2[1]]))
+        self.assertEqual(code, 1)
+        self.assertIn("CI failing: 1 of 2", out)
+
+    def test_ready_to_merge_and_review_required_without_auto_merge(self):
+        self.URL = "https://github.com/a/b/pull/9"
+        green_gate = [
+            {"name": "build-and-test", "bucket": "pass", "state": "SUCCESS", "link": ""},
+            {"name": "review-gate", "bucket": "pass", "state": "SUCCESS", "link": "https://x"},
+        ]
+        code, out = self.watch(
+            [self.view(reviewDecision="")], checks=green_gate,
+            gate_output={"title": "No human approval required", "summary": "**Requires 0 approvals.**"})
+        self.assertEqual(code, 0)
+        self.assertIn("ready to merge", out)
+        self.assertIn("review-gate: No human approval required", out)
+        self.assertIn("auto-merge is off", out)
+        # with auto-merge enabled, keep watching until merged
+        code, out = self.watch(
+            [self.view(reviewDecision="", autoMergeRequest={"mergeMethod": "SQUASH"}),
+             self.view(state="MERGED", mergedBy={"login": "me"})],
+            checks=green_gate)
+        self.assertEqual(code, 0)
+        self.assertIn("merged (by me)", out)
+        # non-review-gate repo with REVIEW_REQUIRED and auto-merge off exits for human
+        plain_green = [{"name": "build", "bucket": "pass", "state": "SUCCESS", "link": ""}]
+        code, out = self.watch([self.view(reviewDecision="REVIEW_REQUIRED")], checks=plain_green)
+        self.assertEqual(code, 0)
+        self.assertIn("needs human approval (auto-merge is off)", out)
+
+    def test_feedback_checked_before_review_gate_and_transient_error(self):
+        self.URL = "https://github.com/a/b/pull/10"
+        gate_req = [
+            {"name": "build-and-test", "bucket": "pass", "state": "SUCCESS", "link": ""},
+            {"name": "review-gate", "bucket": "fail", "state": "ACTION_REQUIRED", "link": "https://x"},
+        ]
+        comment = {"user": {"login": "dana", "type": "User"}, "created_at": "2099-01-01T00:00:00Z",
+                   "body": "please fix X"}
+        code, out = self.watch([self.view(reviewDecision="")], comments=[comment], checks=gate_req)
+        self.assertEqual(code, 1)
+        self.assertIn("please fix X", out)
+        # transient gh_items error (None) must not trigger a premature ready-to-merge exit
+        calls = []
+
+        def flaky(path):
+            calls.append(path)
+            if len(calls) <= 2:
+                return None
+            return [comment] if path.endswith("/comments") else []
+        plain_green = [{"name": "build", "bucket": "pass", "state": "SUCCESS", "link": ""}]
+        code, out = self.watch([self.view(reviewDecision=""), self.view(reviewDecision="")],
+                               checks=plain_green, items_fn=flaky)
+        self.assertEqual(code, 1)
+        self.assertIn("please fix X", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
