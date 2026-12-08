@@ -61,6 +61,7 @@ class Misc(unittest.TestCase):
         self.assertEqual(gj.resume_cmd(effort(agent="codex")), "cd '/tmp/x y' && codex resume abc")
         self.assertEqual(gj.resume_cmd(effort(agent="grok", session_id="")),
                          "cd '/tmp/x y' && grok --continue")
+        self.assertEqual(gj.resume_cmd(effort(agent="gemini")), "conversation://abc")
 
     def test_auto_close(self):
         conn = gj.db()
@@ -130,6 +131,15 @@ class Live(unittest.TestCase):
         self.assertEqual(gj.grok_turn([call]), (False, "grep"))
         self.assertEqual(gj.grok_turn([call, {"type": "assistant", "content": "Fixed."}]),
                          (True, "Fixed."))
+
+    def test_gemini_turn(self):
+        call = {"type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"toolSummary": "Run tests"}}]}
+        out = {"type": "GENERIC", "content": "Command exited with code 0."}
+        final = {"type": "PLANNER_RESPONSE", "content": "Opened PR #2889."}
+        self.assertEqual(gj.gemini_turn([call]), (False, "run_command: Run tests"))
+        self.assertEqual(gj.gemini_turn([call, out]), (False, "run_command: Run tests"))
+        self.assertEqual(gj.gemini_turn([call, out, final]), (True, "Opened PR #2889."))
 
     def test_lanes(self):
         t = time.time()
@@ -616,6 +626,78 @@ class History(unittest.TestCase):
         toks = [v for _, k, v in gj.codex_items(log) if k == "tokens"]
         self.assertEqual(toks, [{"input": 60, "output": 10, "cache_read": 40, "cache_write": 0},
                                 {"input": 100, "output": 20, "cache_read": 100, "cache_write": 0}])
+
+    def test_codex_desktop_scan(self):
+        log = Path(tempfile.mkdtemp()) / "desktop.jsonl"
+        lines = [
+            {"type": "response_item", "timestamp": "2026-11-24T10:00:00Z", "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "# AGENTS.md instructions"}]}},
+            {"type": "response_item", "timestamp": "2026-11-24T10:00:01Z", "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "fix the alert grouping"}]}},
+            {"type": "response_item", "timestamp": "2026-11-24T10:01:00Z", "payload": {
+                "type": "custom_tool_call_output",
+                "output": [{"type": "input_text", "text": "Script completed\n"},
+                           {"type": "input_text", "text": "{\"exit_code\":0}"}]}},
+            {"type": "response_item", "timestamp": "2026-11-24T10:02:00Z", "payload": {
+                "type": "custom_tool_call_output",
+                "output": [{"type": "input_text", "text": "Script completed\n"},
+                           {"type": "input_text", "text": "{\"exit_code\":1}"}]}},
+            {"type": "response_item", "timestamp": "2026-11-24T10:03:00Z", "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "stop the run, its broken"}]}},
+        ]
+        log.write_text("".join(json.dumps(l) + "\n" for l in lines))
+        items = gj.codex_items(log)
+        said = [v for _, k, v in items if k == "said"]
+        errs = [k for _, k, _ in items if k == "tool_error"]
+        self.assertEqual(said, ["fix the alert grouping", "stop the run, its broken"])
+        self.assertEqual(len(errs), 1)
+
+    def test_gemini_detect_prompt_and_scan(self):
+        app_dir = Path(tempfile.mkdtemp())
+        sid = "conv-1234"
+        log = app_dir / "brain" / sid / ".system_generated/logs/transcript.jsonl"
+        log.parent.mkdir(parents=True)
+        lines = [
+            {"type": "USER_INPUT", "created_at": "2026-11-28T10:00:00Z",
+             "content": "<USER_REQUEST>\nFix CI on 2877\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-11-28T10:00:05Z",
+             "input_tokens": 500, "cache_read_tokens": 200, "output_tokens": 80,
+             "tool_calls": [{"name": "run_command"}]},
+            {"type": "GENERIC", "created_at": "2026-11-28T10:00:10Z",
+             "status": "DONE", "content": "Command exited with code 1.\nboom"},
+            {"type": "GENERIC", "created_at": "2026-11-28T10:00:12Z",
+             "status": "DONE", "content": "Command exited with code 0.\nok"},
+            {"type": "USER_INPUT", "created_at": "2026-11-28T10:01:00Z",
+             "content": "<USER_REQUEST>nope, use gh stacked PRs</USER_REQUEST>"},
+        ]
+        log.write_text("".join(json.dumps(l) + "\n" for l in lines))
+        old_env = {k: os.environ.get(k) for k in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+                                                  "ANTIGRAVITY_APP_DATA_DIR", "CLAUDE_CODE_SESSION_ID",
+                                                  "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID")}
+        try:
+            for k in ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+                os.environ.pop(k, None)
+            os.environ["ANTIGRAVITY_AGENT"] = "1"
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = sid
+            os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(app_dir)
+            self.assertEqual(gj.detect_agent(), ("gemini", 0))
+            self.assertEqual(gj.detect_session("gemini", "/tmp", 0), sid)
+            self.assertEqual(gj.first_user_prompt("gemini", sid, "/tmp"), "Fix CI on 2877")
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        items = gj.gemini_items(log)
+        self.assertEqual([v for _, k, v in items if k == "said"],
+                         ["Fix CI on 2877", "nope, use gh stacked PRs"])
+        self.assertEqual([v for _, k, v in items if k == "tokens"],
+                         [{"input": 500, "output": 80, "cache_read": 200, "cache_write": 0}])
+        self.assertEqual(len([k for _, k, _ in items if k == "tool_error"]), 1)
 
 
 class MergeWait(unittest.TestCase):
