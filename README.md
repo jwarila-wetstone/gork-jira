@@ -85,6 +85,12 @@ both.
   The data stays in the local DB. Claude Code deletes transcripts after 30 days by default, so
   set `"cleanupPeriodDays": 365` in `~/.claude/settings.json` to keep them for digging into
   later.
+- **Shared SQLite memory for agents (`gj sql`).** Agents can run arbitrary SQL against `gj.db` to
+  store long-lived memories, task notes, metrics, FTS5 search indexes, and views across sessions,
+  and join them directly against `gj`'s own tables (`efforts`, `prs`, `events`, `usage`, `said`,
+  `summaries`, `scans`). A SQLite authorizer keeps `gj`'s core tables read-only while giving agents
+  full DDL/DML freedom on custom tables. `gj sql --schema` prints custom tables/views (with row
+  counts) alongside the read-only core schema so new sessions discover existing schemas first.
 
 ## CLI
 
@@ -102,6 +108,7 @@ gj merge-wait [PR] [--timeout 4320]            # watch a PR until it merges or h
 gj summary daily|weekly [--digest]   # --digest prints Claude's input without calling it
 gj history [--id N]                  # stages, Codex/CI rounds, tokens, and pushback for an effort
 gj scan [--force]                    # read transcripts now (--force: even sessions still running)
+gj sql [SQL|-] [-f FILE] [-p VAL] [--params JSON] [--format json|jsonl|table|csv|tsv] [--ro] [--schema] [--path]
 ```
 
 Commands with no `--id` act on the effort registered by the calling agent session.
