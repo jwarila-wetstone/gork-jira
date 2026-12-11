@@ -2369,6 +2369,17 @@ def format_sql_schema(info, as_json=False):
     return "\n".join(lines)
 
 
+def _sql_error_message(ex, readonly=False):
+    msg = str(ex)
+    if "not authorized" in msg.lower() or "authorization denied" in msg.lower():
+        if readonly:
+            return "sql error: %s (read-only mode: writes and schema changes are disabled)" % msg
+        return ("sql error: %s (core gj tables [%s] are read-only via `gj sql`; "
+                "ATTACH and restricted PRAGMAs are disallowed)"
+                % (msg, ", ".join(CORE_TABLE_ORDER)))
+    return "sql error: %s" % msg
+
+
 def cmd_sql(args):
     if args.json and args.format and args.format != "json":
         sys.exit("gj: --json conflicts with --format %s" % args.format)
@@ -2426,20 +2437,267 @@ def cmd_sql(args):
     except ValueError as ex:
         sys.exit("gj: %s" % ex)
     except sqlite3.Error as ex:
-        msg = str(ex)
-        if "not authorized" in msg.lower() or "authorization denied" in msg.lower():
-            if args.readonly:
-                sys.exit("gj: sql error: %s (read-only mode: writes and schema changes are disabled)" % msg)
-            sys.exit("gj: sql error: %s (core gj tables [%s] are read-only via `gj sql`; "
-                     "ATTACH and restricted PRAGMAs are disallowed)"
-                     % (msg, ", ".join(CORE_TABLE_ORDER)))
-        sys.exit("gj: sql error: %s" % msg)
+        sys.exit("gj: %s" % _sql_error_message(ex, readonly=args.readonly))
     finally:
         conn.close()
 
     out = format_sql_results(results, changes, last_rowid, fmt=fmt)
     if out != "":
         print(out)
+
+
+# ---------------------------------------------------------------- mcp server
+
+MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MCP_DEFAULT_VERSION = "2025-03-26"
+MCP_INSTRUCTIONS = (
+    "Shared SQLite database (gj.db) for persistent cross-session agent memory and queries. "
+    "Call `schema` before creating new tables so sessions reuse and extend shared schemas. "
+    "Core gj tables (efforts, prs, events, usage, said, summaries, scans) are read-only; "
+    "you have full DDL/DML/FTS5/views/triggers freedom on custom tables. "
+    "When linking rows to efforts(id), use plain effort_id INTEGER or ON DELETE SET NULL / ON DELETE CASCADE."
+)
+MCP_TOOLS = [
+    {
+        "name": "schema",
+        "description": (
+            "Inspect gj.db schema: lists all custom tables, virtual tables (FTS5), views, indexes, "
+            "and triggers (with row counts) alongside gj's read-only core tables "
+            "(efforts, prs, events, usage, said, summaries, scans). Call this before creating new "
+            "tables so sessions reuse and extend shared schemas."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "format": {
+                    "type": "string",
+                    "enum": ["text", "json"],
+                    "description": "Output format (default: text).",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "query",
+        "description": (
+            "Run a read-only SQL query against gj's local SQLite database (gj.db). "
+            "Reads both custom tables/views/FTS5 tables and gj's core tables "
+            "(efforts, prs, events, usage, said, summaries, scans). Writes and DDL are blocked."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Read-only SQL query to execute.",
+                },
+                "params": {
+                    "type": "string",
+                    "description": (
+                        "Optional JSON-encoded bind parameters: array [...] for positional '?' "
+                        "or object {...} for named ':name' placeholders (single statement only)."
+                    ),
+                },
+                "format": {
+                    "type": "string",
+                    "enum": list(SQL_FORMATS),
+                    "description": "Output format (default: json).",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "sql",
+        "description": (
+            "Run arbitrary SQL against gj's local SQLite database (gj.db). "
+            "Full freedom to create/alter/drop custom tables, indexes, views, triggers, and FTS5 "
+            "full-text search tables, and run multi-statement scripts. Core gj tables "
+            "(efforts, prs, events, usage, said, summaries, scans) remain read-only. "
+            "When adding a foreign key to efforts(id), use ON DELETE SET NULL or ON DELETE CASCADE."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "SQL statement or multi-statement script to execute.",
+                },
+                "params": {
+                    "type": "string",
+                    "description": (
+                        "Optional JSON-encoded bind parameters: array [...] for positional '?' "
+                        "or object {...} for named ':name' placeholders (single statement only)."
+                    ),
+                },
+                "readonly": {
+                    "type": "boolean",
+                    "description": "If true, enforce read-only execution across all tables (default: false).",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": list(SQL_FORMATS),
+                    "description": "Output format (default: json).",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+]
+MCP_TOOL_NAMES = frozenset(t["name"] for t in MCP_TOOLS)
+
+
+def mcp_call_tool(name, arguments):
+    """Execute an MCP tool call; return (text, is_error)."""
+    args = arguments or {}
+    if name == "schema":
+        fmt = args.get("format") or "text"
+        if fmt not in ("text", "json"):
+            return "invalid format: %s (expected text or json)" % fmt, True
+        conn = None
+        try:
+            conn = sql_conn(readonly=True)
+            return format_sql_schema(sql_schema(conn), as_json=(fmt == "json")), False
+        except sqlite3.Error as ex:
+            return _sql_error_message(ex, readonly=True), True
+        finally:
+            if conn is not None:
+                conn.close()
+
+    q = args.get("query")
+    if not isinstance(q, str):
+        return "query must be a string", True
+    if "readonly" in args and args["readonly"] is not None and not isinstance(args["readonly"], bool):
+        return "readonly must be a boolean", True
+    readonly = True if name == "query" else bool(args.get("readonly", False))
+    fmt = args.get("format") or "json"
+    if fmt not in SQL_FORMATS:
+        return "invalid format: %s (expected one of: %s)" % (fmt, ", ".join(SQL_FORMATS)), True
+
+    params = None
+    if "params" in args and args["params"] is not None:
+        raw_p = args["params"]
+        if isinstance(raw_p, str):
+            try:
+                parsed = json.loads(raw_p)
+            except ValueError as ex:
+                return "invalid params JSON: %s" % ex, True
+        else:
+            parsed = raw_p
+        if not isinstance(parsed, (list, dict)):
+            return "params must be a JSON array or object", True
+        params = parsed
+
+    conn = None
+    try:
+        conn = sql_conn(readonly=readonly)
+        results, changes, last_rowid = execute_sql(conn, q, params=params, readonly=readonly)
+    except ValueError as ex:
+        return str(ex), True
+    except sqlite3.Error as ex:
+        return _sql_error_message(ex, readonly=readonly), True
+    finally:
+        if conn is not None:
+            conn.close()
+    return format_sql_results(results, changes, last_rowid, fmt=fmt), False
+
+
+def mcp_handle(msg):
+    """Handle one parsed JSON-RPC 2.0 MCP message; return response dict or None for notifications."""
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    has_id = "id" in msg
+    if not has_id:
+        return None
+    req_id = msg["id"]
+    method = msg.get("method")
+    if not isinstance(method, str):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request"}}
+    params = msg.get("params")
+    if params is not None and not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
+    params = params or {}
+
+    if method == "initialize":
+        req_v = params.get("protocolVersion")
+        ver = req_v if req_v in MCP_VERSIONS else MCP_DEFAULT_VERSION
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": ver,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "gj", "version": "1.0.0"},
+                "instructions": MCP_INSTRUCTIONS,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        tool_args = params.get("arguments")
+        if not isinstance(name, str) or (tool_args is not None and not isinstance(tool_args, dict)):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
+        if name not in MCP_TOOL_NAMES:
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32602, "message": "Unknown tool: %s" % name}}
+        text, is_error = mcp_call_tool(name, tool_args)
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": text}], "isError": is_error},
+        }
+    return {"jsonrpc": "2.0", "id": req_id,
+            "error": {"code": -32601, "message": "Method not found: %s" % method}}
+
+
+def mcp_serve(inp=None, out=None):
+    """Run the newline-delimited JSON-RPC 2.0 MCP stdio loop."""
+    inp = sys.stdin if inp is None else inp
+    out = sys.stdout if out is None else out
+    try:
+        for line in inp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+            else:
+                resp = mcp_handle(msg)
+            if resp is not None:
+                out.write(json.dumps(resp, separators=(",", ":")) + "\n")
+                out.flush()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+
+
+def cmd_mcp(args):
+    mcp_serve()
 
 
 # ---------------------------------------------------------------- dashboard
@@ -3040,24 +3298,28 @@ For building work, do this without being asked:
 6. If you get stuck waiting on the user: `gj status blocked --note "<what you need>"`.
    When the work is finished without a PR: `gj status done`.
 
-### Shared SQLite memory (`gj sql`)
+### Shared SQLite memory (`gj` MCP / `gj sql`)
 
-You have persistent, arbitrary SQL storage and query access in `gj`'s local SQLite database via
-`gj sql`. Use it freely for long-lived memories, task context, findings, metrics, and complex
-cross-session queries (including during investigations or work that doesn't enter the PR flow):
+You have persistent, arbitrary SQL storage and query access in `gj`'s local SQLite database. Use it
+freely for long-lived memories, task context, findings, metrics, and complex cross-session queries
+(including during investigations or work that doesn't enter the PR flow):
 
-- **Check existing tables first:** run `gj sql --schema` before creating new tables so sessions
-  discover, reuse, and extend shared schemas instead of duplicating them.
+- **Prefer the `gj` MCP server tools (`schema`, `query`, `sql`) when available:** they talk to
+  `gj.db` directly without shell sandbox restrictions (including from read-only sessions/subagents).
+- **Check existing tables first:** call `schema` (or `gj sql --schema`) before creating new tables
+  so sessions discover, reuse, and extend shared schemas instead of duplicating them.
 - **Core tables are read-only:** `efforts`, `prs`, `events`, `usage`, `said`, `summaries`, and
-  `scans` can be queried, joined, and referenced in `VIEW`s, but cannot be modified via `gj sql`.
+  `scans` can be queried, joined, and referenced in `VIEW`s, but cannot be modified.
 - **Full freedom on custom tables:** create any tables, indexes, views, triggers, or FTS5 full-text
   search virtual tables that fit the work. When linking rows to `efforts(id)`, either store a plain
   `effort_id INTEGER` or declare `REFERENCES efforts(id) ON DELETE SET NULL` / `ON DELETE CASCADE`
   so deleting an effort never fails.
-- **Usage:** `gj sql "SQL"`, `gj sql -f script.sql`, or pipe SQL on stdin (`gj sql -`). Pass
-  arbitrary text safely with `-p <val>` (positional `?`, repeatable) or `--params '<json>'` (array
-  or object for `:name` binds). Use `--ro` for read-only queries, `--format json|jsonl|table|csv|tsv`
-  (default `json`), and `--path` to print the DB path.
+- **CLI fallback (`gj sql`):** `gj sql "SQL"`, `gj sql -f script.sql`, or pipe SQL on stdin
+  (`gj sql -`). Pass arbitrary text safely with `-p <val>` (positional `?`, repeatable) or
+  `--params '<json>'` (array or object for `:name` binds). Use `--ro` for read-only queries,
+  `--format json|jsonl|table|csv|tsv` (default `json`), and `--path` to print the DB path. Note that
+  `gj` CLI commands touch `~/.local/share/gj/gj.db` outside the workspace, so sandboxed shells may
+  require escalation.
 
 `gj` detects the agent and session on its own. If a `gj` command fails, mention it once and keep working.
 """ + MARK_END + "\n"
@@ -3068,6 +3330,125 @@ TARGETS = {
     "grok": HOME / ".grok/AGENTS.md",
     "gemini": HOME / ".gemini/config/GEMINI.md",
 }
+MCP_TARGETS = {
+    "claude": HOME / ".claude.json",
+    "codex": HOME / ".codex/config.toml",
+    "grok": HOME / ".grok/config.toml",
+    "gemini": HOME / ".gemini/config/mcp_config.json",
+}
+CODEX_RULES = HOME / ".codex/rules/gj.rules"
+CODEX_RULES_HEADER = "# gj:managed\n"
+CODEX_RULES_TEXT = CODEX_RULES_HEADER + 'prefix_rule(pattern=["gj"], decision="allow")\n'
+
+
+def _write_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(".%s.gj.tmp.%d" % (path.name, os.getpid()))
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def install_mcp(agent, uninstall, script=None, python=None):
+    """Register (or remove) `gj mcp` in the agent's MCP config file."""
+    path = MCP_TARGETS.get(agent)
+    if not path:
+        return
+    cmd = python or sys.executable
+    args_list = [str(script or Path(__file__).resolve()), "mcp"]
+    env_map = {"GJ_DB": str(DB_PATH)} if os.environ.get("GJ_DB") else None
+
+    if agent in ("claude", "gemini"):
+        if uninstall:
+            if not path.exists():
+                return
+            raw = path.read_text()
+            if not raw.strip():
+                return
+            try:
+                data = json.loads(raw)
+            except ValueError as ex:
+                print("gj: couldn't parse %s: %s" % (path, ex), file=sys.stderr)
+                return
+            servers = data.get("mcpServers") if isinstance(data, dict) else None
+            if isinstance(servers, dict) and "gj" in servers:
+                del servers["gj"]
+                _write_atomic(path, json.dumps(data, indent=2) + "\n")
+                print("gj: removed gj MCP server from %s" % path)
+            return
+        raw = path.read_text() if path.exists() else ""
+        if raw.strip():
+            try:
+                data = json.loads(raw)
+            except ValueError as ex:
+                print("gj: couldn't parse %s: %s" % (path, ex), file=sys.stderr)
+                return
+            if not isinstance(data, dict):
+                print("gj: unexpected JSON root in %s; skipping MCP install" % path, file=sys.stderr)
+                return
+        else:
+            data = {}
+        entry = {"command": cmd, "args": args_list}
+        if agent == "claude":
+            entry = {"type": "stdio", "command": cmd, "args": args_list}
+        if env_map:
+            entry["env"] = env_map
+        servers = data.setdefault("mcpServers", {})
+        if not isinstance(servers, dict):
+            print("gj: unexpected mcpServers in %s; skipping MCP install" % path, file=sys.stderr)
+            return
+        servers["gj"] = entry
+        _write_atomic(path, json.dumps(data, indent=2) + "\n")
+        print("gj: registered gj MCP server in %s" % path)
+        return
+
+    # TOML agents: codex, grok
+    text = path.read_text() if path.exists() else ""
+    if uninstall:
+        if "# gj:mcp:begin" not in text:
+            return
+        updated = re.sub(r"\n?# gj:mcp:begin\n.*?# gj:mcp:end\n?", "\n", text, flags=re.S)
+        updated = re.sub(r"\n{3,}", "\n\n", updated).strip("\n")
+        _write_atomic(path, updated + ("\n" if updated else ""))
+        print("gj: removed gj MCP server from %s" % path)
+        return
+
+    lines = [
+        "# gj:mcp:begin",
+        "[mcp_servers.gj]",
+        "command = %s" % json.dumps(cmd),
+        "args = [%s]" % ", ".join(json.dumps(a) for a in args_list),
+    ]
+    if agent == "grok":
+        lines.append("enabled = true")
+    if env_map:
+        lines.append("[mcp_servers.gj.env]")
+        for k, v in env_map.items():
+            lines.append("%s = %s" % (k, json.dumps(v)))
+    lines.append("# gj:mcp:end")
+    block = "\n".join(lines) + "\n"
+    if "# gj:mcp:begin" in text:
+        updated = re.sub(r"# gj:mcp:begin\n.*?# gj:mcp:end\n?", lambda m: block, text, flags=re.S)
+    elif re.search(r"^\s*\[mcp_servers\.gj\]", text, re.M):
+        print("gj: [mcp_servers.gj] already exists in %s; skipping MCP install" % path)
+        return
+    else:
+        updated = (text.rstrip("\n") + "\n\n" + block) if text.strip() else block
+    _write_atomic(path, updated)
+    print("gj: registered gj MCP server in %s" % path)
+
+
+def codex_rules(uninstall):
+    """Install a Codex prefix rule so escalated `gj` CLI calls auto-approve."""
+    if uninstall:
+        if CODEX_RULES.exists() and CODEX_RULES_HEADER in CODEX_RULES.read_text():
+            CODEX_RULES.unlink()
+            print("gj: removed %s" % CODEX_RULES)
+        return
+    if CODEX_RULES.exists() and CODEX_RULES_HEADER not in CODEX_RULES.read_text():
+        print("gj: %s exists and is not managed by gj; skipping" % CODEX_RULES)
+        return
+    _write_atomic(CODEX_RULES, CODEX_RULES_TEXT)
+    print("gj: installed codex rule %s" % CODEX_RULES)
 
 
 def cmd_install(args):
@@ -3082,16 +3463,18 @@ def cmd_install(args):
         if MARK_BEGIN in text:
             text = re.sub(re.escape(MARK_BEGIN) + ".*?" + re.escape(MARK_END) + "\n?",
                           lambda m: INSTRUCTIONS, text, flags=re.S)
-        elif args.uninstall:
-            continue
-        else:
+            if args.uninstall:
+                text = text.replace(INSTRUCTIONS, "").rstrip("\n") + "\n"
+            path.write_text(text)
+            print("gj: %s %s" % ("removed from" if args.uninstall else "installed in", path))
+        elif not args.uninstall:
             text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + INSTRUCTIONS
-        if args.uninstall:
-            text = text.replace(INSTRUCTIONS, "").rstrip("\n") + "\n"
-        path.write_text(text)
-        print("gj: %s %s" % ("removed from" if args.uninstall else "installed in", path))
+            path.write_text(text)
+            print("gj: installed in %s" % path)
+        install_mcp(agent, args.uninstall)
         if agent == "codex":
             codex_sandbox(args.uninstall)
+            codex_rules(args.uninstall)
 
 
 CODEX_BLOCK = '# gj:begin\n[sandbox_workspace_write]\nwritable_roots = [%s]\n# gj:end\n'
@@ -3099,18 +3482,22 @@ CODEX_BLOCK = '# gj:begin\n[sandbox_workspace_write]\nwritable_roots = [%s]\n# g
 
 def codex_sandbox(uninstall):
     """Codex's default sandbox only writes inside the workspace; let it write the gj db."""
-    cfg = HOME / ".codex/config.toml"
+    cfg = MCP_TARGETS["codex"]
     text = cfg.read_text() if cfg.exists() else ""
     block = CODEX_BLOCK % json.dumps(str(DB_PATH.parent))
     if uninstall:
-        cfg.write_text(re.sub(r"\n?# gj:begin\n.*?# gj:end\n", "", text, flags=re.S))
+        if "# gj:begin" in text:
+            updated = re.sub(r"\n?# gj:begin\n.*?# gj:end\n?", "\n", text, flags=re.S)
+            updated = re.sub(r"\n{3,}", "\n\n", updated).strip("\n")
+            _write_atomic(cfg, updated + ("\n" if updated else ""))
     elif "# gj:begin" in text:
         return
     elif "[sandbox_workspace_write]" in text:
         print("gj: add %s to [sandbox_workspace_write] writable_roots in %s"
               % (DB_PATH.parent, cfg))
     else:
-        cfg.write_text(text.rstrip("\n") + "\n\n" + block)
+        updated = (text.rstrip("\n") + "\n\n" + block) if text.strip() else block
+        _write_atomic(cfg, updated)
         print("gj: let codex sandbox write %s (%s)" % (DB_PATH.parent, cfg))
 
 
@@ -3258,6 +3645,9 @@ def main(argv=None):
     p.add_argument("--path", action="store_true", help="print the SQLite database path")
     p.set_defaults(fn=cmd_sql)
 
+    p = sub.add_parser("mcp", help="run stdio MCP server exposing schema, query, and sql tools")
+    p.set_defaults(fn=cmd_mcp)
+
     p = sub.add_parser("note", help="set the effort's note")
     p.add_argument("text", nargs="+")
     p.add_argument("--id", type=int)
@@ -3307,7 +3697,14 @@ def main(argv=None):
     p.set_defaults(fn=cmd_install)
 
     args = ap.parse_args(argv)
-    args.fn(args)
+    try:
+        args.fn(args)
+    except sqlite3.OperationalError as ex:
+        msg = str(ex).lower()
+        if "unable to open" in msg or "readonly" in msg:
+            sys.exit("gj: couldn't open %s (%s) — if running in a sandbox, "
+                     "run outside the sandbox or use the gj MCP server" % (DB_PATH, ex))
+        raise
 
 
 if __name__ == "__main__":

@@ -18,11 +18,13 @@ so the service can find `gh`. Logs go to `~/.local/share/gj/serve.log`. Use
 `gj service status` to check on it and `gj service uninstall` to remove it. To run the
 dashboard in the foreground instead, use `gj serve --open`.
 
-`gj install` adds a short marked block to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and
-`~/.grok/AGENTS.md`. For Codex it also adds the gj data directory to
-`[sandbox_workspace_write] writable_roots` in `~/.codex/config.toml`, because Codex's
-default sandbox only allows writes inside the workspace. `gj install --uninstall` removes
-both.
+`gj install` adds a short marked block to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
+`~/.grok/AGENTS.md`, and `~/.gemini/config/GEMINI.md`, and registers the `gj mcp` stdio server in
+each agent's MCP config (`~/.claude.json`, `~/.codex/config.toml`, `~/.grok/config.toml`,
+`~/.gemini/config/mcp_config.json`) so agents can query and store data in `gj.db` directly outside
+shell sandboxes. For Codex it also adds `~/.local/share/gj` to `[sandbox_workspace_write]
+writable_roots` in `~/.codex/config.toml` and installs `~/.codex/rules/gj.rules` so escalated `gj`
+CLI calls auto-approve. `gj install --uninstall` removes everything cleanly.
 
 ## How it works
 
@@ -85,12 +87,13 @@ both.
   The data stays in the local DB. Claude Code deletes transcripts after 30 days by default, so
   set `"cleanupPeriodDays": 365` in `~/.claude/settings.json` to keep them for digging into
   later.
-- **Shared SQLite memory for agents (`gj sql`).** Agents can run arbitrary SQL against `gj.db` to
-  store long-lived memories, task notes, metrics, FTS5 search indexes, and views across sessions,
-  and join them directly against `gj`'s own tables (`efforts`, `prs`, `events`, `usage`, `said`,
-  `summaries`, `scans`). A SQLite authorizer keeps `gj`'s core tables read-only while giving agents
-  full DDL/DML freedom on custom tables. `gj sql --schema` prints custom tables/views (with row
-  counts) alongside the read-only core schema so new sessions discover existing schemas first.
+- **Shared SQLite memory for agents (`gj mcp` / `gj sql`).** Agents can run arbitrary SQL against
+  `gj.db` to store long-lived memories, task notes, metrics, FTS5 search indexes, and views across
+  sessions, and join them directly against `gj`'s own tables (`efforts`, `prs`, `events`, `usage`,
+  `said`, `summaries`, `scans`). A SQLite authorizer keeps `gj`'s core tables read-only while giving
+  agents full DDL/DML freedom on custom tables. `gj mcp` exposes `schema`, `query` (read-only), and
+  `sql` over stdio MCP so sandboxed agents (including read-only subagents) don't hit filesystem
+  sandbox failures; `gj sql --schema` provides the same discovery from the CLI.
 
 ## CLI
 
@@ -109,6 +112,7 @@ gj summary daily|weekly [--digest]   # --digest prints Claude's input without ca
 gj history [--id N]                  # stages, Codex/CI rounds, tokens, and pushback for an effort
 gj scan [--force]                    # read transcripts now (--force: even sessions still running)
 gj sql [SQL|-] [-f FILE] [-p VAL] [--params JSON] [--format json|jsonl|table|csv|tsv] [--ro] [--schema] [--path]
+gj mcp                               # stdio MCP server exposing schema, query, and sql tools
 ```
 
 Commands with no `--id` act on the effort registered by the calling agent session.
