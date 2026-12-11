@@ -125,14 +125,21 @@ class Misc(unittest.TestCase):
         d = Path(tempfile.mkdtemp())
         f = d / "AGENTS.md"
         f.write_text("# mine\n")
-        gj.TARGETS["claude"] = f
-        args = type("A", (), {"agents": ["claude"], "uninstall": False})
-        gj.cmd_install(args)
-        gj.cmd_install(args)
-        self.assertEqual(f.read_text().count(gj.MARK_BEGIN), 1)
-        args.uninstall = True
-        gj.cmd_install(args)
-        self.assertEqual(f.read_text(), "# mine\n")
+        mcp = d / "claude.json"
+        prev_t, prev_m = gj.TARGETS["claude"], gj.MCP_TARGETS["claude"]
+        gj.TARGETS["claude"], gj.MCP_TARGETS["claude"] = f, mcp
+        try:
+            args = type("A", (), {"agents": ["claude"], "uninstall": False})
+            gj.cmd_install(args)
+            gj.cmd_install(args)
+            self.assertEqual(f.read_text().count(gj.MARK_BEGIN), 1)
+            self.assertIn("gj", json.loads(mcp.read_text())["mcpServers"])
+            args.uninstall = True
+            gj.cmd_install(args)
+            self.assertEqual(f.read_text(), "# mine\n")
+            self.assertNotIn("gj", json.loads(mcp.read_text())["mcpServers"])
+        finally:
+            gj.TARGETS["claude"], gj.MCP_TARGETS["claude"] = prev_t, prev_m
 
     def test_service_plist(self):
         import plistlib
@@ -1436,6 +1443,281 @@ class Sql(unittest.TestCase):
     def test_install_includes_sql_instructions(self):
         self.assertIn("gj sql --schema", gj.INSTRUCTIONS)
         self.assertIn("Shared SQLite memory", gj.INSTRUCTIONS)
+        self.assertIn("MCP server tools", gj.INSTRUCTIONS)
+
+
+class Mcp(unittest.TestCase):
+    def setUp(self):
+        self.prev_db = gj.DB_PATH
+        self.tmp = Path(tempfile.mkdtemp())
+        gj.DB_PATH = self.tmp / "mcp.db"
+        conn = gj.db()
+        t = time.time()
+        self.eid = conn.execute(
+            "INSERT INTO efforts(title, status, repo, created_at, updated_at) "
+            "VALUES ('mcp seed', 'active', 'org/repo', ?, ?)", (t, t)).lastrowid
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        gj.DB_PATH = self.prev_db
+
+    def test_protocol_handshake_and_errors(self):
+        import io
+        # initialize negotiates known version and falls back for unknown
+        r = gj.mcp_handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": {"protocolVersion": "2025-06-18"}})
+        self.assertEqual(r["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(r["result"]["serverInfo"]["name"], "gj")
+        self.assertIn("tools", r["result"]["capabilities"])
+        self.assertIn("efforts", r["result"]["instructions"])
+
+        r2 = gj.mcp_handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                            "params": {"protocolVersion": "2099-01-01"}})
+        self.assertEqual(r2["result"]["protocolVersion"], gj.MCP_DEFAULT_VERSION)
+
+        # notifications produce no response; id=0 is preserved
+        self.assertIsNone(gj.mcp_handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.assertEqual(gj.mcp_handle({"jsonrpc": "2.0", "id": 0, "method": "ping"}),
+                         {"jsonrpc": "2.0", "id": 0, "result": {}})
+
+        # tools/list exposes schema, query, sql with flat schemas (no oneOf or untyped arrays)
+        tl = gj.mcp_handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        tools = {t["name"]: t for t in tl["result"]["tools"]}
+        self.assertEqual(set(tools), {"schema", "query", "sql"})
+        self.assertTrue(tools["schema"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["query"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["sql"]["annotations"]["readOnlyHint"])
+        for t in tools.values():
+            raw = json.dumps(t["inputSchema"])
+            self.assertNotIn("oneOf", raw)
+            for prop in t["inputSchema"]["properties"].values():
+                self.assertIn(prop["type"], ("string", "boolean"))
+
+        # error codes
+        self.assertEqual(gj.mcp_handle({"jsonrpc": "2.0", "id": 4, "method": "no/such"})["error"]["code"], -32601)
+        self.assertEqual(gj.mcp_handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                                        "params": {"name": "nope", "arguments": {}}})["error"]["code"], -32602)
+        self.assertEqual(gj.mcp_handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                                        "params": {"name": "sql", "arguments": "bad"}})["error"]["code"], -32602)
+
+        # mcp_serve survives malformed JSON and keeps handling subsequent lines
+        inp = io.StringIO("not json\n\n" + json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}) + "\n")
+        out = io.StringIO()
+        gj.mcp_serve(inp, out)
+        resps = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(len(resps), 2)
+        self.assertEqual(resps[0]["error"]["code"], -32700)
+        self.assertEqual(resps[1], {"jsonrpc": "2.0", "id": 7, "result": {}})
+
+    def test_tools_end_to_end(self):
+        call = lambda name, arguments=None: gj.mcp_handle(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": name, "arguments": arguments or {}}})["result"]
+
+        # schema before custom tables
+        r = call("schema")
+        self.assertFalse(r["isError"])
+        self.assertIn("(none yet", r["content"][0]["text"])
+        self.assertIn("efforts (1 row):", r["content"][0]["text"])
+
+        # sql creates table + FTS5 + trigger + view joining efforts
+        r = call("sql", {"query": """
+            CREATE TABLE notes (
+                id INTEGER PRIMARY KEY,
+                effort_id INTEGER REFERENCES efforts(id) ON DELETE SET NULL,
+                body TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE notes_fts USING fts5(body, content='notes', content_rowid='id');
+            CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
+                INSERT INTO notes_fts(rowid, body) VALUES (new.id, new.body);
+            END;
+            CREATE VIEW effort_notes AS
+                SELECT n.id, n.body, e.title FROM notes n JOIN efforts e ON e.id = n.effort_id;
+        """})
+        self.assertFalse(r["isError"], r)
+
+        # insert with JSON-string params (array) and named dict
+        r = call("sql", {"query": "INSERT INTO notes(effort_id, body) VALUES (?, ?) RETURNING id",
+                         "params": json.dumps([self.eid, "sandbox safe memory"])})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(json.loads(r["content"][0]["text"]), [{"id": 1}])
+
+        r = call("sql", {"query": "INSERT INTO notes(effort_id, body) VALUES (:eid, :body)",
+                         "params": {"eid": self.eid, "body": "second note"}})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(json.loads(r["content"][0]["text"])["changes"], 1)
+
+        # query tool reads FTS5 + view cleanly, and blocks writes
+        r = call("query", {"query": "SELECT n.id, e.title FROM notes_fts f JOIN notes n ON n.id = f.rowid "
+                                    "JOIN effort_notes e ON e.id = n.id WHERE notes_fts MATCH 'sandbox'",
+                           "format": "table"})
+        self.assertFalse(r["isError"], r)
+        self.assertIn("mcp seed", r["content"][0]["text"])
+
+        r = call("query", {"query": "INSERT INTO notes(effort_id, body) VALUES (1, 'nope')"})
+        self.assertTrue(r["isError"])
+        self.assertIn("read-only mode", r["content"][0]["text"])
+
+        # sql tool blocks core table mutations and bad inputs cleanly (isError=True, no crash)
+        for bad in [
+            {"query": "DELETE FROM efforts"},
+            {"query": "DROP TABLE prs"},
+            {"query": "ATTACH DATABASE ':memory:' AS x"},
+            {"query": "PRAGMA writable_schema = ON"},
+            {"query": "SELECT ?", "params": "not-json"},
+            {"query": "SELECT 1", "format": "xml"},
+            {"query": "SELECT 1", "readonly": "false"},
+            {"query": "BEGIN; INSERT INTO notes VALUES (9, 1, 'x');"},
+            {"query": 123},
+        ]:
+            r = call("sql", bad)
+            self.assertTrue(r["isError"], bad)
+
+        # schema json reflects custom objects and hides shadow tables
+        r = call("schema", {"format": "json"})
+        self.assertFalse(r["isError"])
+        info = json.loads(r["content"][0]["text"])
+        names = [c["name"] for c in info["custom"]]
+        self.assertIn("notes", names)
+        self.assertIn("notes_fts", names)
+        self.assertIn("effort_notes", names)
+        self.assertNotIn("notes_fts_data", names)
+
+    def test_install_mcp_and_codex_rules_all_agents(self):
+        d = self.tmp / "home"
+        for sub in (".claude", ".codex", ".grok", ".gemini/config"):
+            (d / sub).mkdir(parents=True)
+        (d / ".claude.json").write_text(json.dumps({
+            "mcpServers": {"sites": {"type": "http", "url": "https://example.com/mcp"}}
+        }) + "\n")
+        (d / ".gemini/config/mcp_config.json").write_text("")   # empty file like fresh Antigravity
+        (d / ".codex/config.toml").write_text('model = "gpt-6"\n')
+        (d / ".grok/config.toml").write_text('[cli]\ninstaller = "internal"\n')
+
+        prev_targets = dict(gj.TARGETS)
+        prev_mcp = dict(gj.MCP_TARGETS)
+        prev_rules = gj.CODEX_RULES
+        gj.TARGETS.update({
+            "claude": d / ".claude/CLAUDE.md",
+            "codex": d / ".codex/AGENTS.md",
+            "grok": d / ".grok/AGENTS.md",
+            "gemini": d / ".gemini/config/GEMINI.md",
+        })
+        gj.MCP_TARGETS.update({
+            "claude": d / ".claude.json",
+            "codex": d / ".codex/config.toml",
+            "grok": d / ".grok/config.toml",
+            "gemini": d / ".gemini/config/mcp_config.json",
+        })
+        gj.CODEX_RULES = d / ".codex/rules/gj.rules"
+        try:
+            args = type("A", (), {"agents": [], "uninstall": False})
+            gj.cmd_install(args)
+            gj.cmd_install(args)   # idempotent
+
+            # claude preserves existing server and adds gj
+            cj = json.loads((d / ".claude.json").read_text())
+            self.assertIn("sites", cj["mcpServers"])
+            self.assertEqual(cj["mcpServers"]["gj"]["type"], "stdio")
+            self.assertEqual(cj["mcpServers"]["gj"]["args"][-1], "mcp")
+
+            # gemini handles empty mcp_config.json
+            gm = json.loads((d / ".gemini/config/mcp_config.json").read_text())
+            self.assertEqual(gm["mcpServers"]["gj"]["args"][-1], "mcp")
+
+            # codex has single sandbox block, single mcp block, and gj.rules
+            cx = (d / ".codex/config.toml").read_text()
+            self.assertEqual(cx.count("# gj:begin"), 1)
+            self.assertEqual(cx.count("# gj:mcp:begin"), 1)
+            self.assertIn("[mcp_servers.gj]", cx)
+            self.assertTrue(gj.CODEX_RULES.exists())
+            self.assertIn('prefix_rule(pattern=["gj"], decision="allow")', gj.CODEX_RULES.read_text())
+
+            # grok has single mcp block with enabled = true
+            gk = (d / ".grok/config.toml").read_text()
+            self.assertEqual(gk.count("# gj:mcp:begin"), 1)
+            self.assertIn("enabled = true", gk)
+
+            # uninstall removes everything cleanly even if AGENTS.md marker was already deleted
+            (d / ".codex/AGENTS.md").write_text("# custom\n")
+            args.uninstall = True
+            gj.cmd_install(args)
+            cj = json.loads((d / ".claude.json").read_text())
+            self.assertIn("sites", cj["mcpServers"])
+            self.assertNotIn("gj", cj["mcpServers"])
+            self.assertNotIn("gj", json.loads((d / ".gemini/config/mcp_config.json").read_text())["mcpServers"])
+            self.assertNotIn("[mcp_servers.gj]", (d / ".codex/config.toml").read_text())
+            self.assertNotIn("[sandbox_workspace_write]", (d / ".codex/config.toml").read_text())
+            self.assertFalse(gj.CODEX_RULES.exists())
+            self.assertNotIn("[mcp_servers.gj]", (d / ".grok/config.toml").read_text())
+
+            # user-managed [mcp_servers.gj] and gj.rules are never clobbered or removed
+            (d / ".codex/config.toml").write_text('[mcp_servers.gj]\ncommand = "/custom/gj"\n')
+            gj.CODEX_RULES.parent.mkdir(parents=True, exist_ok=True)
+            gj.CODEX_RULES.write_text("# mine\n")
+            args.uninstall = False
+            gj.cmd_install(args)
+            self.assertIn('command = "/custom/gj"', (d / ".codex/config.toml").read_text())
+            self.assertEqual(gj.CODEX_RULES.read_text(), "# mine\n")
+            args.uninstall = True
+            gj.cmd_install(args)
+            self.assertIn('command = "/custom/gj"', (d / ".codex/config.toml").read_text())
+            self.assertEqual(gj.CODEX_RULES.read_text(), "# mine\n")
+        finally:
+            gj.TARGETS.clear()
+            gj.TARGETS.update(prev_targets)
+            gj.MCP_TARGETS.clear()
+            gj.MCP_TARGETS.update(prev_mcp)
+            gj.CODEX_RULES = prev_rules
+
+    def test_cli_sandbox_db_error_message(self):
+        import contextlib
+        import io
+        # Point DB_PATH to a directory path so sqlite3 raises OperationalError: unable to open database file
+        bad_dir = self.tmp / "is_a_dir"
+        bad_dir.mkdir()
+        gj.DB_PATH = bad_dir
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                gj.main(["ls"])
+        self.assertIn("couldn't open", str(ctx.exception))
+        self.assertIn("MCP server", str(ctx.exception))
+
+    def test_subprocess_mcp_stdio(self):
+        import subprocess
+        import sys
+        env = dict(os.environ, GJ_DB=str(self.tmp / "sub_mcp.db"))
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "sql", "arguments": {
+                 "query": "CREATE TABLE mem (k TEXT PRIMARY KEY, v TEXT); INSERT INTO mem VALUES ('a', 'hello');"
+             }}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "query", "arguments": {"query": "SELECT * FROM mem"}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+             "params": {"name": "schema", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+             "params": {"name": "sql", "arguments": {"query": "DELETE FROM efforts"}}},
+        ]
+        payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+        p = subprocess.run([sys.executable, str(HERE / "gj"), "mcp"], input=payload,
+                           capture_output=True, text=True, env=env, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        resps = [json.loads(line) for line in p.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in resps], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(resps[0]["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(len(resps[1]["result"]["tools"]), 3)
+        self.assertFalse(resps[2]["result"]["isError"])
+        self.assertEqual(json.loads(resps[3]["result"]["content"][0]["text"]), [{"k": "a", "v": "hello"}])
+        self.assertIn("-- table mem (1 row)", resps[4]["result"]["content"][0]["text"])
+        self.assertTrue(resps[5]["result"]["isError"])
+        self.assertIn("core gj tables", resps[5]["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":
