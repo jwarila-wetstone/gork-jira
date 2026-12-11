@@ -1017,5 +1017,426 @@ class MergeWait(unittest.TestCase):
         self.assertIn("please fix X", out)
 
 
+class Sql(unittest.TestCase):
+    def setUp(self):
+        self.prev_db = gj.DB_PATH
+        self.tmp = Path(tempfile.mkdtemp())
+        gj.DB_PATH = self.tmp / "sql.db"
+        conn = gj.db()
+        t = time.time()
+        self.eid = conn.execute(
+            "INSERT INTO efforts(title, status, repo, created_at, updated_at) "
+            "VALUES ('seed effort', 'active', 'org/repo', ?, ?)", (t, t)).lastrowid
+        conn.execute(
+            "INSERT INTO said(effort_id, session, at, text, correction) "
+            "VALUES (?, 'claude:s1', ?, 'remember this deployment gotcha', 0)", (self.eid, t))
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        gj.DB_PATH = self.prev_db
+
+    def run_cli(self, argv, stdin_text=None):
+        import contextlib
+        import io
+        import sys
+        out, err = io.StringIO(), io.StringIO()
+        prev_stdin = sys.stdin
+        if stdin_text is not None:
+            sys.stdin = io.StringIO(stdin_text)
+        code = 0
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    gj.main(argv)
+                except SystemExit as ex:
+                    if isinstance(ex.code, int):
+                        code = ex.code
+                    else:
+                        code = 1
+                        err.write(str(ex.code) + "\n")
+        finally:
+            sys.stdin = prev_stdin
+        return code, out.getvalue(), err.getvalue()
+
+    def test_core_tables_match_schema(self):
+        import re
+        tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", gj.SCHEMA, re.I))
+        indexes = set(re.findall(r"CREATE INDEX IF NOT EXISTS\s+(\w+)", gj.SCHEMA, re.I))
+        self.assertEqual(tables, set(gj.CORE_TABLES))
+        self.assertEqual(indexes, set(gj.CORE_INDEXES))
+
+    def test_split_sql(self):
+        self.assertEqual(gj.split_sql("   -- comment only\n/* block */  ; ; "), [])
+        self.assertEqual(gj.split_sql("SELECT 'a;b''c;d'; SELECT \"x;y\", `z;w`, [q;r] -- end;"),
+                         ["SELECT 'a;b''c;d';", 'SELECT "x;y", `z;w`, [q;r] -- end;'])
+        script = (
+            "-- setup\n"
+            "CREATE TABLE t (id INT);\n"
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN\n"
+            "  INSERT INTO log VALUES (new.id);\n"
+            "  UPDATE meta SET n = n + 1;\n"
+            "END;\n"
+            "SELECT * FROM t; -- done\n"
+        )
+        stmts = gj.split_sql(script)
+        self.assertEqual(len(stmts), 3)
+        self.assertIn("CREATE TABLE t", stmts[0])
+        self.assertIn("CREATE TRIGGER tr", stmts[1])
+        self.assertIn("UPDATE meta", stmts[1])
+        self.assertEqual(stmts[2], "SELECT * FROM t;")
+        # trigger without trailing semicolon
+        self.assertEqual(len(gj.split_sql("CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END")), 1)
+
+    def test_arbitrary_ddl_dml_views_fts5_triggers_and_ctes(self):
+        conn = gj.sql_conn()
+        try:
+            script = """
+            CREATE TABLE memories (
+                id INTEGER PRIMARY KEY,
+                effort_id INTEGER REFERENCES efforts(id) ON DELETE SET NULL,
+                topic TEXT NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX memories_topic ON memories(topic);
+            CREATE VIEW effort_memories AS
+                SELECT m.id, m.topic, m.body, e.title AS effort_title
+                FROM memories m JOIN efforts e ON e.id = m.effort_id;
+            CREATE VIRTUAL TABLE memories_fts USING fts5(topic, body, content='memories', content_rowid='id');
+            CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, topic, body) VALUES (new.id, new.topic, new.body);
+            END;
+            INSERT INTO memories(effort_id, topic, body) VALUES (%d, 'deploy', 'canary needs 10m bake');
+            ALTER TABLE memories ADD COLUMN tags TEXT NOT NULL DEFAULT '';
+            """ % self.eid
+            results, changes, _ = gj.execute_sql(conn, script)
+            self.assertEqual(results, [])
+            self.assertGreaterEqual(changes, 1)
+
+            # query view + FTS5 + recursive CTE + temp table + RETURNING
+            res, _, _ = gj.execute_sql(conn, "SELECT topic, effort_title FROM effort_memories")
+            self.assertEqual(res[0][1], [("deploy", "seed effort")])
+
+            res, _, _ = gj.execute_sql(conn, "SELECT topic FROM memories_fts WHERE memories_fts MATCH 'canary'")
+            self.assertEqual(res[0][1], [("deploy",)])
+
+            # external-content FTS5 over read-only core table `said`
+            gj.execute_sql(conn, """
+                CREATE VIRTUAL TABLE said_fts USING fts5(text, content='said', content_rowid='rowid');
+                INSERT INTO said_fts(said_fts) VALUES ('rebuild');
+            """)
+            res, _, _ = gj.execute_sql(conn, "SELECT text FROM said_fts WHERE said_fts MATCH 'gotcha'")
+            self.assertEqual(res[0][1], [("remember this deployment gotcha",)])
+
+            res, _, _ = gj.execute_sql(
+                conn,
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 4) SELECT n FROM c")
+            self.assertEqual([r[0] for r in res[0][1]], [1, 2, 3, 4])
+
+            res, _, _ = gj.execute_sql(
+                conn, "INSERT INTO memories(effort_id, topic, body) VALUES (?, ?, ?) RETURNING id, topic",
+                params=[self.eid, "cache", "invalidate on deploy"])
+            self.assertEqual(res[0][0], ["id", "topic"])
+            self.assertEqual(res[0][1][0][1], "cache")
+
+            # explicit PRAGMA foreign_keys = OFF + BEGIN/COMMIT migration
+            gj.execute_sql(conn, """
+                PRAGMA foreign_keys = OFF;
+                BEGIN;
+                CREATE TABLE scratch (id INTEGER PRIMARY KEY, val TEXT);
+                INSERT INTO scratch VALUES (1, 'a');
+                SAVEPOINT sp1;
+                INSERT INTO scratch VALUES (2, 'b');
+                ROLLBACK TO sp1;
+                RELEASE sp1;
+                COMMIT;
+                PRAGMA foreign_keys = ON;
+            """)
+            res, _, _ = gj.execute_sql(conn, "SELECT id, val FROM scratch")
+            self.assertEqual(res[0][1], [(1, "a")])
+        finally:
+            conn.close()
+
+    def test_core_tables_protected(self):
+        import sqlite3
+        conn = gj.sql_conn()
+        try:
+            gj.execute_sql(conn, "CREATE TABLE custom_notes (id INTEGER PRIMARY KEY, body TEXT)")
+            blocked = [
+                "INSERT INTO efforts(title, created_at, updated_at) VALUES ('x', 0, 0)",
+                "INSERT OR REPLACE INTO EFFORTS(id, title, created_at, updated_at) VALUES (1, 'x', 0, 0)",
+                'UPDATE "Efforts" SET title = \'hacked\'',
+                "DELETE FROM efforts",
+                "DROP TABLE efforts",
+                "DROP TABLE IF EXISTS prs",
+                "ALTER TABLE efforts ADD COLUMN bad TEXT",
+                "ALTER TABLE prs RENAME TO prs_bad",
+                "CREATE TABLE IF NOT EXISTS events (x INT)",
+                "CREATE INDEX bad_idx ON efforts(title)",
+                "DROP INDEX efforts_session",
+                "CREATE TRIGGER bad_tr AFTER INSERT ON efforts BEGIN SELECT 1; END",
+                "CREATE TEMP TRIGGER bad_ttr AFTER INSERT ON efforts BEGIN SELECT 1; END",
+                "CREATE TEMP TABLE efforts (x INT)",
+                "CREATE TEMP VIEW summaries AS SELECT 1",
+                "CREATE VIRTUAL TABLE usage USING fts5(x)",
+                "REINDEX efforts",
+                "REINDEX efforts_session",
+                "REINDEX",
+                "ANALYZE efforts",
+                "ATTACH DATABASE ':memory:' AS other",
+                "PRAGMA writable_schema = ON",
+                "PRAGMA main.writable_schema = ON",
+                "PRAGMA journal_mode = DELETE",
+                "PRAGMA synchronous = OFF",
+                "PRAGMA schema_version = 99",
+                "PRAGMA query_only = ON",
+            ]
+            for tbl in gj.CORE_TABLES:
+                blocked.append("DELETE FROM %s" % tbl)
+            for sql in blocked:
+                with self.subTest(sql=sql):
+                    with self.assertRaises(sqlite3.Error):
+                        gj.execute_sql(conn, sql)
+
+            # trigger on custom table trying to delete from a core table fails when fired
+            gj.execute_sql(conn, "CREATE TRIGGER sneak AFTER INSERT ON custom_notes BEGIN DELETE FROM efforts; END")
+            with self.assertRaises(sqlite3.Error):
+                gj.execute_sql(conn, "INSERT INTO custom_notes VALUES (1, 'boom')")
+
+            # core tables remain intact and readable
+            res, _, _ = gj.execute_sql(conn, "SELECT id, title FROM efforts")
+            self.assertEqual(res[0][1], [(self.eid, "seed effort")])
+            res, _, _ = gj.execute_sql(conn, "PRAGMA table_info(efforts)")
+            self.assertTrue(any(r[1] == "title" for r in res[0][1]))
+        finally:
+            conn.close()
+
+    def test_readonly_mode(self):
+        import sqlite3
+        conn = gj.sql_conn()
+        gj.execute_sql(conn, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'a');")
+        conn.close()
+
+        ro = gj.sql_conn(readonly=True)
+        try:
+            for ok in [
+                "SELECT * FROM efforts",
+                "SELECT * FROM notes",
+                "WITH x AS (SELECT 1 AS n) SELECT n FROM x",
+                "EXPLAIN QUERY PLAN SELECT * FROM efforts",
+                "PRAGMA table_info(notes)",
+                "PRAGMA journal_mode",
+                "BEGIN; SELECT COUNT(*) FROM efforts; COMMIT;",
+            ]:
+                res, _, _ = gj.execute_sql(ro, ok, readonly=True)
+                self.assertTrue(len(res) >= 1)
+            for bad in [
+                "INSERT INTO notes VALUES (2, 'b')",
+                "UPDATE notes SET body = 'x'",
+                "DELETE FROM notes",
+                "CREATE TABLE extra (x INT)",
+                "DROP TABLE notes",
+                "PRAGMA query_only = OFF",
+                "PRAGMA foreign_keys = OFF",
+                "PRAGMA user_version = 7",
+            ]:
+                with self.subTest(sql=bad):
+                    with self.assertRaises(sqlite3.Error):
+                        gj.execute_sql(ro, bad, readonly=True)
+        finally:
+            ro.close()
+
+    def test_atomic_rollback_on_multi_statement_error(self):
+        import sqlite3
+        conn = gj.sql_conn()
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                gj.execute_sql(conn, """
+                    CREATE TABLE atomic_test (id INTEGER PRIMARY KEY);
+                    INSERT INTO atomic_test VALUES (1);
+                    INSERT INTO atomic_test VALUES (1);
+                """)
+            res, _, _ = gj.execute_sql(
+                conn, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'atomic_test'")
+            self.assertEqual(res[0][1], [])
+        finally:
+            conn.close()
+
+    def test_duplicate_columns_blobs_and_formats(self):
+        import base64
+        conn = gj.sql_conn()
+        try:
+            gj.execute_sql(conn, """
+                CREATE TABLE items (id INTEGER PRIMARY KEY, effort_id INTEGER, note TEXT, raw BLOB);
+                INSERT INTO items VALUES (10, %d, 'line1\nline2', X'deadbeef');
+                INSERT INTO items VALUES (11, %d, NULL, NULL);
+            """ % (self.eid, self.eid))
+            res, ch, lr = gj.execute_sql(
+                conn, "SELECT i.id, e.id, i.note, i.raw FROM items i JOIN efforts e ON e.id = i.effort_id ORDER BY i.id")
+        finally:
+            conn.close()
+
+        j = json.loads(gj.format_sql_results(res, ch, lr, "json"))
+        self.assertEqual(len(j), 2)
+        self.assertEqual(j[0]["id"], 10)
+        self.assertEqual(j[0]["id_2"], self.eid)
+        self.assertEqual(j[0]["note"], "line1\nline2")
+        self.assertEqual(base64.b64decode(j[0]["raw"]), b"\xde\xad\xbe\xef")
+        self.assertIsNone(j[1]["note"])
+
+        jl = [json.loads(line) for line in gj.format_sql_results(res, ch, lr, "jsonl").splitlines()]
+        self.assertEqual(jl, j)
+
+        tbl = gj.format_sql_results(res, ch, lr, "table")
+        self.assertIn("line1\\nline2", tbl)
+        self.assertIn("X'deadbeef'", tbl)
+        self.assertIn("NULL", tbl)
+
+        csv_out = gj.format_sql_results(res, ch, lr, "csv")
+        self.assertIn("id,id,note,raw", csv_out)
+        self.assertIn("X'deadbeef'", csv_out)
+
+        tsv_out = gj.format_sql_results(res, ch, lr, "tsv")
+        self.assertIn("id\tid\tnote\traw", tsv_out)
+
+        # empty result sets and write-only summary
+        empty = [(["id"], [])]
+        self.assertEqual(gj.format_sql_results(empty, 0, None, "json"), "[]")
+        self.assertEqual(gj.format_sql_results(empty, 0, None, "jsonl"), "")
+        self.assertIn("(0 rows)", gj.format_sql_results(empty, 0, None, "table"))
+        self.assertEqual(json.loads(gj.format_sql_results([], 3, 9, "json")),
+                         {"ok": True, "changes": 3, "last_insert_rowid": 9})
+        self.assertEqual(gj.format_sql_results([], 1, None, "table"), "ok (1 row changed)")
+        self.assertEqual(gj.format_sql_results([], 0, None, "table"), "ok")
+        self.assertEqual(gj.format_sql_results([], 2, None, "csv"), "")
+
+    def test_cli_inputs_schema_and_errors(self):
+        # --path
+        code, out, err = self.run_cli(["sql", "--path"])
+        self.assertEqual((code, out.strip()), (0, str(gj.DB_PATH)))
+
+        # --schema before custom tables
+        code, out, err = self.run_cli(["sql", "--schema"])
+        self.assertEqual(code, 0)
+        self.assertIn("(none yet", out)
+        self.assertIn("efforts (1 row):", out)
+
+        # -f script creating table, index, view, FTS5, broken view, trigger
+        sql_file = self.tmp / "init.sql"
+        sql_file.write_text("""
+            CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+            CREATE INDEX kv_v ON kv(v);
+            CREATE VIEW kv_view AS SELECT k, v FROM kv;
+            CREATE VIRTUAL TABLE kv_fts USING fts5(k, v);
+            CREATE TABLE tmp_drop (x INT);
+            CREATE VIEW broken_v AS SELECT x FROM tmp_drop;
+            DROP TABLE tmp_drop;
+            CREATE TRIGGER kv_ai AFTER INSERT ON kv BEGIN INSERT INTO kv_fts VALUES (new.k, new.v); END;
+        """)
+        code, out, err = self.run_cli(["sql", "-f", str(sql_file)])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["ok"])
+
+        # -p positional params (including '=' and quotes)
+        code, out, err = self.run_cli(
+            ["sql", "INSERT INTO kv(k, v) VALUES (?, ?)", "-p", "url", "-p", "https://x?a=1&b='2'"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["changes"], 1)
+
+        # --params named dict + stdin '-'
+        code, out, err = self.run_cli(
+            ["sql", "-", "--params", '{"k": "url"}'], stdin_text="SELECT k, v FROM kv WHERE k = :k")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [{"k": "url", "v": "https://x?a=1&b='2'"}])
+
+        # piped stdin with no positional arg
+        code, out, err = self.run_cli(["sql", "--ro", "--format", "table"], stdin_text="SELECT k FROM kv")
+        self.assertEqual(code, 0, err)
+        self.assertIn("url", out)
+
+        # --schema text and --json hide FTS5 shadow tables and handle uncountable views
+        code, out, err = self.run_cli(["sql", "--schema"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("-- table kv (1 row)", out)
+        self.assertIn("-- virtual table kv_fts (1 row)", out)
+        self.assertIn("-- view broken_v (?)", out)
+        self.assertIn("-- view kv_view (1 row)", out)
+        self.assertIn("-- index kv_v on kv", out)
+        self.assertIn("-- trigger kv_ai on kv", out)
+        self.assertNotIn("kv_fts_data", out)
+        self.assertNotIn("kv_fts_idx", out)
+
+        code, out, err = self.run_cli(["sql", "--schema", "--json"])
+        self.assertEqual(code, 0, err)
+        info = json.loads(out)
+        self.assertEqual([c["name"] for c in info["core"]], list(gj.CORE_TABLE_ORDER))
+        names = [c["name"] for c in info["custom"]]
+        self.assertIn("kv", names)
+        self.assertIn("kv_fts", names)
+        self.assertNotIn("kv_fts_data", names)
+
+        # CLI error cases
+        code, _, err = self.run_cli(["sql", "DELETE FROM efforts"])
+        self.assertEqual(code, 1)
+        self.assertIn("core gj tables", err)
+
+        code, _, err = self.run_cli(["sql", "--ro", "INSERT INTO kv VALUES ('x', 'y')"])
+        self.assertEqual(code, 1)
+        self.assertIn("read-only mode", err)
+
+        for bad_argv in [
+            ["sql", "SELECT ?", "-p", "1", "--params", "[1]"],
+            ["sql", "SELECT 1", "-f", str(sql_file)],
+            ["sql", "-", "-f", str(sql_file)],
+            ["sql", "--schema", "SELECT 1"],
+            ["sql", "--path", "SELECT 1"],
+            ["sql", "--schema", "--format", "table"],
+            ["sql", "--json", "--format", "table", "SELECT 1"],
+            ["sql", "SELECT ?; SELECT ?", "-p", "1"],
+            ["sql", "SELECT ?", "--params", "not-json"],
+            ["sql", "SELECT ?", "--params", "123"],
+            ["sql", "-f", str(self.tmp / "missing.sql")],
+            ["sql", "BEGIN; INSERT INTO kv VALUES ('uncommitted', 'v');"],
+        ]:
+            code, _, err = self.run_cli(bad_argv)
+            self.assertEqual(code, 1, bad_argv)
+        # uncommitted BEGIN must have been rolled back
+        code, out, err = self.run_cli(["sql", "SELECT k FROM kv WHERE k = 'uncommitted'"])
+        self.assertEqual((code, json.loads(out)), (0, []))
+
+    def test_rm_fk_safeguard(self):
+        conn = gj.sql_conn()
+        gj.execute_sql(conn, """
+            CREATE TABLE strict_ref (id INTEGER PRIMARY KEY, effort_id INTEGER REFERENCES efforts(id));
+            INSERT INTO strict_ref VALUES (1, %d);
+        """ % self.eid)
+        conn.close()
+
+        code, _, err = self.run_cli(["rm", str(self.eid)])
+        self.assertEqual(code, 1)
+        self.assertIn("referenced by a custom table", err)
+
+        # replace with ON DELETE SET NULL -> gj rm succeeds
+        conn = gj.sql_conn()
+        gj.execute_sql(conn, """
+            DROP TABLE strict_ref;
+            CREATE TABLE soft_ref (id INTEGER PRIMARY KEY, effort_id INTEGER REFERENCES efforts(id) ON DELETE SET NULL);
+            INSERT INTO soft_ref VALUES (1, %d);
+        """ % self.eid)
+        conn.close()
+
+        code, out, err = self.run_cli(["rm", str(self.eid)])
+        self.assertEqual(code, 0, err)
+        self.assertIn("deleted", out)
+        conn = gj.sql_conn(readonly=True)
+        res, _, _ = gj.execute_sql(conn, "SELECT effort_id FROM soft_ref", readonly=True)
+        conn.close()
+        self.assertEqual(res[0][1], [(None,)])
+
+    def test_install_includes_sql_instructions(self):
+        self.assertIn("gj sql --schema", gj.INSTRUCTIONS)
+        self.assertIn("Shared SQLite memory", gj.INSTRUCTIONS)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,7 +9,10 @@ finds PRs by branch when an agent forgot to link one). `gj serve` shows the
 dashboard, with a copyable command to jump back into each session.
 """
 import argparse
+import base64
 import concurrent.futures
+import csv
+import io
 import json
 import os
 import re
@@ -114,6 +117,10 @@ CREATE TABLE IF NOT EXISTS scans (      -- transcripts already read, by their mt
     scanned_at  REAL NOT NULL
 );
 """
+
+CORE_TABLE_ORDER = ("efforts", "prs", "events", "usage", "said", "summaries", "scans")
+CORE_TABLES = frozenset(CORE_TABLE_ORDER)
+CORE_INDEXES = frozenset({"efforts_session", "events_effort", "said_effort"})
 
 
 # ---------------------------------------------------------------- storage
@@ -542,8 +549,13 @@ def cmd_edit(args):
 
 def cmd_rm(args):
     conn = db()
-    conn.execute("DELETE FROM efforts WHERE id = ?", (args.id,))
-    conn.commit()
+    try:
+        conn.execute("DELETE FROM efforts WHERE id = ?", (args.id,))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        sys.exit("gj: can't delete #%d: referenced by a custom table "
+                 "(remove referencing rows first or define the FK with ON DELETE SET NULL/CASCADE)"
+                 % args.id)
     print("gj: #%d deleted" % args.id)
 
 
@@ -1986,6 +1998,450 @@ def cmd_summary(args):
     print(make_summary(conn, args.kind)["text"])
 
 
+# ---------------------------------------------------------------- agent sql
+
+SQL_FORMATS = ("json", "jsonl", "table", "csv", "tsv")
+SQL_RO_PRAGMAS = frozenset({
+    "collation_list", "compile_options", "data_version", "database_list",
+    "encoding", "foreign_key_check", "foreign_key_list", "foreign_keys",
+    "freelist_count", "function_list", "index_info", "index_list",
+    "index_xinfo", "integrity_check", "journal_mode", "max_page_count",
+    "module_list", "page_count", "page_size", "pragma_list", "query_only",
+    "quick_check", "schema_version", "synchronous", "table_info",
+    "table_list", "table_xinfo", "user_version",
+})
+SQL_RO_ARG_PRAGMAS = frozenset({
+    "foreign_key_check", "foreign_key_list", "index_info", "index_list",
+    "index_xinfo", "integrity_check", "quick_check", "table_info",
+    "table_list", "table_xinfo",
+})
+SQL_BLOCKED_PRAGMAS = frozenset({"writable_schema"})
+SQL_NO_WRITE_PRAGMAS = frozenset({
+    "application_id", "auto_vacuum", "cell_size_check", "encoding",
+    "ignore_check_constraints", "journal_mode", "legacy_file_format",
+    "locking_mode", "page_size", "query_only", "schema_version",
+    "synchronous", "trusted_schema",
+})
+SQL_ARG1_CORE_ACTIONS = frozenset({
+    sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_DROP_TABLE,
+    sqlite3.SQLITE_CREATE_TEMP_TABLE, sqlite3.SQLITE_DROP_TEMP_TABLE,
+    sqlite3.SQLITE_CREATE_VIEW, sqlite3.SQLITE_DROP_VIEW,
+    sqlite3.SQLITE_CREATE_TEMP_VIEW, sqlite3.SQLITE_DROP_TEMP_VIEW,
+    sqlite3.SQLITE_CREATE_VTABLE, sqlite3.SQLITE_DROP_VTABLE,
+    sqlite3.SQLITE_ANALYZE,
+})
+SQL_ARG2_CORE_ACTIONS = frozenset({
+    sqlite3.SQLITE_ALTER_TABLE,
+    sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_DROP_INDEX,
+    sqlite3.SQLITE_CREATE_TEMP_INDEX, sqlite3.SQLITE_DROP_TEMP_INDEX,
+    sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_DROP_TRIGGER,
+    sqlite3.SQLITE_CREATE_TEMP_TRIGGER, sqlite3.SQLITE_DROP_TEMP_TRIGGER,
+})
+SQL_MANUAL_TX_KEYWORDS = frozenset({
+    "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "PRAGMA",
+})
+
+
+def sql_authorizer(readonly=False):
+    """Allow arbitrary SQL on custom tables while keeping gj's core tables read-only."""
+    def auth(action, arg1, arg2, db_name, trigger):
+        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+            return sqlite3.SQLITE_DENY
+        if readonly:
+            if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ,
+                          sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
+                          sqlite3.SQLITE_TRANSACTION):
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_PRAGMA:
+                p = (arg1 or "").lower()
+                if p in SQL_RO_PRAGMAS and (arg2 is None or p in SQL_RO_ARG_PRAGMAS):
+                    return sqlite3.SQLITE_OK
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_DENY
+
+        if action == sqlite3.SQLITE_PRAGMA:
+            p = (arg1 or "").lower()
+            if p in SQL_BLOCKED_PRAGMAS:
+                return sqlite3.SQLITE_DENY
+            if arg2 is not None and p in SQL_NO_WRITE_PRAGMAS:
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        if action in SQL_ARG1_CORE_ACTIONS and (arg1 or "").lower() in CORE_TABLES:
+            return sqlite3.SQLITE_DENY
+        if action in SQL_ARG2_CORE_ACTIONS and (arg2 or "").lower() in CORE_TABLES:
+            return sqlite3.SQLITE_DENY
+        if action in (sqlite3.SQLITE_CREATE_INDEX, sqlite3.SQLITE_DROP_INDEX,
+                      sqlite3.SQLITE_CREATE_TEMP_INDEX, sqlite3.SQLITE_DROP_TEMP_INDEX):
+            if (arg1 or "").lower() in CORE_INDEXES:
+                return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_REINDEX:
+            target = (arg1 or "").lower()
+            if not target or target in CORE_TABLES or target in CORE_INDEXES:
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    return auth
+
+
+def sql_conn(readonly=False):
+    conn = db()
+    conn.isolation_level = None
+    if readonly:
+        conn.execute("PRAGMA query_only = ON")
+    conn.set_authorizer(sql_authorizer(readonly=readonly))
+    return conn
+
+
+def split_sql(sql):
+    """Split a SQL script into statements, preserving strings, comments, and triggers."""
+    stmts, buf, has_code = [], [], False
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if ch == "-" and nxt == "-":
+            end = sql.find("\n", i + 2)
+            j = n if end < 0 else end + 1
+            buf.append(sql[i:j])
+            i = j
+        elif ch == "/" and nxt == "*":
+            end = sql.find("*/", i + 2)
+            j = n if end < 0 else end + 2
+            buf.append(sql[i:j])
+            i = j
+        elif ch in ("'", '"', "`"):
+            has_code = True
+            j = i + 1
+            while j < n:
+                if sql[j] == ch:
+                    if j + 1 < n and sql[j + 1] == ch:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            buf.append(sql[i:j])
+            i = j
+        elif ch == "[":
+            has_code = True
+            end = sql.find("]", i + 1)
+            j = n if end < 0 else end + 1
+            buf.append(sql[i:j])
+            i = j
+        elif ch == ";":
+            buf.append(";")
+            i += 1
+            if not has_code:
+                buf = []
+            else:
+                chunk = "".join(buf)
+                if sqlite3.complete_statement(chunk):
+                    stmts.append(chunk.strip())
+                    buf, has_code = [], False
+        else:
+            if not ch.isspace():
+                has_code = True
+            buf.append(ch)
+            i += 1
+    if has_code:
+        stmts.append("".join(buf).strip())
+    return stmts
+
+
+def _first_sql_keyword(stmt):
+    i, n = 0, len(stmt)
+    while i < n:
+        if stmt[i].isspace():
+            i += 1
+        elif stmt[i:i + 2] == "--":
+            end = stmt.find("\n", i + 2)
+            i = n if end < 0 else end + 1
+        elif stmt[i:i + 2] == "/*":
+            end = stmt.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            break
+    m = re.match(r"[A-Za-z_]+", stmt[i:])
+    return m.group(0).upper() if m else ""
+
+
+def execute_sql(conn, sql, params=None, readonly=False):
+    """Run one or more SQL statements; return (result_sets, changes, last_insert_rowid)."""
+    stmts = split_sql(sql)
+    if not stmts:
+        return [], 0, None
+    if params is not None and len(stmts) != 1:
+        raise ValueError("parameters can only be used with a single SQL statement")
+
+    changes = 0
+    results = []
+    last_rowid = None
+    wrap_tx = (not readonly and len(stmts) > 1
+               and not any(_first_sql_keyword(s) in SQL_MANUAL_TX_KEYWORDS for s in stmts))
+    if wrap_tx:
+        conn.execute("BEGIN")
+    try:
+        for s in stmts:
+            cur = conn.execute(s, params) if params is not None else conn.execute(s)
+            if cur.description is not None:
+                cols = [d[0] for d in cur.description]
+                rows = [tuple(r) for r in cur.fetchall()]
+                results.append((cols, rows))
+            elif cur.rowcount > 0:
+                changes += cur.rowcount
+                if _first_sql_keyword(s) in ("INSERT", "REPLACE"):
+                    last_rowid = cur.lastrowid
+        if wrap_tx and conn.in_transaction:
+            conn.execute("COMMIT")
+        elif conn.in_transaction:
+            raise ValueError("uncommitted transaction: include COMMIT or ROLLBACK when using explicit BEGIN")
+    except Exception:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    return results, changes, last_rowid
+
+
+def unique_cols(cols):
+    used, out = set(), []
+    for c in cols:
+        name, n = c, 2
+        while name in used:
+            name = "%s_%d" % (c, n)
+            n += 1
+        used.add(name)
+        out.append(name)
+    return out
+
+
+def _json_val(v):
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(v)).decode("ascii")
+    return v
+
+
+def _text_val(v, null=""):
+    if v is None:
+        return null
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return "X'%s'" % bytes(v).hex()
+    return str(v)
+
+
+def format_sql_results(results, changes, last_rowid, fmt="json"):
+    if fmt == "json":
+        if not results:
+            obj = {"ok": True, "changes": changes}
+            if last_rowid is not None:
+                obj["last_insert_rowid"] = last_rowid
+            return json.dumps(obj, indent=2)
+        blocks = []
+        for cols, rows in results:
+            ucols = unique_cols(cols)
+            blocks.append(json.dumps(
+                [{k: _json_val(v) for k, v in zip(ucols, r)} for r in rows], indent=2))
+        return "\n".join(blocks)
+
+    if fmt == "jsonl":
+        if not results:
+            obj = {"ok": True, "changes": changes}
+            if last_rowid is not None:
+                obj["last_insert_rowid"] = last_rowid
+            return json.dumps(obj)
+        lines = []
+        for cols, rows in results:
+            ucols = unique_cols(cols)
+            for r in rows:
+                lines.append(json.dumps({k: _json_val(v) for k, v in zip(ucols, r)}))
+        return "\n".join(lines)
+
+    if fmt == "table":
+        if not results:
+            if changes:
+                return "ok (%d row%s changed)" % (changes, "" if changes == 1 else "s")
+            return "ok"
+        blocks = []
+        for cols, rows in results:
+            clean = lambda s: s.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+            srows = [[clean(_text_val(v, "NULL")) for v in r] for r in rows]
+            widths = [max([len(c)] + [len(r[i]) for r in srows]) for i, c in enumerate(cols)]
+            lines = [
+                " | ".join(c.ljust(widths[i]) for i, c in enumerate(cols)).rstrip(),
+                "-+-".join("-" * w for w in widths),
+            ]
+            if not srows:
+                lines.append("(0 rows)")
+            else:
+                for r in srows:
+                    lines.append(" | ".join(r[i].ljust(widths[i]) for i in range(len(cols))).rstrip())
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
+
+    if fmt in ("csv", "tsv"):
+        if not results:
+            return ""
+        blocks = []
+        delim = "," if fmt == "csv" else "\t"
+        for cols, rows in results:
+            buf = io.StringIO()
+            w = csv.writer(buf, delimiter=delim, lineterminator="\n")
+            w.writerow(cols)
+            for r in rows:
+                w.writerow([_text_val(v, "") for v in r])
+            blocks.append(buf.getvalue().rstrip("\n"))
+        return "\n\n".join(blocks)
+
+    raise ValueError("unknown format: %s" % fmt)
+
+
+def _quote_ident(name):
+    return '"%s"' % name.replace('"', '""')
+
+
+def _row_count(conn, name):
+    try:
+        return conn.execute("SELECT COUNT(*) FROM %s" % _quote_ident(name)).fetchone()[0]
+    except sqlite3.Error:
+        return None
+
+
+def sql_schema(conn):
+    """Describe custom (read/write) and core (read-only) schema objects in gj.db."""
+    rows = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' "
+        "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 "
+        "WHEN 'index' THEN 2 WHEN 'trigger' THEN 3 ELSE 4 END, name"
+    ).fetchall()
+    vtables = {r["name"] for r in rows if r["type"] == "table"
+               and re.match(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", r["sql"], re.I)}
+    shadow_sfx = ("data", "idx", "content", "docsize", "config", "segments", "segdir", "stat")
+    shadows = {("%s_%s" % (v, s)).lower() for v in vtables for s in shadow_sfx}
+
+    custom = []
+    for r in rows:
+        name, typ, tbl = r["name"], r["type"], r["tbl_name"]
+        if name.lower() in CORE_TABLES or tbl.lower() in CORE_TABLES:
+            continue
+        if typ == "table" and name.lower() in shadows:
+            continue
+        kind = "virtual table" if name in vtables else typ
+        item = {"type": kind, "name": name, "table": tbl, "sql": r["sql"]}
+        if typ in ("table", "view"):
+            item["rows"] = _row_count(conn, name)
+        custom.append(item)
+
+    core = []
+    for name in CORE_TABLE_ORDER:
+        cols = [{"name": c["name"], "type": c["type"]}
+                for c in conn.execute("PRAGMA table_info(%s)" % _quote_ident(name))]
+        core.append({"name": name, "rows": _row_count(conn, name), "columns": cols})
+    return {"db": str(DB_PATH), "custom": custom, "core": core}
+
+
+def format_sql_schema(info, as_json=False):
+    if as_json:
+        return json.dumps(info, indent=2)
+    lines = ["Database: %s" % info["db"], "", "Custom schema (read/write):"]
+    if not info["custom"]:
+        lines.append("  (none yet — create tables, views, indexes, or FTS5 tables with `gj sql`)")
+    else:
+        for o in info["custom"]:
+            if o["type"] in ("table", "virtual table", "view"):
+                rc = "?" if o.get("rows") is None else ("%d row%s" % (o["rows"], "" if o["rows"] == 1 else "s"))
+                lines.append("  -- %s %s (%s)" % (o["type"], o["name"], rc))
+            else:
+                lines.append("  -- %s %s on %s" % (o["type"], o["name"], o["table"]))
+            sql = o["sql"].rstrip().rstrip(";") + ";"
+            for sl in sql.splitlines():
+                lines.append("  " + sl)
+            lines.append("")
+        if lines[-1] == "":
+            lines.pop()
+    lines += ["", "Core gj tables (read-only via `gj sql`):"]
+    for t in info["core"]:
+        rc = "?" if t["rows"] is None else ("%d row%s" % (t["rows"], "" if t["rows"] == 1 else "s"))
+        cols = ", ".join(("%s %s" % (c["name"], c["type"])).strip() for c in t["columns"])
+        lines.append("  %s (%s): %s" % (t["name"], rc, cols))
+    return "\n".join(lines)
+
+
+def cmd_sql(args):
+    if args.json and args.format and args.format != "json":
+        sys.exit("gj: --json conflicts with --format %s" % args.format)
+    if (args.path or args.schema) and (args.query is not None or args.file):
+        sys.exit("gj: --path and --schema cannot be combined with SQL input")
+    if args.schema and args.format and args.format != "json":
+        sys.exit("gj: --schema only supports text or --json output")
+    if args.path:
+        print(DB_PATH)
+        return
+    if args.schema:
+        conn = db()
+        try:
+            as_json = bool(args.json or args.format == "json")
+            print(format_sql_schema(sql_schema(conn), as_json=as_json))
+        finally:
+            conn.close()
+        return
+
+    if args.param and args.params is not None:
+        sys.exit("gj: use either -p/--param or --params, not both")
+    if args.file and args.query is not None:
+        sys.exit("gj: pass either SQL or -f FILE, not both")
+
+    if args.file:
+        try:
+            sql = Path(args.file).read_text()
+        except OSError as ex:
+            sys.exit("gj: couldn't read %s: %s" % (args.file, ex))
+    elif args.query == "-":
+        sql = sys.stdin.read()
+    elif args.query is not None:
+        sql = args.query
+    elif not sys.stdin.isatty():
+        sql = sys.stdin.read()
+    else:
+        sys.exit("gj: pass SQL, -f FILE, stdin, --schema, or --path")
+
+    params = None
+    if args.param:
+        params = list(args.param)
+    elif args.params is not None:
+        try:
+            parsed = json.loads(args.params)
+        except ValueError as ex:
+            sys.exit("gj: invalid --params JSON: %s" % ex)
+        if not isinstance(parsed, (list, dict)):
+            sys.exit("gj: --params must be a JSON array or object")
+        params = parsed
+
+    fmt = "json" if args.json else (args.format or "json")
+    conn = sql_conn(readonly=args.readonly)
+    try:
+        results, changes, last_rowid = execute_sql(conn, sql, params=params, readonly=args.readonly)
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    except sqlite3.Error as ex:
+        msg = str(ex)
+        if "not authorized" in msg.lower() or "authorization denied" in msg.lower():
+            if args.readonly:
+                sys.exit("gj: sql error: %s (read-only mode: writes and schema changes are disabled)" % msg)
+            sys.exit("gj: sql error: %s (core gj tables [%s] are read-only via `gj sql`; "
+                     "ATTACH and restricted PRAGMAs are disallowed)"
+                     % (msg, ", ".join(CORE_TABLE_ORDER)))
+        sys.exit("gj: sql error: %s" % msg)
+    finally:
+        conn.close()
+
+    out = format_sql_results(results, changes, last_rowid, fmt=fmt)
+    if out != "":
+        print(out)
+
+
 # ---------------------------------------------------------------- dashboard
 
 PAGE = r"""<!doctype html>
@@ -2584,6 +3040,25 @@ For building work, do this without being asked:
 6. If you get stuck waiting on the user: `gj status blocked --note "<what you need>"`.
    When the work is finished without a PR: `gj status done`.
 
+### Shared SQLite memory (`gj sql`)
+
+You have persistent, arbitrary SQL storage and query access in `gj`'s local SQLite database via
+`gj sql`. Use it freely for long-lived memories, task context, findings, metrics, and complex
+cross-session queries (including during investigations or work that doesn't enter the PR flow):
+
+- **Check existing tables first:** run `gj sql --schema` before creating new tables so sessions
+  discover, reuse, and extend shared schemas instead of duplicating them.
+- **Core tables are read-only:** `efforts`, `prs`, `events`, `usage`, `said`, `summaries`, and
+  `scans` can be queried, joined, and referenced in `VIEW`s, but cannot be modified via `gj sql`.
+- **Full freedom on custom tables:** create any tables, indexes, views, triggers, or FTS5 full-text
+  search virtual tables that fit the work. When linking rows to `efforts(id)`, either store a plain
+  `effort_id INTEGER` or declare `REFERENCES efforts(id) ON DELETE SET NULL` / `ON DELETE CASCADE`
+  so deleting an effort never fails.
+- **Usage:** `gj sql "SQL"`, `gj sql -f script.sql`, or pipe SQL on stdin (`gj sql -`). Pass
+  arbitrary text safely with `-p <val>` (positional `?`, repeatable) or `--params '<json>'` (array
+  or object for `:name` binds). Use `--ro` for read-only queries, `--format json|jsonl|table|csv|tsv`
+  (default `json`), and `--path` to print the DB path.
+
 `gj` detects the agent and session on its own. If a `gj` command fails, mention it once and keep working.
 """ + MARK_END + "\n"
 
@@ -2769,6 +3244,19 @@ def main(argv=None):
     p = sub.add_parser("scan", help="read agent transcripts into tokens and pushback (no model calls)")
     p.add_argument("--force", action="store_true", help="also read sessions still being written")
     p.set_defaults(fn=cmd_scan)
+
+    p = sub.add_parser("sql", help="run arbitrary SQL against gj's SQLite DB (core gj tables are read-only)")
+    p.add_argument("query", nargs="?", help="SQL to run, or '-' for stdin (reads piped stdin if omitted)")
+    p.add_argument("-f", "--file", help="read SQL from a file")
+    p.add_argument("-p", "--param", action="append", help="positional '?' bind parameter (repeatable)")
+    p.add_argument("--params", help="JSON array or object of bind parameters")
+    p.add_argument("--format", choices=SQL_FORMATS, help="output format (default: json)")
+    p.add_argument("--json", action="store_true", help="JSON output (also works with --schema)")
+    p.add_argument("--ro", "--readonly", dest="readonly", action="store_true",
+                   help="read-only mode (block all writes and DDL)")
+    p.add_argument("--schema", action="store_true", help="show custom tables/views and read-only core gj tables")
+    p.add_argument("--path", action="store_true", help="print the SQLite database path")
+    p.set_defaults(fn=cmd_sql)
 
     p = sub.add_parser("note", help="set the effort's note")
     p.add_argument("text", nargs="+")
