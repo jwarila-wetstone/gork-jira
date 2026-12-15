@@ -2451,8 +2451,11 @@ def cmd_sql(args):
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MCP_DEFAULT_VERSION = "2025-03-26"
 MCP_INSTRUCTIONS = (
-    "Shared SQLite database (gj.db) for persistent cross-session agent memory and queries. "
-    "Call `schema` before creating new tables so sessions reuse and extend shared schemas. "
+    "Persistent SQLite memory system (gj.db) that agents share to coordinate long-running efforts "
+    "across sessions, subagents, and tools. "
+    "Call `schema` first to discover and reuse existing shared tables before creating new ones. "
+    "Read relevant tables when resuming an effort or investigating a recurring issue, and write "
+    "durable checkpoints, decisions, incident root causes, lessons, and eval results for future sessions. "
     "Core gj tables (efforts, prs, events, usage, said, summaries, scans) are read-only; "
     "you have full DDL/DML/FTS5/views/triggers freedom on custom tables. "
     "When linking rows to efforts(id), use plain effort_id INTEGER or ON DELETE SET NULL / ON DELETE CASCADE."
@@ -3298,16 +3301,24 @@ For building work, do this without being asked:
 6. If you get stuck waiting on the user: `gj status blocked --note "<what you need>"`.
    When the work is finished without a PR: `gj status done`.
 
-### Shared SQLite memory (`gj` MCP / `gj sql`)
+### Persistent agent memory (`gj` MCP / `gj sql`)
 
-You have persistent, arbitrary SQL storage and query access in `gj`'s local SQLite database. Use it
-freely for long-lived memories, task context, findings, metrics, and complex cross-session queries
-(including during investigations or work that doesn't enter the PR flow):
+`gj.db` is a shared, persistent SQLite memory system that agents use to coordinate long-running
+efforts across sessions, subagents, and tools (Claude, Codex, Gemini, Grok) — including
+investigations and work that doesn't enter the PR flow. Use it actively to read prior context and
+hand off durable state:
 
+- **Read before starting or investigating:** call `schema` (or `gj sql --schema`) to discover
+  existing tables, and query relevant ones when starting a multi-PR epic, resuming a long-running
+  effort, or investigating a recurring alert, bug, or CI failure (e.g. `lessons`/`lessons_fts`,
+  `incidents`/`incidents_fts`, `eval_runs`, or effort-specific tables).
+- **Write state future sessions need:** record cross-session checkpoints, open decisions, incident
+  root causes and fixes, standing user corrections/lessons, and baseline-vs-branch benchmark or eval
+  results. Reuse and extend existing tables before creating new ones; for a long-running effort or
+  multi-agent swarm, add effort-specific tables/views when structured shared state helps parallel
+  and follow-up sessions stay coordinated.
 - **Prefer the `gj` MCP server tools (`schema`, `query`, `sql`) when available:** they talk to
   `gj.db` directly without shell sandbox restrictions (including from read-only sessions/subagents).
-- **Check existing tables first:** call `schema` (or `gj sql --schema`) before creating new tables
-  so sessions discover, reuse, and extend shared schemas instead of duplicating them.
 - **Core tables are read-only:** `efforts`, `prs`, `events`, `usage`, `said`, `summaries`, and
   `scans` can be queried, joined, and referenced in `VIEW`s, but cannot be modified.
 - **Full freedom on custom tables:** create any tables, indexes, views, triggers, or FTS5 full-text

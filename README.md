@@ -87,13 +87,14 @@ CLI calls auto-approve. `gj install --uninstall` removes everything cleanly.
   The data stays in the local DB. Claude Code deletes transcripts after 30 days by default, so
   set `"cleanupPeriodDays": 365` in `~/.claude/settings.json` to keep them for digging into
   later.
-- **Shared SQLite memory for agents (`gj mcp` / `gj sql`).** Agents can run arbitrary SQL against
-  `gj.db` to store long-lived memories, task notes, metrics, FTS5 search indexes, and views across
-  sessions, and join them directly against `gj`'s own tables (`efforts`, `prs`, `events`, `usage`,
-  `said`, `summaries`, `scans`). A SQLite authorizer keeps `gj`'s core tables read-only while giving
-  agents full DDL/DML freedom on custom tables. `gj mcp` exposes `schema`, `query` (read-only), and
-  `sql` over stdio MCP so sandboxed agents (including read-only subagents) don't hit filesystem
-  sandbox failures; `gj sql --schema` provides the same discovery from the CLI.
+- **Persistent SQLite memory for coordinating long-running efforts (`gj mcp` / `gj sql`).** `gj.db`
+  acts as a shared persistent memory system across sessions, subagents, and agents. Agents can run
+  arbitrary SQL to store and query checkpoints, decisions, lessons, incidents, metrics, FTS5 search
+  indexes, and views, and join them directly against `gj`'s own tables (`efforts`, `prs`, `events`,
+  `usage`, `said`, `summaries`, `scans`). A SQLite authorizer keeps `gj`'s core tables read-only
+  while giving agents full DDL/DML freedom on custom tables. `gj mcp` exposes `schema`, `query`
+  (read-only), and `sql` over stdio MCP so sandboxed agents (including read-only subagents) don't
+  hit filesystem sandbox failures; `gj sql --schema` provides the same discovery from the CLI.
 
 ## CLI
 

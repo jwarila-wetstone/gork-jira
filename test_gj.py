@@ -1442,7 +1442,8 @@ class Sql(unittest.TestCase):
 
     def test_install_includes_sql_instructions(self):
         self.assertIn("gj sql --schema", gj.INSTRUCTIONS)
-        self.assertIn("Shared SQLite memory", gj.INSTRUCTIONS)
+        self.assertIn("Persistent agent memory", gj.INSTRUCTIONS)
+        self.assertIn("coordinate long-running", gj.INSTRUCTIONS)
         self.assertIn("MCP server tools", gj.INSTRUCTIONS)
 
 
@@ -1471,6 +1472,7 @@ class Mcp(unittest.TestCase):
         self.assertEqual(r["result"]["serverInfo"]["name"], "gj")
         self.assertIn("tools", r["result"]["capabilities"])
         self.assertIn("efforts", r["result"]["instructions"])
+        self.assertIn("Persistent SQLite memory system", r["result"]["instructions"])
 
         r2 = gj.mcp_handle({"jsonrpc": "2.0", "id": 2, "method": "initialize",
                             "params": {"protocolVersion": "2099-01-01"}})
