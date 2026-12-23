@@ -2514,6 +2514,64 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
         self.assertIn(".hive:not(.on) { display:none }", inline_css)
         self.assertIn(".hive { flex:1; min-height:0; overflow-y:auto }", inline_css)
 
+    def test_hive_icons_escaping_and_sanitization(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const fs = require('fs'), vm = require('vm');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sandbox = { window: { HiveHost: { esc } } };
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
+const icons = sandbox.window.HiveUI.icons;
+const eq = (a, b, msg) => { if (a !== b) throw new Error(msg + ': got ' + JSON.stringify(a) + ' want ' + JSON.stringify(b)); };
+
+// All castes & aliases render valid SVGs with default titles; empty title renders decorative
+for (const k of ['overmind','overlord','hatchery','claude','codex','gemini','queen','defiler','evo','creep','cocoon','unknown','drone','hydralisk','zergling','hourly','meta_2h','queen_patrol','daily_sweep']) {
+  const s = icons.caste(k);
+  if (!s.startsWith('<svg ') || !s.includes('role="img"><title>')) throw new Error('missing title on ' + k);
+  const dec = icons.caste(k, { title: '' });
+  if (!dec.includes('aria-hidden="true" focusable="false">') || dec.includes('<title>') || dec.includes('role="img"')) {
+    throw new Error('empty title not decorative on ' + k + ': ' + dec);
+  }
+}
+
+// Malicious titles are escaped; malicious class tokens are stripped to [A-Za-z0-9_-]
+const xss = icons.caste('claude', { title: '</title><script>alert(1)</script>"', class: 'ok " onclick="x', cls: 'bad/tok!' });
+if (xss.includes('<script>') || xss.includes('onclick="x')) throw new Error('XSS leaked: ' + xss);
+if (!xss.includes('&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;')) throw new Error('title not escaped: ' + xss);
+if (!xss.includes('class="z-ico z-caste z-caste-claude ok onclickx badtok"')) throw new Error('class sanitization mismatch: ' + xss);
+
+// Invalid numeric attributes fall back safely and omit invalid x/y
+const numBad = icons.glyph('pr', { size: '16" onerror="x', x: 'bad', y: Infinity });
+if (!numBad.includes('width="14" height="14"') || numBad.includes('onerror') || numBad.includes(' x=') || numBad.includes(' y=')) {
+  throw new Error('numeric sanitization failed: ' + numBad);
+}
+const numGood = icons.glyph('pr', { size: 20, x: 4, y: -2, title: 'Merge Gate' });
+if (!numGood.includes('width="20" height="20" x="4" y="-2"') || !numGood.includes('<title>Merge Gate</title>')) {
+  throw new Error('valid glyph attrs failed: ' + numGood);
+}
+
+// Prototype keys do not collide with CASTES / ALIASES / LABELS / GLYPHS
+for (const pk of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+  const c = icons.caste(pk);
+  if (!c.includes('z-caste-unknown')) throw new Error('proto key caste collision on ' + pk + ': ' + c);
+  const g = icons.glyph(pk);
+  if (!g.includes('z-glyph-dot')) throw new Error('proto key glyph collision on ' + pk + ': ' + g);
+  eq(icons.label(pk), 'Larva · ' + pk, 'proto label ' + pk);
+}
+console.log('OK');
+"""
+        p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_icons.js")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
+        css = (HERE / "ui" / "hive.css").read_text()
+        self.assertEqual(css.count("{"), css.count("}"))
+        self.assertIn("overflow-wrap: anywhere;", css)
+
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"
         c1 = brain / "conv-alpha" / ".system_generated/logs"
