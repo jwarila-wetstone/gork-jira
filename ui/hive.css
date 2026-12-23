@@ -1,74 +1,656 @@
-/* Hive view stylesheet — scoped to body.view-hive and .hive */
-body.view-hive {
-  --z-bg: #0c0a12;
-  --z-surface: #14101f;
-  --z-surface-2: #1c162b;
-  --z-border: #2e2444;
-  --z-border-glow: #6d3fc0;
+/* Hive view: Zerg Swarm theme.
+ *
+ * Every rule here is scoped to body.view-hive, .hive, aside.wide, or a .z-* class, so the
+ * Efforts board and the host's light/dark palette are untouched while the Efforts tab is shown.
+ * Inside the Hive the host palette variables (--bg, --panel, --fg, ...) are remapped onto the
+ * --z-* tokens, so shared host components (chips, buttons, hints, pre, .md) follow the theme.
+ */
+
+/* ---------------------------------------------------------------- tokens */
+body.view-hive, .hive, aside.wide {
+  --z-bg: #0b0912;
+  --z-surface: #130f1e;
+  --z-surface-2: #1b1529;
+  --z-surface-3: #231b35;
+  --z-border: #33284c;
+  --z-border-glow: #7c4ddb;
   --z-creep: #9b5de5;
-  --z-creep-soft: rgba(155, 93, 229, 0.16);
+  --z-creep-soft: rgba(155, 93, 229, .16);
+  --z-creep-glow: rgba(155, 93, 229, .45);
   --z-acid: #39ff88;
-  --z-acid-soft: rgba(57, 255, 136, 0.14);
+  --z-acid-2: #4ade80;
+  --z-acid-soft: rgba(57, 255, 136, .13);
   --z-larva: #f59e0b;
-  --z-larva-soft: rgba(245, 158, 11, 0.16);
+  --z-larva-soft: rgba(245, 158, 11, .15);
   --z-blood: #f43f5e;
-  --z-blood-soft: rgba(244, 63, 94, 0.16);
+  --z-blood-fg: #fb7185;
+  --z-blood-soft: rgba(244, 63, 94, .15);
   --z-violet: #c084fc;
-  --z-violet-soft: rgba(192, 132, 252, 0.16);
-  --z-fg: #efeaf8;
-  --z-mut: #a99ec2;
-  --z-faint: #75698f;
+  --z-violet-soft: rgba(192, 132, 252, .15);
+  --z-fg: #f2edfc;
+  --z-mut: #b8acd1;
+  --z-faint: #8376a1;      /* faint text on --z-bg / --z-surface; borders, dashes, idle states */
+  --z-faint-hi: #998cb7;   /* faint text on raised chitin (AA >= 4.5:1 up to --z-surface-3) */
+  --z-claude: #ff8a5c;
+  --z-codex: #2ee6a6;
+  --z-gemini: #7aa2ff;
+
+  --bg: var(--z-bg);
+  --panel: var(--z-surface);
+  --fg: var(--z-fg);
+  --mut: var(--z-mut);
+  --faint: var(--z-faint-hi);
+  --line: var(--z-border);
+  --soft: var(--z-surface-3);
+  --work: var(--z-acid);
+  --worksoft: var(--z-acid-soft);
+  --you: var(--z-larva);
+  --yousoft: var(--z-larva-soft);
+  --rev: var(--z-violet);
+  --revsoft: var(--z-violet-soft);
+  --idle: var(--z-mut);
+  --ship: var(--z-violet);
+  --shipsoft: var(--z-creep-soft);
+  --bad: var(--z-blood-fg);
+  --badsoft: var(--z-blood-soft);
+  --shade: rgba(4, 2, 10, .62);
 }
 
-aside.wide { width: min(680px, 100%); }
+/* ---------------------------------------------------------------- page: obsidian + hex creep */
+body.view-hive {
+  color-scheme: dark;
+  color: var(--z-fg);
+  scrollbar-color: #3d2e60 transparent;
+  background:
+    radial-gradient(ellipse 70% 55% at 0% 100%, rgba(155, 93, 229, .16), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 100% 0%, rgba(155, 93, 229, .09), transparent 70%),
+    radial-gradient(ellipse 40% 35% at 88% 96%, rgba(57, 255, 136, .045), transparent 70%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='640' height='420' viewBox='0 0 640 420'%3E%3Cg fill='none' stroke='%239b5de5' stroke-opacity='.11' stroke-width='1.6' stroke-linecap='round'%3E%3Cpath d='M0 420C80 380 120 320 210 305S360 262 430 190'/%3E%3Cpath d='M0 420C55 350 70 280 130 228S230 150 252 70'/%3E%3Cpath d='M120 338c40-10 70-40 92-82M212 305c32 22 74 30 124 20M300 270c12-30 2-62-20-92M180 196c-22-24-30-58-22-96M430 190c34-6 70 4 104 28'/%3E%3C/g%3E%3Cg fill='%23c084fc' fill-opacity='.10'%3E%3Ccircle cx='210' cy='305' r='3'/%3E%3Ccircle cx='130' cy='228' r='2.6'/%3E%3Ccircle cx='430' cy='190' r='2.4'/%3E%3Ccircle cx='336' cy='325' r='2'/%3E%3C/g%3E%3C/svg%3E") left bottom / 640px 420px no-repeat,
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='35' height='60' viewBox='0 0 35 60'%3E%3Cpath d='M17.5 10 35 20v20l-17.5 10L0 40V20zM17.5 0v10M17.5 50v10' fill='none' stroke='%239b5de5' stroke-opacity='.075' stroke-linejoin='round'/%3E%3Cg fill='%23c084fc' fill-opacity='.07'%3E%3Ccircle cx='17.5' cy='30' r='1.3'/%3E%3Ccircle cx='0' cy='0' r='1.3'/%3E%3Ccircle cx='35' cy='0' r='1.3'/%3E%3Ccircle cx='0' cy='60' r='1.3'/%3E%3Ccircle cx='35' cy='60' r='1.3'/%3E%3C/g%3E%3C/svg%3E") 0 0 / 35px 60px repeat,
+    var(--z-bg);
+}
+body.view-hive ::selection { background: rgba(155, 93, 229, .5); color: #fff; }
+body.view-hive :focus-visible { outline: 2px solid var(--z-violet); outline-offset: 2px; }
 
+/* dark creep scrollbars */
+body.view-hive ::-webkit-scrollbar, aside.wide ::-webkit-scrollbar { width: 10px; height: 10px; }
+body.view-hive ::-webkit-scrollbar-track, aside.wide ::-webkit-scrollbar-track { background: transparent; }
+body.view-hive ::-webkit-scrollbar-thumb, aside.wide ::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, #4a3575, #2e2347);
+  border: 2px solid transparent; background-clip: padding-box; border-radius: 99px;
+}
+body.view-hive ::-webkit-scrollbar-thumb:hover, aside.wide ::-webkit-scrollbar-thumb:hover { background-color: #6a49a8; background-image: none; }
+body.view-hive ::-webkit-scrollbar-corner, aside.wide ::-webkit-scrollbar-corner { background: transparent; }
+
+/* ---------------------------------------------------------------- header */
+body.view-hive header {
+  position: relative;
+  z-index: 2;
+  background: linear-gradient(180deg, rgba(27, 21, 41, .94), rgba(19, 15, 30, .9));
+  border-bottom: 1px solid var(--z-border);
+  box-shadow: 0 1px 0 rgba(155, 93, 229, .22), 0 10px 26px -16px rgba(155, 93, 229, .55);
+}
+body.view-hive header::after {
+  content: "";
+  position: absolute; left: 0; right: 0; bottom: -1px; height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(155, 93, 229, .75) 30%, rgba(57, 255, 136, .45) 55%, transparent);
+  pointer-events: none;
+}
+body.view-hive .brand { color: var(--z-fg); letter-spacing: .02em; }
+body.view-hive .brand i { background: var(--z-acid); box-shadow: 0 0 8px var(--z-acid); }
+body.view-hive .brand.off i { background: var(--z-blood); box-shadow: 0 0 8px var(--z-blood); }
+body.view-hive #synced { color: var(--z-faint-hi); }
+
+body.view-hive .tabs { background: var(--z-bg); box-shadow: inset 0 0 0 1px var(--z-border); }
+body.view-hive .tab { color: var(--z-mut); }
+body.view-hive .tab:hover { color: var(--z-fg); background: var(--z-surface-3); }
+body.view-hive .tab .bdg { background: var(--z-larva); color: #1a1205; box-shadow: 0 0 8px rgba(245, 158, 11, .55); }
+
+/* the Hive tab: a glowing creep pill (static glow; no per-frame repaint) */
+#hivetab:hover .z-ico { filter: drop-shadow(0 0 3px var(--z-creep, #9b5de5)); }
+body.view-hive #hivetab.on {
+  color: var(--z-fg);
+  background: linear-gradient(135deg, rgba(155, 93, 229, .42), rgba(124, 77, 219, .22) 60%, rgba(57, 255, 136, .14));
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, .6), 0 0 14px rgba(155, 93, 229, .55), inset 0 0 8px rgba(192, 132, 252, .25);
+  text-shadow: 0 0 8px rgba(192, 132, 252, .6);
+}
+body.view-hive #hivetab.on .z-ico { color: var(--z-acid); filter: drop-shadow(0 0 3px rgba(57, 255, 136, .7)); }
+
+body.view-hive #q { background: var(--z-bg); border-color: var(--z-border); color: var(--z-fg); }
+body.view-hive #q::placeholder { color: var(--z-faint-hi); }
+body.view-hive #q:focus { border-color: var(--z-violet); box-shadow: 0 0 0 3px var(--z-creep-soft), 0 0 12px -2px var(--z-creep-glow); }
+
+/* buttons. No color transitions on header controls: they exist before the Hive tab opens, so a
+   transition would fade them from the host palette into the theme on every switch. */
+body.view-hive .btn { background: var(--z-surface-2); border-color: var(--z-border); color: var(--z-fg); }
+body.view-hive .btn:hover { border-color: var(--z-violet); box-shadow: 0 0 0 1px var(--z-creep-soft), 0 0 12px -3px var(--z-creep-glow); }
+body.view-hive .btn:disabled { opacity: .45; box-shadow: none; border-color: var(--z-border); }
+body.view-hive .btn.ok { border-color: rgba(57, 255, 136, .45); color: var(--z-acid); }
+body.view-hive .btn.ok:hover { background: var(--z-acid-soft); border-color: var(--z-acid); box-shadow: 0 0 12px -3px rgba(57, 255, 136, .6); }
+body.view-hive .btn.bad { border-color: rgba(244, 63, 94, .5); color: var(--z-blood-fg); }
+body.view-hive .btn.bad:hover { background: var(--z-blood-soft); border-color: var(--z-blood); box-shadow: 0 0 12px -3px rgba(244, 63, 94, .65); }
+body.view-hive .btn.sm { padding: 1px 7px; font-size: 11px; }
+body.view-hive .btn .z-ico { margin-right: 4px; vertical-align: -2px; }
+body.view-hive .btn.sm .z-ico { margin-right: 3px; }
+
+/* header counts (rendered as .count.z-count) */
+.z-counts { display: flex; gap: 12px; flex-wrap: wrap; align-items: baseline; }
+.z-count { display: flex; align-items: baseline; gap: 4px; white-space: nowrap; color: var(--z-mut); font-size: 12px; }
+.z-count b { font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.z-count.working b { color: var(--z-acid); text-shadow: 0 0 10px rgba(57, 255, 136, .45); }
+.z-count.you b { color: var(--z-larva); text-shadow: 0 0 10px rgba(245, 158, 11, .4); }
+.z-count.review b { color: var(--z-violet); text-shadow: 0 0 10px rgba(192, 132, 252, .45); }
+.z-count.idle b { color: var(--z-mut); text-shadow: none; }
+.z-count.zero b { color: var(--z-faint-hi); text-shadow: none; }
+
+/* toast + drawer shade */
+body.view-hive .toast {
+  background: var(--z-surface-3); color: var(--z-fg);
+  border: 1px solid var(--z-border-glow);
+  box-shadow: 0 0 18px var(--z-creep-glow), 0 8px 24px rgba(0, 0, 0, .5);
+}
+body.view-hive .shade.on { backdrop-filter: blur(2px); }
+
+/* ---------------------------------------------------------------- icons */
+/* Caste icons carry their caste hue. The Hive tab icon also renders in the Efforts view, outside
+   the token scope, so these rules keep hex fallbacks. Containers that tint icons themselves (the
+   topology map, report badges) reset color to inherit below. */
+.z-ico { display: inline-block; vertical-align: middle; flex: none; overflow: visible; }
+.z-caste-overmind { color: var(--z-creep, #9b5de5); }
+.z-caste-overlord { color: var(--z-violet, #c084fc); }
+.z-caste-hatchery { color: var(--z-creep, #9b5de5); }
+.z-caste-claude { color: var(--z-claude, #ff8a5c); }
+.z-caste-codex { color: var(--z-codex, #2ee6a6); }
+.z-caste-gemini { color: var(--z-gemini, #7aa2ff); }
+.z-caste-queen { color: var(--z-larva, #f59e0b); }
+.z-caste-defiler { color: var(--z-acid-2, #4ade80); }
+.z-caste-evo { color: var(--z-larva, #f59e0b); }
+.z-caste-creep { color: var(--z-violet, #c084fc); }
+.z-caste-cocoon { color: var(--z-violet, #c084fc); }
+.z-caste-unknown { color: var(--z-faint, #8376a1); }
+.z-topo-svg .z-ico, .z-caste-badge .z-ico { color: inherit; }
+
+/* ---------------------------------------------------------------- layout */
 .hive {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px;
+  scrollbar-width: thin;
+  padding: 14px;
   display: none;
-  gap: 12px;
+  gap: 14px;
   grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
   align-content: start;
 }
 .hive.on { display: grid; }
-.hcol { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; }
-.panel.evo { border-left: 3px solid var(--you); }
-.phead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-.phead h3 { margin: 0; font-size: 12px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--mut); }
-.swarm-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.swarm-name { font-size: 15px; font-weight: 700; }
-.supply { font-family: var(--mono); font-size: 11.5px; padding: 1px 7px; border-radius: 99px; background: var(--worksoft); color: var(--work); font-weight: 600; }
-.supply.full { background: var(--badsoft); color: var(--bad); }
-.goal { font-size: 12.5px; color: var(--mut); margin: 4px 0 8px; }
-.dgrid { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
-.drone { border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; background: var(--bg); display: flex; flex-direction: column; gap: 4px; }
-.drone.working { border-left: 3px solid var(--work); }
-.drone.blocked { border-left: 3px solid var(--bad); }
-.drone.pr_open { border-left: 3px solid var(--rev); }
-.drone.done { opacity: .75; }
-.drone.dropped { opacity: .5; }
-.drow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.dtitle { font-weight: 600; flex: 1; min-width: 120px; }
-.dsub { font-size: 11.5px; color: var(--mut); display: flex; align-items: center; gap: 6px; }
-.dacts { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
-.btn.sm { padding: 1px 7px; font-size: 11px; }
-.btn.ok { border-color: var(--work); color: var(--work); }
-.btn.bad { border-color: var(--bad); color: var(--bad); }
-.sig { border-left: 3px solid var(--you); background: var(--yousoft); padding: 6px 9px; border-radius: 6px; margin-top: 6px; font-size: 12px; }
-.sig.BLOCKED, .sig.ESCALATE { border-left-color: var(--bad); background: var(--badsoft); }
-.dec { border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; margin-top: 8px; background: var(--bg); }
-.dec:first-of-type { margin-top: 0; }
-.dec textarea { width: 100%; min-height: 56px; margin: 7px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); font: inherit; resize: vertical; }
-.rep { border-bottom: 1px solid var(--line); padding: 8px 0; }
-.rep:last-child { border-bottom: 0; padding-bottom: 0; }
-.rephead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; font-size: 11.5px; }
-.rep.unread { border-left: 3px solid var(--rev); padding-left: 8px; }
-.chip.warn { background: var(--yousoft); color: var(--you); }
-.z-ico { display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; flex: none; }
+.hive .hcol { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 
+/* chitin panels: crisp border, a creep vein along the top edge, soft edge glow */
+.hive .panel {
+  --z-vein: var(--z-creep);
+  position: relative;
+  background: linear-gradient(180deg, rgba(35, 27, 53, .92), rgba(19, 15, 30, .95) 120px), var(--z-surface);
+  border: 1px solid var(--z-border);
+  border-radius: 14px 14px 12px 12px;
+  padding: 12px 14px;
+  box-shadow: inset 0 1px 0 rgba(192, 132, 252, .09), 0 0 0 1px rgba(0, 0, 0, .35), 0 14px 32px -22px var(--z-creep-glow);
+}
+.hive .panel::before {
+  content: "";
+  position: absolute; left: 18px; right: 18px; top: -1px; height: 1px;
+  background: linear-gradient(90deg, transparent, var(--z-vein), transparent);
+  opacity: .85;
+  pointer-events: none;
+}
+.hive .panel.z-swarm::before { background: linear-gradient(90deg, transparent, var(--z-creep) 25%, var(--z-acid) 55%, transparent); }
+.hive .panel.z-reports { --z-vein: var(--z-violet); }
+.hive .panel.z-telemetry::before { background: linear-gradient(90deg, transparent, var(--z-larva) 30%, var(--z-blood) 60%, transparent); }
+.hive .panel.evo {
+  --z-vein: var(--z-larva);
+  border-color: rgba(245, 158, 11, .38);
+  border-left: 3px solid var(--z-larva);
+  background: linear-gradient(180deg, rgba(245, 158, 11, .07), transparent 140px), var(--z-surface);
+  box-shadow: inset 0 1px 0 rgba(245, 158, 11, .12), 0 0 0 1px rgba(0, 0, 0, .35), 0 0 26px -10px rgba(245, 158, 11, .4);
+}
+
+.hive .phead { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; flex-wrap: wrap; }
+.hive .phead h3 { margin: 0; font-size: 11.5px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; color: var(--z-mut); }
+.hive .panel.evo .phead h3 { color: var(--z-larva); }
+.hive .panel.z-telemetry .phead h3 { color: var(--z-blood-fg); }
+.hive .swarm-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hive .swarm-name { font-size: 15px; font-weight: 700; color: var(--z-fg); letter-spacing: .02em; text-shadow: 0 0 14px rgba(155, 93, 229, .55); }
+.hive .goal { font-size: 12.5px; color: var(--z-mut); margin: 4px 0 8px; }
+.hive .hint { border: 1px dashed rgba(155, 93, 229, .35); background: rgba(11, 9, 18, .45); }
+.hive .where { color: var(--z-faint-hi); }
+/* .chip / .chip.ok / .bad / .merged follow the remapped host palette; .warn is Hive-only */
+body.view-hive .chip.warn { background: var(--z-larva-soft); color: var(--z-larva); }
+.hive .ag { box-shadow: 0 0 5px currentColor; }
+.hive .ag.claude { background: var(--z-claude); color: var(--z-claude); }
+.hive .ag.codex { background: var(--z-codex); color: var(--z-codex); }
+.hive .ag.gemini { background: var(--z-gemini); color: var(--z-gemini); }
+
+/* ---------------------------------------------------------------- supply strip (cocoon pips) */
+.hive .supply {
+  font-family: var(--mono); font-size: 11.5px; font-weight: 650; padding: 1px 8px; border-radius: 99px;
+  background: var(--z-acid-soft); color: var(--z-acid); border: 1px solid rgba(57, 255, 136, .32);
+  white-space: nowrap;
+}
+.hive .supply.warn { background: var(--z-larva-soft); color: var(--z-larva); border-color: rgba(245, 158, 11, .4); }
+.hive .supply.full { background: var(--z-blood-soft); color: var(--z-blood-fg); border-color: rgba(244, 63, 94, .5); box-shadow: 0 0 10px -2px rgba(244, 63, 94, .6); }
+
+.z-supply-strip { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; min-width: 0; }
+.z-pips { display: inline-flex; align-items: center; gap: 3px; padding: 3px 5px; border-radius: 99px; background: rgba(11, 9, 18, .6); border: 1px solid var(--z-border); }
+.z-pip {
+  --z-pip-c: var(--z-acid);
+  position: relative;
+  width: 9px; height: 13px; flex: none;
+  border-radius: 50% 50% 46% 46% / 58% 58% 42% 42%;
+  border: 1px solid var(--z-border);
+  background: var(--z-surface);
+}
+.z-pip.empty { background: transparent; border-style: dashed; border-color: rgba(131, 118, 161, .55); }
+.z-pip.filled {
+  border-color: var(--z-pip-c);
+  background: radial-gradient(circle at 50% 30%, rgba(255, 255, 255, .6) 0 14%, transparent 16%), var(--z-pip-c);
+  box-shadow: 0 0 4px var(--z-pip-c);
+}
+/* bio-pulse: only the halo's opacity animates, which the compositor handles without repainting */
+.z-pip.filled::after {
+  content: ""; position: absolute; inset: -3px; border-radius: inherit; pointer-events: none;
+  box-shadow: 0 0 8px 1px var(--z-pip-c);
+  opacity: 0;
+  animation: z-glow 2.8s ease-in-out infinite;
+}
+.z-pip.filled:nth-child(3n + 2)::after { animation-delay: -.9s; }
+.z-pip.filled:nth-child(3n)::after { animation-delay: -1.8s; }
+.z-pip.claude { --z-pip-c: var(--z-claude); }
+.z-pip.codex { --z-pip-c: var(--z-codex); }
+.z-pip.gemini { --z-pip-c: var(--z-gemini); }
+.z-pip.warn, .z-pips.warn .z-pip.empty { border-color: var(--z-larva); }
+.z-pips.warn { border-color: rgba(245, 158, 11, .45); }
+.z-pip.full, .z-pips.full .z-pip { border-color: var(--z-blood); }
+.z-pips.full { border-color: rgba(244, 63, 94, .6); box-shadow: 0 0 10px -2px rgba(244, 63, 94, .6); }
+
+.z-vitals { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; font-size: 11px; color: var(--z-mut); min-width: 0; }
+.z-vitals b { color: var(--z-fg); font-variant-numeric: tabular-nums; }
+.z-vitals .pulse { margin-top: 0; }
+
+/* ---------------------------------------------------------------- creep topology map */
+.z-topo-wrap {
+  position: relative;
+  margin: 8px 0 6px;
+  padding: 6px 8px 4px;
+  border: 1px solid var(--z-border);
+  border-radius: 12px;
+  background:
+    radial-gradient(ellipse 60% 80% at 22% 50%, rgba(155, 93, 229, .13), transparent 70%),
+    radial-gradient(ellipse 40% 70% at 85% 50%, rgba(57, 255, 136, .045), transparent 70%),
+    linear-gradient(180deg, rgba(11, 9, 18, .92), rgba(19, 15, 30, .85));
+  box-shadow: inset 0 0 24px rgba(0, 0, 0, .45);
+  overflow: hidden;
+}
+.z-topo-head {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 2px;
+  font-size: 10.5px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--z-faint-hi);
+}
+.z-topo-legend { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px 10px; font-weight: 500; letter-spacing: .02em; text-transform: none; }
+.z-topo-svg { display: block; width: 100%; height: auto; overflow: visible; font-family: inherit; }
+
+/* Nodes are <g> elements positioned with a transform attribute, so state shows through color and
+   glow only; a CSS transform would override their placement. The map draws its own fills and
+   strokes inline; these colors drive currentColor glows. */
+.z-node { color: var(--z-mut); transition: filter .18s ease; }
+.z-node[data-hive-act] { cursor: pointer; }
+.z-node.overmind, .z-node.hatchery { color: var(--z-creep); }
+.z-node.hatchery.warn { color: var(--z-larva); }
+.z-node.hatchery.full { color: var(--z-blood); }
+.z-node.overlord, .z-node.pr_open { color: var(--z-violet); }
+.z-node.queued, .z-node.proposed { color: var(--z-larva); }
+.z-node.done, .z-node.dropped { color: var(--z-faint); }
+.z-node.blocked { color: var(--z-blood); filter: drop-shadow(0 0 3px rgba(244, 63, 94, .5)); }
+.z-node.working { color: var(--z-acid); filter: drop-shadow(0 0 3px rgba(57, 255, 136, .45)); }
+.z-node:hover, .z-node:focus-visible { filter: drop-shadow(0 0 5px currentColor); }
+body.view-hive .z-node:focus-visible { outline: none; }
+.z-node .z-hit { transition: fill .15s ease; }
+.z-node:hover .z-hit { fill: rgba(155, 93, 229, .08); }
+.z-node:focus-visible .z-hit { fill: rgba(155, 93, 229, .1); stroke: var(--z-violet); stroke-width: 1.5; stroke-dasharray: 4 3; }
+
+.z-tendril { fill: none; stroke: var(--z-creep); stroke-linecap: round; }
+.z-tendril.active { stroke: var(--z-acid); }
+.z-tendril.blocked { stroke: var(--z-blood); }
+.z-tendril.idle { stroke: var(--z-faint); }
+
+/* ---------------------------------------------------------------- spawning pool */
+.hive .dgrid { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.z-group {
+  --z-accent: var(--z-border-glow);
+  margin-top: 8px;
+  border: 1px solid var(--z-border);
+  border-radius: 10px;
+  background: rgba(11, 9, 18, .45);
+}
+.z-group-active { --z-accent: var(--z-acid); }
+.z-group-blocked { --z-accent: var(--z-blood); }
+.z-group-pr { --z-accent: var(--z-violet); }
+.z-group-larvae { --z-accent: var(--z-larva); }
+.z-group-archive, .z-rep-archive { --z-accent: var(--z-faint); }
+.z-group-head {
+  display: flex; align-items: center; gap: 7px; width: 100%;
+  padding: 6px 10px; border: 0; border-radius: 10px; background: none;
+  font-size: 11px; font-weight: 650; letter-spacing: .07em; text-transform: uppercase; text-align: left;
+  color: var(--z-mut); cursor: pointer; user-select: none;
+}
+.z-group-head:hover { color: var(--z-fg); background: rgba(155, 93, 229, .07); }
+.z-group-head::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--z-accent, var(--z-border-glow)); box-shadow: 0 0 6px var(--z-accent, var(--z-border-glow));
+}
+.z-caret { flex: none; width: 10px; text-align: center; font-size: 10px; color: var(--z-faint-hi); }
+.z-group-count {
+  margin-left: auto; padding: 0 7px; border-radius: 99px; line-height: 17px;
+  font-family: var(--mono); font-size: 10.5px; font-weight: 650; letter-spacing: 0;
+  background: var(--z-surface-3); color: var(--z-fg); border: 1px solid var(--z-border);
+}
+.z-group-body { display: flex; flex-direction: column; gap: 6px; padding: 2px 8px 8px; }
+.z-group.collapsed .z-group-body { display: none; }
+
+.hive .drone {
+  --z-state: var(--z-faint);
+  position: relative;
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--z-border);
+  border-left: 3px solid var(--z-state);
+  border-radius: 10px;
+  background: linear-gradient(180deg, var(--z-surface-2), var(--z-surface));
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.hive .drone:hover {
+  border-color: var(--z-border-glow);
+  border-left-color: var(--z-state);
+  box-shadow: 0 0 0 1px var(--z-creep-soft), 0 8px 20px -12px var(--z-creep-glow);
+}
+.hive .drone [data-hive-act="inspect"] { cursor: pointer; }
+.hive .drone .dtitle[data-hive-act]:hover { color: var(--z-violet); text-decoration: underline dotted; text-underline-offset: 3px; }
+.hive .drone.claimed, .hive .drone.in_progress { --z-state: var(--z-creep); }
+.hive .drone.working {
+  --z-state: var(--z-acid);
+  background: linear-gradient(90deg, rgba(57, 255, 136, .08), transparent 45%), linear-gradient(180deg, var(--z-surface-2), var(--z-surface));
+}
+.hive .drone.stalled { --z-state: var(--z-larva); }
+.hive .drone.blocked {
+  --z-state: var(--z-blood);
+  background: linear-gradient(90deg, rgba(244, 63, 94, .1), transparent 50%), linear-gradient(180deg, var(--z-surface-2), var(--z-surface));
+}
+.hive .drone.pr_open { --z-state: var(--z-violet); }
+.hive .drone.queued { --z-state: var(--z-larva); }
+.hive .drone.proposed { --z-state: var(--z-larva); border-left-style: dashed; background: var(--z-surface); }
+/* finished cards recede through color, not opacity, so their text keeps AA contrast */
+.hive .drone.done { --z-state: var(--z-acid-2); background: var(--z-surface); }
+.hive .drone.dropped { --z-state: var(--z-faint); background: var(--z-surface); border-style: dashed; border-left-style: solid; }
+.hive .drone.done .dtitle, .hive .drone.dropped .dtitle { color: var(--z-mut); }
+.hive .drone.dropped .dtitle { text-decoration: line-through; text-decoration-color: var(--z-faint); }
+.hive .drone.done .z-ico, .hive .drone.dropped .z-ico { opacity: .6; }
+.hive .drow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hive .dtitle { font-weight: 600; flex: 1; min-width: 120px; color: var(--z-fg); }
+.hive .dsub { font-size: 11.5px; color: var(--z-mut); display: flex; align-items: center; gap: 6px; }
+.hive .drone.working .dsub span { color: var(--z-fg); }
+.hive .drone.blocked .dsub span { color: var(--z-blood-fg); }
+.hive .dacts, aside.wide .dacts { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
+
+/* creep signals */
+.hive .sig {
+  --z-sig: var(--z-larva);
+  margin-top: 6px; padding: 7px 10px; border-radius: 8px; font-size: 12px;
+  border: 1px solid color-mix(in srgb, var(--z-sig) 30%, transparent);
+  border-left: 3px solid var(--z-sig);
+  background: color-mix(in srgb, var(--z-sig) 10%, var(--z-surface));
+}
+.hive .sig.BLOCKED, .hive .sig.ESCALATE { --z-sig: var(--z-blood); box-shadow: 0 0 16px -8px rgba(244, 63, 94, .8); }
+.hive .sig.META_REDIRECT { --z-sig: var(--z-violet); }
+.hive .sig.QUEEN_FIX { --z-sig: var(--z-acid-2); }
+
+/* ---------------------------------------------------------------- evolution chamber */
+.hive .dec {
+  margin-top: 8px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, .24);
+  background: linear-gradient(180deg, rgba(245, 158, 11, .05), transparent 60px), var(--z-surface);
+}
+.hive .dec:first-of-type { margin-top: 0; }
+.hive .dec textarea {
+  width: 100%; min-height: 56px; margin: 8px 0; padding: 7px 9px; resize: vertical;
+  border: 1px solid var(--z-border); border-radius: 8px;
+  background: var(--z-bg); color: var(--z-fg); font: inherit;
+  transition: border-color .15s, box-shadow .15s;
+}
+.hive .dec textarea::placeholder { color: var(--z-faint); }
+.hive .dec textarea:focus { outline: none; border-color: var(--z-larva); box-shadow: 0 0 0 3px var(--z-larva-soft); }
+.z-evo-history { --z-accent: var(--z-larva); margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(245, 158, 11, .3); }
+/* resolved decisions render as .dec.z-dec-resolved.<status>: outrank .hive .dec */
+.hive .dec.z-dec-resolved {
+  --z-dec: var(--z-faint);
+  margin-top: 6px; padding: 7px 10px; border-radius: 8px;
+  border: 1px solid var(--z-border); border-left: 2px solid var(--z-dec);
+  background: var(--z-surface);
+}
+.hive .z-dec-resolved .dtitle { color: var(--z-mut); }
+.hive .z-dec-resolved.approved { --z-dec: var(--z-acid); }
+.hive .z-dec-resolved.rejected { --z-dec: var(--z-blood); }
+.hive .z-dec-resolved.revised { --z-dec: var(--z-violet); }
+
+/* ---------------------------------------------------------------- reports */
+.z-rep-filters { display: inline-flex; gap: 2px; padding: 2px; margin-left: auto; border: 1px solid var(--z-border); border-radius: 9px; background: var(--z-bg); }
+/* body.view-hive prefix: these must outrank the generic .btn / .btn.ok:hover rules above */
+body.view-hive .z-rep-filters .btn { border: 0; background: transparent; color: var(--z-mut); border-radius: 7px; padding: 1px 8px; box-shadow: none; }
+body.view-hive .z-rep-filters .btn:hover { color: var(--z-fg); background: var(--z-surface-3); box-shadow: none; }
+body.view-hive .z-rep-filters .btn.ok, body.view-hive .z-rep-filters .btn.ok:hover {
+  color: var(--z-fg); background: var(--z-creep-soft);
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, .5), 0 0 10px -2px var(--z-creep-glow);
+}
+.hive .rep { padding: 9px 0; border-bottom: 1px dashed var(--z-border); }
+.hive .rep:last-child { border-bottom: 0; padding-bottom: 0; }
+.hive .rephead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; font-size: 11.5px; }
+.hive .rephead[data-hive-toggle] { cursor: pointer; border-radius: 6px; }
+.hive .rephead[data-hive-toggle]:hover { background: rgba(155, 93, 229, .07); }
+.hive .rep.unread {
+  padding-left: 10px; border-left: 2px solid var(--z-violet); border-radius: 0 8px 8px 0;
+  background: linear-gradient(90deg, var(--z-violet-soft), transparent 60%);
+}
+.hive .rep.collapsed { padding: 6px 0; }
+.hive .z-rep-preview { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.z-caste-badge {
+  --z-badge: var(--z-violet);
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 0 7px 0 5px; border-radius: 99px; line-height: 17px;
+  font-size: 10.5px; font-weight: 650; white-space: nowrap;
+  color: var(--z-badge);
+  background: color-mix(in srgb, var(--z-badge) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--z-badge) 40%, transparent);
+}
+.z-caste-badge.meta_2h {
+  color: var(--z-fg);
+  background: linear-gradient(135deg, rgba(155, 93, 229, .55), rgba(192, 132, 252, .22));
+  box-shadow: 0 0 10px -3px var(--z-creep-glow);
+}
+.z-caste-badge.queen_patrol { --z-badge: var(--z-larva); }
+.z-caste-badge.daily_sweep { --z-badge: var(--z-acid-2); }
+
+/* ---------------------------------------------------------------- queen telemetry */
+.z-ci-bar-row { display: flex; align-items: center; gap: 8px; padding: 4px 2px; font-size: 12px; min-width: 0; }
+.z-ci-bar-label { flex: 0 1 42%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--z-mut); }
+.z-ci-bar-track {
+  flex: 1 1 90px; min-width: 60px; height: 6px; border-radius: 99px; overflow: hidden;
+  background: var(--z-surface-3); box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .35);
+}
+.z-ci-bar-fill {
+  display: block; height: 100%; min-width: 4px; border-radius: inherit;
+  background: linear-gradient(90deg, var(--z-larva), var(--z-blood));
+  box-shadow: 0 0 8px rgba(244, 63, 94, .55);
+}
+.z-ci-bar-count { flex: none; font: 600 11px var(--mono); color: var(--z-blood-fg); white-space: nowrap; }
+
+/* ---------------------------------------------------------------- markdown inside the hive */
+body.view-hive .md a { color: var(--z-violet); }
+body.view-hive .md code { background: var(--z-surface-3); color: #e3d2ff; }
+body.view-hive .md h1, body.view-hive .md h2 { margin: 12px 0 4px; font-size: 13.5px; font-weight: 700; color: var(--z-fg); }
+body.view-hive .md h3, body.view-hive .md h4 { color: var(--z-violet); }
+body.view-hive .md ol { margin: 2px 0; padding-left: 20px; }
+body.view-hive .md ol li::marker, body.view-hive .md ul li::marker { color: var(--z-creep); }
+body.view-hive .md blockquote {
+  margin: 6px 0; padding: 4px 10px; border-left: 2px solid var(--z-violet); border-radius: 0 6px 6px 0;
+  background: var(--z-violet-soft); color: var(--z-mut);
+}
+body.view-hive .md pre {
+  margin: 6px 0; padding: 8px 10px; max-height: 320px; overflow: auto;
+  background: var(--z-bg); color: #ddd3f2; border: 1px solid var(--z-border); border-left: 2px solid var(--z-creep); border-radius: 8px;
+  white-space: pre; font: 11px/1.5 var(--mono);
+}
+body.view-hive .md pre code { background: none; padding: 0; color: inherit; font: inherit; }
+
+/* ---------------------------------------------------------------- drawer + drone inspector */
+body.view-hive aside, aside.wide {
+  background:
+    radial-gradient(ellipse 80% 40% at 100% 0%, rgba(155, 93, 229, .12), transparent 70%),
+    linear-gradient(180deg, var(--z-surface), var(--z-bg));
+  color: var(--z-fg);
+  border-left: 1px solid var(--z-border);
+  scrollbar-color: #3d2e60 transparent;
+}
+/* glow only while open: a closed drawer sits just off-screen and its shadow would bleed in */
+body.view-hive aside.on, aside.wide.on {
+  border-left-color: var(--z-border-glow);
+  box-shadow: -1px 0 0 rgba(155, 93, 229, .35), -18px 0 44px -14px rgba(155, 93, 229, .45);
+}
+aside.wide { width: min(720px, 100%); }
+body.view-hive aside .dhead, aside.wide .dhead { border-bottom-color: var(--z-border); background: linear-gradient(180deg, var(--z-surface-2), transparent); }
+body.view-hive aside .dhead .x:hover, aside.wide .dhead .x:hover { color: var(--z-blood-fg); }
+body.view-hive aside .dbody, aside.wide .dbody { scrollbar-width: thin; }
+body.view-hive aside .dbody h4, aside.wide .dbody h4 { color: var(--z-violet); }
+body.view-hive aside pre, aside.wide pre { background: var(--z-bg); border: 1px solid var(--z-border); color: #ddd3f2; }
+body.view-hive aside .cmd code, aside.wide .cmd code { background: var(--z-bg); border: 1px solid var(--z-border); }
+body.view-hive aside .prrow a, aside.wide .prrow a { color: var(--z-violet); }
+aside.wide .prrow { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin: 8px 0 4px; }
+aside.wide .cmd { margin-top: 8px; }
+
+.z-insp-head { align-items: center; gap: 9px; flex-wrap: wrap; }
+.z-insp-head .title { font-weight: 650; color: var(--z-fg); }
+.z-insp-head > .z-ico { filter: drop-shadow(0 0 4px currentColor); }
+
+.z-insp-meta {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px;
+  margin: 10px 0 4px; padding: 10px 12px;
+  border: 1px solid var(--z-border); border-radius: 10px;
+  background: rgba(11, 9, 18, .55);
+}
+.z-insp-kv { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12.5px; color: var(--z-fg); }
+.z-insp-kv .k { font-size: 10px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--z-faint); }
+.z-insp-kv .v { min-width: 0; overflow-wrap: anywhere; }
+.z-insp-section { margin-top: 12px; }
+.z-insp-section h4 { margin: 0 0 4px; }
+details.z-insp-section > summary {
+  cursor: pointer; font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--z-violet);
+}
+details.z-insp-section > summary::marker { color: var(--z-creep); }
+details.z-insp-section[open] > summary { margin-bottom: 6px; }
+
+/* Parsed / Raw toggle renders as .tabs.z-insp-tabs > .tab(.on): outrank the header .tabs/.tab rules */
+aside.wide .tabs.z-insp-tabs {
+  display: inline-flex; gap: 2px; padding: 2px; margin: 4px 0 8px;
+  border: 1px solid var(--z-border); border-radius: 9px; background: var(--z-bg); box-shadow: none;
+}
+aside.wide .z-insp-tabs .tab { padding: 3px 11px; border-radius: 7px; font-size: 11.5px; font-weight: 600; color: var(--z-mut); background: transparent; box-shadow: none; }
+aside.wide .z-insp-tabs .tab:hover { color: var(--z-fg); background: var(--z-surface-3); }
+aside.wide .z-insp-tabs .tab.on, aside.wide .z-insp-tabs .tab.on:hover {
+  color: var(--z-fg); background: var(--z-creep-soft);
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, .5), 0 0 10px -2px var(--z-creep-glow);
+}
+
+.z-live-badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 0 8px 0 6px; border-radius: 99px;
+  font: 700 10px/17px var(--mono); letter-spacing: .14em; text-transform: uppercase;
+  color: var(--z-acid); background: var(--z-acid-soft);
+  border: 1px solid rgba(57, 255, 136, .45); box-shadow: 0 0 10px -2px rgba(57, 255, 136, .45);
+}
+.z-live-badge::before {
+  content: ""; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--z-acid); box-shadow: 0 0 6px var(--z-acid);
+  animation: z-blink 1.4s ease-in-out infinite;
+}
+
+/* parsed log stream: a creep vein spine with one node per event */
+.z-stream { position: relative; display: flex; flex-direction: column; gap: 5px; padding-left: 14px; margin-top: 4px; }
+.z-stream::before {
+  content: ""; position: absolute; left: 4px; top: 6px; bottom: 6px; width: 2px; border-radius: 2px;
+  background: linear-gradient(180deg, var(--z-creep), rgba(155, 93, 229, .12));
+}
+.z-ev {
+  --z-ev-c: var(--z-mut);
+  position: relative;
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 3px 8px;
+  padding: 5px 9px; border-radius: 8px;
+  border: 1px solid var(--z-border); border-left: 2px solid var(--z-ev-c);
+  background: var(--z-surface);
+}
+.z-ev::before {
+  content: ""; position: absolute; left: -13px; top: 10px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--z-ev-c); box-shadow: 0 0 5px var(--z-ev-c);
+}
+.z-ev-kind {
+  padding: 0 5px; border-radius: 4px; white-space: nowrap;
+  font: 700 9.5px/16px var(--mono); letter-spacing: .08em; text-transform: uppercase;
+  color: var(--z-ev-fg, var(--z-ev-c)); background: color-mix(in srgb, var(--z-ev-c) 15%, transparent);
+}
+.z-ev-text { min-width: 0; font-size: 12px; color: var(--z-fg); overflow-wrap: anywhere; }
+.z-ev-detail {
+  margin-top: 4px; padding: 4px 7px; max-height: 180px; overflow: auto;
+  border-radius: 6px; background: var(--z-bg);
+  font: 11px/1.45 var(--mono); color: var(--z-mut); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.z-ev.tool { --z-ev-c: var(--z-violet); }
+.z-ev.shell { --z-ev-c: var(--z-acid); }
+.z-ev.edit { --z-ev-c: var(--z-larva); }
+.z-ev.msg { --z-ev-c: var(--z-fg); }
+.z-ev.err { --z-ev-c: var(--z-blood); --z-ev-fg: var(--z-blood-fg); background: color-mix(in srgb, var(--z-blood) 9%, var(--z-surface)); }
+.z-ev.err .z-ev-text { color: #ffd5dc; }
+.z-ev.meta { --z-ev-c: var(--z-faint); --z-ev-fg: var(--z-mut); background: transparent; border-style: dashed; border-left-style: solid; }
+.z-ev.meta .z-ev-text { color: var(--z-mut); }
+.z-raw-log {
+  max-height: none; margin: 0; padding: 10px 12px; overflow: auto;
+  border: 1px solid var(--z-border); border-radius: 10px;
+  background: var(--z-bg); color: #ddd3f2;
+  font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* ---------------------------------------------------------------- bio-pulse animations
+   Opacity-only keyframes, so the compositor runs them without repainting the page. */
+@keyframes z-glow { 50% { opacity: .9; } }
+@keyframes z-blink { 50% { opacity: .35; } }
+
+@media (prefers-reduced-motion: reduce) {
+  body.view-hive *, body.view-hive *::before, body.view-hive *::after,
+  aside.wide, aside.wide *, aside.wide *::before, aside.wide *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+  /* SMIL motion in the topology map (moving sparks, expanding halos) ignores CSS animation rules */
+  .z-spark, .z-halo { display: none; }
+}
+
+/* ---------------------------------------------------------------- narrow windows */
 @media (max-width: 720px) {
-  .hive.on { display: flex; flex-direction: column; }
+  .hive.on { display: flex; flex-direction: column; padding: 10px; overflow: visible; }
+  .hive .panel { padding: 11px 12px; }
+  /* the title takes the first line; the caste icon, label, and status chips wrap beneath it */
+  .hive .dtitle { order: -1; flex-basis: 100%; min-width: 0; }
+  .z-supply-strip { flex-basis: 100%; }
+  .z-rep-filters { margin-left: 0; max-width: 100%; overflow-x: auto; }
+  .z-topo-wrap { overflow-x: auto; }
+  .z-topo-svg { min-width: 520px; }
+  .z-ci-bar-row { flex-wrap: wrap; }
+  .z-ci-bar-label { flex-basis: 100%; }
+  aside.wide { width: 100%; }
+  .z-insp-meta { grid-template-columns: minmax(0, 1fr); }
+  body.view-hive header { gap: 6px 10px; }
 }
