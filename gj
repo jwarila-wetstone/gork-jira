@@ -5319,15 +5319,20 @@ function tick() {
   $('live').classList.toggle('off', off);
   $('live').title = !lastOk ? 'connecting…' : off ? 'disconnected, retrying' : 'live, refreshes every 5s';
 }
+let refreshSeq = 0;
 async function refresh() {
+  const seq = ++refreshSeq;
   try {
     const [rb, rh] = await Promise.all([
       fetch('/api/board', {cache: 'no-store'}),
       fetch('/api/hive', {cache: 'no-store'}),
     ]);
     if (!rb.ok) throw new Error(rb.status);
-    data = await rb.json();
-    if (rh.ok) hiveData = await rh.json();
+    const nextData = await rb.json();
+    const nextHive = rh.ok ? await rh.json() : null;
+    if (seq !== refreshSeq) return;
+    data = nextData;
+    if (nextHive !== null) hiveData = nextHive;
     lastOk = Date.now();
     render();
   } catch (e) {}

@@ -2355,6 +2355,22 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   sandbox.renderHive();
   const reopenedVal = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
   if (reopenedVal !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(reopenedVal));
+
+  // Out-of-order refreshes must discard stale responses and preserve drafts
+  let finishStale = null;
+  const staleSample = { ...sample, open_decisions: [], summary: { ...sample.summary, open_decisions: 0 } };
+  sandbox.fetch = url => url.includes('board')
+    ? new Promise(r => { finishStale = () => r({ ok: true, status: 200, json: async () => ({ efforts: [] }) }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => staleSample });
+  const pStale = sandbox.refresh();
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  draftEl = { dataset: { decInput: '4' }, value: 'unsent draft', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  finishStale();
+  await pStale;
+  sandbox.renderHive();
+  const afterStale = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterStale !== 'unsent draft') throw new Error('stale refresh discarded draft: ' + JSON.stringify(afterStale));
   sandbox.fetch = origFetch;
 
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
