@@ -2188,6 +2188,45 @@ const okJson = (obj) => ({ ok: true, json: () => Promise.resolve(obj) });
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
 
+        # Race 3: starting summary() while a drone log fetch is pending must invalidate the inspector
+        sum_script = r"""
+const fs = require('fs'), vm = require('vm');
+const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
+const els = {}, hooks = {}, pend = [];
+const elem = (id) => els[id] ??= ({
+  value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
+  classList: { add() {}, remove() {}, toggle() {} },
+  setAttribute() {}, addEventListener() {}, querySelector() { return null; },
+});
+const sandbox = {
+  console,
+  document: { getElementById: elem, querySelectorAll: () => [], addEventListener: (n, fn) => { hooks[n] = fn; }, body: elem('body') },
+  location: { hash: '#hive' }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
+  fetch: (url) => new Promise((resolve, reject) => pend.push({ url, respond: (body, ok = true) => resolve({ ok, json: () => Promise.resolve(body) }), reject })),
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
+  if (tag[2].startsWith('setView(view)')) continue;
+  vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
+}
+const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
+(async () => {
+  const pLog = click('[data-hive-act]', { hiveAct: 'log', id: '2' });
+  const pSum = click('[data-sum]', { sum: 'daily' });
+  pend[0].respond({ id: 2, title: 'stale log', log_path: '/t2', log: 'STALE', events: [], task: { id: 2, title: 'stale log', status: 'done', live: { pid_alive: false }, prs: [] } });
+  await pLog;
+  pend[1].respond({ text: 'Daily summary body', created_at: 1000 });
+  await pSum;
+  if (!els.drawer.innerHTML.includes('Daily summary body')) {
+    throw new Error('stale drone log clobbered summary: ' + els.drawer.innerHTML);
+  }
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p2 = subprocess.run([node, "-e", sum_script, str(HERE / "gj"), str(HERE / "ui")],
+                            capture_output=True, text=True)
+        self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"
         c1 = brain / "conv-alpha" / ".system_generated/logs"
