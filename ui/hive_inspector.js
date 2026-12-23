@@ -1,44 +1,187 @@
 (function () {
   const HiveUI = (window.HiveUI = window.HiveUI || {});
-  let activeToken = 0;
-  let seq = 0;
+  let active = null;
 
   function close() {
-    activeToken = 0;
+    if (!active) return;
+    clearInterval(active.timer);
+    active.controller.abort();
+    active = null;
   }
 
-  async function open(id, host) {
+  function glyph(name) {
+    return HiveUI.icons?.glyph?.(name, { size: 13, title: '' }) || '';
+  }
+
+  function runtime(task) {
+    if (!task.started_at) return '—';
+    const running = task.live?.pid_alive || ['claimed', 'in_progress'].includes(task.status);
+    const end = task.finished_at || (running ? Date.now() / 1000 : task.updated_at);
+    const seconds = Math.max(0, Math.floor(end - task.started_at));
+    const minutes = Math.floor(seconds / 60);
+    if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+    return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+  }
+
+  function header(task, esc) {
+    const caste = HiveUI.icons?.caste?.(esc(task.harness || 'unknown'), { size: 24, title: '' }) || '';
+    const status = task.status === 'blocked' ? 'bad' : task.status === 'done' ? 'ok' : '';
+    return `${caste}<span class="title">#${esc(task.id)} ${esc(task.title)}</span>
+      <span class="chip ${status}">${esc(task.status)}</span>
+      ${task.live?.pid_alive ? '<span class="z-live-badge">LIVE</span>' : ''}
+      <button class="x" data-act="close" aria-label="Close inspector" title="Close (Esc)">×</button>`;
+  }
+
+  function metadata(task, host) {
     const { esc } = host;
-    const token = ++seq;
+    const label = HiveUI.icons?.label?.(task.harness) || task.harness || 'Unassigned';
+    const kv = (key, value) => `<div class="z-insp-kv"><span class="k">${esc(key)}</span>
+      <span class="v">${esc(value ?? '—')}</span></div>`;
+    const prs = (task.prs || []).map(host.prChip).join('');
+    return `<div class="z-insp-meta">
+        ${kv('Caste / Harness', [label, task.model].filter(Boolean).join(' · '))}
+        ${kv('Assignee', task.assignee || 'Unassigned')}
+        ${kv('Swarm', task.swarm_name)}
+        <div class="z-insp-kv"><span class="k">${task.live?.pid_alive ? 'Elapsed' : 'Runtime'}</span>
+          <span class="v" data-runtime></span></div>
+        ${task.exit_code != null ? kv('Exit Code', task.exit_code) : ''}
+        ${kv('Branch', task.branch || '—')}
+        ${kv('Worktree', task.worktree || '—')}
+      </div>
+      ${prs ? `<div class="prrow">${glyph('pr')} ${prs}</div>` : ''}
+      ${task.resume ? `<div class="cmd"><code>${esc(task.resume)}</code>
+        <button class="btn sm" data-hive-act="copy" data-v="${esc(task.resume)}">${glyph('copy')} Copy resume</button></div>` : ''}
+      <div class="dacts">
+        ${task.live?.pid_alive ? `<button class="btn sm bad" data-hive-act="kill" data-id="${esc(task.id)}">${glyph('kill')} Kill</button>` : ''}
+        ${task.status === 'proposed' ? `<button class="btn sm ok" data-hive-act="promote" data-id="${esc(task.id)}">${glyph('promote')} Queue</button>` : ''}
+      </div>`;
+  }
+
+  function sections(task, esc) {
+    const spec = task.spec || 'No brief provided.';
+    const short = spec.length <= 400 && spec.split('\n').length <= 6;
+    return `${task.blocker ? `<section class="z-insp-section"><h4>Blocker</h4>
+        <div class="txt why">${esc(task.blocker)}</div></section>` : ''}
+      ${task.result_summary ? `<section class="z-insp-section"><h4>Result Summary</h4>
+        <div class="txt" style="white-space:pre-wrap">${esc(task.result_summary)}</div></section>` : ''}
+      <details class="z-insp-section" ${short ? 'open' : ''}><summary>Brief / Spec</summary>
+        <div class="txt" style="white-space:pre-wrap">${esc(spec)}</div></details>`;
+  }
+
+  function stream(data, tab, esc) {
+    if (tab === 'raw') return `<pre class="z-raw-log" title="${esc(data.log_path)}">${esc(data.log || '')}</pre>`;
+    const events = (data.events || []).map(event => `<div class="z-ev ${esc(event.kind)}">
+      <span class="z-ev-kind">${esc(event.kind)}</span>
+      <div class="z-ev-text">${esc(event.title)}
+        ${event.detail ? `<div class="z-ev-detail">${esc(event.detail)}</div>` : ''}
+      </div></div>`).join('');
+    return `<div class="z-stream">${events || '<div class="hint">No stream events yet.</div>'}</div>`;
+  }
+
+  function open(id, host) {
+    const { esc } = host;
+    // Mount once. The host invokes the previous drawer's cleanup on every open.
     host.openDrawerHtml(
-      `<div class="dhead"><span class="title">Drone task #${id} log</span><button class="x" data-act="close">×</button></div>`
-      + `<div class="dbody"><div class="wait"><span class="pulse"></span>Loading log…</div></div>`,
+      `<div class="dhead z-insp-head"><span class="title">Drone #${esc(id)}</span>
+        <button class="x" data-act="close" aria-label="Close inspector">×</button></div>
+      <div class="dbody">
+        <div class="z-insp-info"></div>
+        <div class="z-insp-notes"></div>
+        <div class="z-insp-notice" role="status"><div class="wait"><span class="pulse"></span>Loading log…</div></div>
+        <section class="z-insp-section" hidden>
+          <div class="tabs z-insp-tabs" role="group" aria-label="Log format">
+            <button class="tab on" data-log-tab="parsed" aria-pressed="true">${glyph('log')} Parsed Stream</button>
+            <button class="tab" data-log-tab="raw" aria-pressed="false">${glyph('raw')} Raw JSONL</button>
+          </div>
+          <div class="z-insp-log"></div>
+        </section>
+      </div>`,
       { wide: true, onClose: close }
     );
-    activeToken = token;
-    try {
-      const resp = await fetch('/api/drone/log?id=' + id, { cache: 'no-store' });
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || resp.statusText || ('HTTP ' + resp.status));
-      }
-      const r = await resp.json();
-      if (activeToken !== token) return;
-      host.openDrawerHtml(
-        `<div class="dhead"><span class="title">Task #${id} · ${esc(r.title || '')}</span><button class="x" data-act="close">×</button></div>`
-        + `<div class="dbody"><h4>${esc(r.log_path || '')}</h4><pre style="max-height:none">${esc(r.log || '(empty)')}</pre></div>`,
-        { wide: true, onClose: close }
-      );
-      activeToken = token;
-    } catch (e) {
-      if (activeToken !== token) return;
-      host.openDrawerHtml(
-        `<div class="dhead"><span class="title">Task #${id}</span><button class="x" data-act="close">×</button></div>`
-        + `<div class="dbody"><div class="txt why">${esc(e.message)}</div></div>`,
-        { wide: true, onClose: close }
-      );
-      activeToken = token;
+    const session = { controller: new AbortController(), timer: null };
+    active = session;
+    const drawer = host.$('drawer');
+    const body = drawer.querySelector('.dbody');
+    const tabs = body.querySelector('.z-insp-tabs');
+    const log = body.querySelector('.z-insp-log');
+    const notice = body.querySelector('.z-insp-notice');
+    let data, tab = 'parsed', loading = false;
+    let lastHeader, lastMetadata;
+
+    function renderLog() {
+      const old = log.firstElementChild;
+      const top = old?.scrollTop || 0;
+      const follow = !old || old.scrollHeight - old.clientHeight - top <= 2;
+      log.innerHTML = stream(data, tab, esc);
+      const next = log.firstElementChild;
+      next.scrollTop = follow ? next.scrollHeight : top;
     }
+
+    tabs.addEventListener('click', ev => {
+      const button = ev.target.closest('[data-log-tab]');
+      if (!button || !data || button.dataset.logTab === tab) return;
+      tab = button.dataset.logTab;
+      for (const el of tabs.querySelectorAll('button')) {
+        el.classList.toggle('on', el === button);
+        el.setAttribute('aria-pressed', String(el === button));
+      }
+      renderLog();
+    });
+    // A proposed task has no live poll to refresh its status after Queue.
+    body.addEventListener('click', ev => {
+      if (ev.target.closest('[data-hive-act="promote"]')) host.closeDrawer();
+    });
+
+    function render(next) {
+      const task = next.task;
+      const top = body.scrollTop;
+      const follow = top > 0 && body.scrollHeight - body.clientHeight - top <= 2;
+      notice.innerHTML = '';
+      // Leave focused buttons and the resume command in place as the clock ticks.
+      const head = header(task, esc);
+      const info = metadata(task, host);
+      if (head !== lastHeader) drawer.querySelector('.z-insp-head').innerHTML = head;
+      if (info !== lastMetadata) body.querySelector('.z-insp-info').innerHTML = info;
+      lastHeader = head;
+      lastMetadata = info;
+      body.querySelector('[data-runtime]').innerHTML = esc(runtime(task));
+      const prev = data?.task;
+      if (!prev || prev.spec !== task.spec || prev.blocker !== task.blocker || prev.result_summary !== task.result_summary) {
+        const notes = body.querySelector('.z-insp-notes');
+        const expanded = notes.querySelector('details')?.open;
+        notes.innerHTML = sections(task, esc);
+        if (expanded != null) notes.querySelector('details').open = expanded;
+      }
+      tabs.parentElement.hidden = false;
+      const changed = !data || data.log !== next.log || data.log_path !== next.log_path;
+      data = next;
+      if (changed) renderLog();
+      body.scrollTop = follow ? body.scrollHeight : top;
+    }
+
+    async function refresh() {
+      if (loading || active !== session) return;
+      loading = true;
+      try {
+        const response = await fetch('/api/drone/log?id=' + encodeURIComponent(id), {
+          cache: 'no-store', signal: session.controller.signal,
+        });
+        const next = await response.json();
+        if (active !== session) return;
+        if (!response.ok) {
+          if (response.status === 404) clearInterval(session.timer);
+          throw new Error(next.error || response.statusText);
+        }
+        if (!next.task.live?.pid_alive) clearInterval(session.timer);
+        else if (session.timer === null) session.timer = setInterval(refresh, 2500);
+        render(next);
+      } catch (e) {
+        if (active === session) notice.innerHTML = `<div class="txt why">${esc(e.message)}</div>`;
+      } finally {
+        loading = false;
+      }
+    }
+    return refresh();
   }
 
   HiveUI.inspector = { open, close };

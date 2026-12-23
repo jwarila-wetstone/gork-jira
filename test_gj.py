@@ -1727,6 +1727,71 @@ class Mcp(unittest.TestCase):
         self.assertIn("core gj tables", resps[5]["result"]["content"][0]["text"])
 
 
+class DroneLog(unittest.TestCase):
+    def test_claude(self):
+        lines = [
+            {"type": "system", "subtype": "init", "model": "sonnet"},
+            {"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "Checking the tests"},
+                {"type": "tool_use", "name": "Bash", "input": {"command": "python3 test_gj.py"}},
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": "gj"}},
+                {"type": "tool_use", "name": "Write", "input": {"file_path": "example.txt"}},
+                {"type": "tool_use", "name": "Grep", "input": {"pattern": "needle"}},
+            ]}},
+            {"type": "result", "is_error": False, "result": "All passed"},
+            {"type": "result", "is_error": True, "result": "Out of turns"},
+        ]
+        events = gj.parse_drone_log_events("\n".join(map(json.dumps, lines)))
+        self.assertEqual([e["kind"] for e in events], ["meta", "msg", "shell", "edit", "edit", "tool", "msg", "err"])
+        for event, expected in zip(events, ["sonnet", "Checking", "python3", "gj", "example.txt", "needle",
+                                            "All passed", "Out of turns"]):
+            self.assertEqual(set(event), {"kind", "title", "detail"})
+            self.assertIn(expected, event["title"] + event["detail"])
+
+    def test_codex(self):
+        lines = [
+            {"type": "thread.started", "thread_id": "codex-123"},
+            {"type": "item.started", "item": {"type": "command_execution", "command": "pwd"}},
+            {"type": "item.completed", "item": {"type": "command_execution", "command": "pwd",
+                                                "aggregated_output": "/tmp/hive", "exit_code": 0}},
+            {"type": "item.completed", "item": {"type": "file_change", "changes": [
+                {"kind": "update", "path": "gj"}, {"kind": "add", "path": "tests.py"}]}},
+            {"type": "item.started", "item": {"type": "mcp_tool_call", "server": "gj", "tool": "schema"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Finished"}},
+            {"type": "item.completed", "item": {"type": "error", "message": "Bad item"}},
+            {"type": "error", "message": "Disconnected"},
+            {"type": "turn.failed", "error": {"message": "No connection"}},
+        ]
+        events = gj.parse_drone_log_events("\n".join(map(json.dumps, lines)))
+        self.assertEqual([e["kind"] for e in events],
+                         ["meta", "shell", "shell", "edit", "tool", "msg", "err", "err", "err"])
+        for event, expected in zip(events, ["codex-123", "pwd", "/tmp/hive", "tests.py", "schema",
+                                            "Finished", "Bad item", "Disconnected", "No connection"]):
+            self.assertIn(expected, event["title"] + event["detail"])
+
+    def test_supervisor_plain_and_malformed_lines(self):
+        raw = ('\n--- spawn 12:00 (pid 1) ---\nstarting up\n--- resume 12:01 (pid 2) ---\n'
+               '--- supervisor error: no binary ---\nERROR: missing file\n'
+               '{"type":"assistant","message":null}\n{"type":"item.started","item":[]}\n{"unfinished":')
+        events = gj.parse_drone_log_events(raw)
+        self.assertEqual([e["kind"] for e in events], ["meta", "meta", "meta", "err", "err", "meta"])
+        self.assertIn("supervisor error", events[3]["title"])
+        self.assertIn("unfinished", events[-1]["title"])
+        self.assertEqual(gj.parse_drone_log_events("", max_events=3), [])
+        self.assertEqual(gj.parse_drone_log_events(raw, max_events=0), [])
+        self.assertEqual(gj.parse_drone_log_events(raw, max_events=2), events[-2:])
+
+    def test_clip_and_cap_individual_events_within_one_line(self):
+        raw = json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": value} for value in ("first", "second", "x" * 10000)]}})
+        events = gj.parse_drone_log_events(raw, max_events=2)
+        self.assertEqual([e["kind"] for e in events], ["msg", "msg"])
+        self.assertIn("second", events[0]["title"])
+        for key in ("title", "detail"):
+            self.assertLessEqual(len(events[1][key]), 2000)
+            self.assertTrue(events[1][key].endswith("…"))
+
+
 class Hive(unittest.TestCase):
     def setUp(self):
         self.prev_db = gj.DB_PATH
@@ -2000,6 +2065,104 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
         th2.join()
         self.assertIn("DESIGN", out2.getvalue())
         self.assertIn("new API shape", out2.getvalue())
+
+    def _serve_json(self):
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        def get_json(path):
+            with urllib.request.urlopen("http://127.0.0.1:%d%s" % (srv.server_port, path)) as response:
+                self.assertEqual(response.status, 200)
+                return json.load(response)
+
+        return get_json
+
+    def test_drone_log_http(self):
+        conn = gj.db()
+        self.addCleanup(conn.close)
+        sw = gj.hive_swarm_create(conn, "inspect", repo_root=str(self.repo))
+        task = gj.hive_task_create(conn, "inspect", "Fix it", spec="Check the logs", harness="codex",
+                                   model="test", assignee="drone", branch="fix", worktree="/tmp/demo repo")
+        get_json = self._serve_json()
+        url = "/api/drone/log?id=%d" % task["id"]
+        log_file = self.tmp / "drone.jsonl"
+        for path in ("", str(log_file)):
+            conn.execute("UPDATE hive_tasks SET log_path = ? WHERE id = ?", (path, task["id"]))
+            conn.commit()
+            res = get_json(url)
+            self.assertEqual((res["log_path"], res["log"], res["events"]), (path, "", []))
+            self.assertEqual(res["task"]["swarm_name"], "inspect")
+            self.assertEqual(res["task"]["swarm_id"], sw["id"])
+            self.assertEqual(res["task"]["prs"], [])
+            self.assertEqual(res["task"]["resume"], "")
+            self.assertFalse(res["task"]["live"]["pid_alive"])
+            for field in ("id", "title", "spec", "status", "harness", "model", "assignee", "worktree", "branch",
+                          "session_id", "exit_code", "result_summary", "blocker", "created_at", "started_at",
+                          "finished_at", "updated_at"):
+                self.assertEqual(res["task"][field], task[field])
+
+        raw = '--- spawn test ---\n{"type":"item.completed","item":{"type":"agent_message","text":"Ready"}}\n'
+        log_file.write_text(raw)
+        eid = conn.execute("INSERT INTO efforts(title, created_at, updated_at) VALUES ('fix', 1, 1)").lastrowid
+        pr_url = gj.add_pr(conn, eid, "https://github.com/org/demo/pull/12")
+        conn.execute("UPDATE hive_tasks SET effort_id = ?, session_id = 'test-sid', exit_code = 0, "
+                     "result_summary = 'Ready', status = 'pr_open' WHERE id = ?", (eid, task["id"]))
+        conn.commit()
+        res = get_json(url)
+        self.assertEqual((res["id"], res["title"], res["log_path"], res["log"]),
+                         (task["id"], task["title"], str(log_file), raw))
+        self.assertEqual([e["kind"] for e in res["events"]], ["meta", "msg"])
+        detail = res["task"]
+        self.assertEqual(detail["exit_code"], 0)
+        self.assertEqual(detail["result_summary"], "Ready")
+        self.assertEqual(detail["resume"], "cd '/tmp/demo repo' && codex resume test-sid")
+        self.assertEqual([p["url"] for p in detail["prs"]], [pr_url])
+        self.assertNotIn("launch_token", detail)
+        self.assertNotIn("launch_prompt", detail)
+        self.assertEqual(detail["status"], "pr_open")
+        conn.execute("UPDATE efforts SET status = 'done' WHERE id = ?", (eid,))
+        conn.commit()
+        self.assertEqual(get_json(url)["task"]["status"], "done")
+
+    def test_hive_history_and_stats_http(self):
+        get_json = self._serve_json()
+        self.assertEqual(get_json("/api/hive")["recent_decisions"], [])
+        conn = gj.db()
+        self.addCleanup(conn.close)
+        first = gj.hive_swarm_create(conn, "first", repo_root=str(self.repo))["id"]
+        second = gj.hive_swarm_create(conn, "second", repo_root=str(self.repo))["id"]
+        now = gj.now()
+        conn.executemany(
+            "INSERT INTO hive_tasks(swarm_id, title, status, finished_at, created_at, updated_at) "
+            "VALUES (?, 'task', ?, ?, ?, ?)",
+            [(first, "done", now - 60, now - 100, now), (first, "done", 0, now - 100, now),
+             (first, "done", now - 90000, now - 91000, now), (first, "queued", 0, now, now)])
+        conn.executemany(
+            "INSERT INTO hive_decisions(swarm_id, title, context_md, status, created_at, decided_at) "
+            "VALUES (?, ?, 'context', ?, ?, ?)",
+            [(first, str(i), "approved", 0, i) for i in range(10)] + [
+                (first, "fallback", "revised", 15, None), (second, "tie", "rejected", 1, 15),
+                (second, "open", "open", 20, None), (first, "pending", "discussing", 21, 22)])
+        conn.commit()
+
+        hive = get_json("/api/hive")
+        self.assertEqual([d["title"] for d in hive["recent_decisions"]],
+                         ["tie", "fallback", "9", "8", "7", "6", "5", "4", "3", "2"])
+        self.assertEqual(hive["recent_decisions"][0]["swarm_name"], "second")
+        self.assertEqual(hive["summary"]["open_decisions"], 2)
+        stats = {s["name"]: s["stats"] for s in hive["swarms"]}
+        self.assertEqual(stats["first"], {"counts_by_status": {"done": 3, "queued": 1}, "completed_24h": 2})
+        self.assertEqual(stats["second"], {"counts_by_status": {}, "completed_24h": 0})
+        scoped = get_json("/api/hive?swarm=first")
+        self.assertEqual([d["title"] for d in scoped["recent_decisions"]],
+                         ["fallback", "9", "8", "7", "6", "5", "4", "3", "2", "1"])
+        self.assertEqual([s["stats"] for s in scoped["swarms"]], [stats["first"]])
 
     def test_hive_http_endpoints_and_mcp_tools(self):
         import threading
