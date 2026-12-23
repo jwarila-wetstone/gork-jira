@@ -2312,6 +2312,13 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   if (els.hive.innerHTML.includes('two hour report')) throw new Error('report filter failed');
   if (!els.hive.innerHTML.includes('Overmind draft text')) throw new Error('draft not preserved across rerender');
 
+  // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
+  await click('[data-view]', { view: 'efforts' });
+  if (els.hive.classes.has('on')) throw new Error('#hive still has .on after switching to efforts');
+  if (els.board.classes.has('off')) throw new Error('#board still has .off after switching to efforts');
+  if (els.body.classes.has('view-hive')) throw new Error('body still has .view-hive after switching to efforts');
+  await click('[data-view]', { view: 'hive' });
+
   // Missing required module clears stale Efforts counts and displays explicit asset error with Reload
   els.counts.innerHTML = '<span class="count">stale efforts</span>';
   delete sandbox.window.HiveUI.topology;
@@ -2327,6 +2334,9 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
                             capture_output=True, text=True, timeout=30)
         self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
         self.assertEqual(p3.stdout.strip(), "OK")
+        inline_css = gj.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
+        self.assertIn(".hive:not(.on) { display:none }", inline_css)
+        self.assertIn(".hive { flex:1; min-height:0; overflow-y:auto }", inline_css)
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"

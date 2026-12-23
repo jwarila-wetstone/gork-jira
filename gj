@@ -5021,6 +5021,8 @@ pre { white-space:pre-wrap; background:var(--soft); padding:8px 10px; border-rad
 .toast.on { opacity:1 }
 
 .board.off { display:none }
+.hive { flex:1; min-height:0; overflow-y:auto }
+.hive:not(.on) { display:none }
 
 /* narrow window: stack the columns and let the page scroll */
 @media (max-width:720px) {
