@@ -2222,7 +2222,7 @@ const elem = (id) => els[id] ??= ({
 });
 const sandbox = {
   console,
-  document: { getElementById: elem, querySelectorAll: () => [], addEventListener: (n, fn) => { hooks[n] = fn; }, body: elem('body') },
+  document: { getElementById: elem, querySelectorAll: () => [], addEventListener: (n, fn) => { (hooks[n] ||= []).push(fn); }, body: elem('body') },
   location: { hash: '#hive' }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
   fetch: (url) => new Promise((resolve, reject) => pend.push({ url, respond: (body, ok = true) => resolve({ ok, json: () => Promise.resolve(body) }), reject })),
 };
@@ -2232,11 +2232,16 @@ for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s
   if (tag[2].startsWith('setView(view)')) continue;
   vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
 }
-const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
+const click = (attr, dataset) => {
+  const ev = { target: { closest: sel => sel === attr ? { dataset } : null } };
+  let res;
+  for (const fn of (hooks.click || [])) res = fn(ev);
+  return res;
+};
 (async () => {
   // Race 3: Escape closes drawer while drone log fetch is pending; delayed response must not reopen
   const pEsc = click('[data-hive-act]', { hiveAct: 'log', id: '1' });
-  hooks.keydown({ key: 'Escape' });
+  for (const fn of (hooks.keydown || [])) fn({ key: 'Escape' });
   pend[0].respond({ id: 1, title: 'esc log', log_path: '/t1', log: 'STALE_ESC', events: [], task: { id: 1, title: 'esc log', status: 'done', live: { pid_alive: false }, prs: [] } });
   await pEsc;
   if (vm.runInContext('drawerOpen', sandbox)) throw new Error('Escape race reopened drawer');
@@ -2289,7 +2294,7 @@ const sandbox = {
     getElementById: elem,
     querySelector: (sel) => sel.includes('data-dec-input') ? draftEl : null,
     querySelectorAll: (sel) => sel.includes('data-dec-input') && draftEl ? [draftEl] : [],
-    addEventListener: (n, fn) => { hooks[n] = fn; },
+    addEventListener: (n, fn) => { (hooks[n] ||= []).push(fn); },
     body: elem('body'),
     activeElement: null,
   },
@@ -2301,7 +2306,12 @@ vm.createContext(sandbox);
 for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
   vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
 }
-const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
+const click = (attr, dataset) => {
+  const ev = { target: { closest: sel => sel === attr ? { dataset } : null } };
+  let res;
+  for (const fn of (hooks.click || [])) res = fn(ev);
+  return res;
+};
 (async () => {
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
@@ -2571,6 +2581,81 @@ console.log('OK');
         css = (HERE / "ui" / "hive.css").read_text()
         self.assertEqual(css.count("{"), css.count("}"))
         self.assertIn("overflow-wrap: anywhere;", css)
+
+    def test_hive_topology_rendering_and_keyboard(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const fs = require('fs'), vm = require('vm');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let keydown = null, drawerOpen = false;
+const sandbox = {
+  window: { HiveHost: { esc, ago: () => '2m' } },
+  document: {
+    activeElement: null,
+    addEventListener: (n, fn) => { if (n === 'keydown') keydown = fn; },
+    querySelector: (sel) => sel === '#drawer.on' && drawerOpen ? {} : null,
+  },
+  MouseEvent: function(type, opts) { this.type = type; this.opts = opts; },
+};
+sandbox.window.matchMedia = () => ({ matches: false });
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
+vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);
+const topo = sandbox.window.HiveUI.topology;
+
+// Empty swarm
+const emptySvg = topo.renderSwarmMap({ id: 1, name: 'hive', max_supply: 10, active_supply: 0, status: 'active', tasks: [] });
+if (!emptySvg.includes('No brood hatched')) throw new Error('missing idle empty state');
+
+// 25 mixed tasks: cap at 10 plotted + overflow badge, XSS escaping, OPEN-only merge-gate PR filter
+const tasks = [];
+for (let i = 1; i <= 25; i++) {
+  tasks.push({
+    id: i, title: i === 1 ? '<script>x</script>' : 'Task ' + i,
+    status: i <= 2 ? 'in_progress' : i === 3 ? 'pr_open' : i === 4 ? 'blocked' : 'done',
+    harness: i % 2 ? 'claude' : 'codex', assignee: 'drone-' + i, updated_at: 1000 + i,
+    prs: i === 3 ? [{ number: 9, state: '' }, { number: 10, state: 'MERGED' }, { number: 11, state: 'OPEN' }, { number: 12, state: 'CLOSED' }] : [],
+  });
+}
+const fullSvg = topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
+if (fullSvg.includes('<script>x</script>') || !fullSvg.includes('&lt;script&gt;x&lt;/script&gt;')) throw new Error('title not escaped');
+if (!fullSvg.includes('+15 archived')) throw new Error('missing +15 archived overflow badge');
+if (fullSvg.includes('PR #9') || fullSvg.includes('PR #10') || fullSvg.includes('PR #12') || !fullSvg.includes('PR #11')) throw new Error('PR state filter failed');
+if (!fullSvg.includes('data-topo-id="zt-2"') || !fullSvg.includes('data-hive-scroll="topo:zt-2"')) throw new Error('missing topo scroll attrs');
+
+// Supply strip has 10 cocoon pips and labels pr_open accurately as PR open
+const strip = topo.renderSupplyStrip({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
+if ((strip.match(/class="z-pip /g) || []).length !== 10) throw new Error('expected 10 pips');
+if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
+
+// Horizontal scroll preservation across rerender microtask
+let currentWrap = { scrollLeft: 140 };
+const nextWrap = { scrollLeft: 0 };
+sandbox.document.querySelector = (sel) => sel === '#drawer.on' && drawerOpen ? {} : (sel === '.z-topo-wrap[data-topo-id="zt-2"]' ? currentWrap : null);
+topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
+currentWrap = nextWrap;
+Promise.resolve().then(() => {
+  if (nextWrap.scrollLeft !== 140) { console.error('scrollLeft not preserved:', nextWrap.scrollLeft); process.exit(1); }
+  console.log('OK');
+});
+
+// Keyboard Enter/Space ignores key repeat and ignores when drawer is already open
+let clicks = 0;
+const nodeEl = { matches: sel => sel === '.z-node[data-hive-act]', dispatchEvent: () => { clicks++; } };
+let prevented = 0;
+keydown({ key: 'Enter', repeat: false, target: nodeEl, preventDefault: () => { prevented++; } });
+keydown({ key: 'Enter', repeat: true, target: nodeEl, preventDefault: () => { prevented++; } });
+drawerOpen = true;
+keydown({ key: ' ', repeat: false, target: nodeEl, preventDefault: () => { prevented++; } });
+if (clicks !== 1 || prevented !== 3) throw new Error(`keyboard guard failed: clicks=${clicks} prevented=${prevented}`);
+"""
+        p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_icons.js"), str(HERE / "ui" / "hive_topology.js")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"
