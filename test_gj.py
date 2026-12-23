@@ -2277,6 +2277,8 @@ const elem = (id) => els[id] ??= ({
   get classList() { const c = this.classes; return { add(...a){a.forEach(x=>c.add(x));}, remove(...a){a.forEach(x=>c.delete(x));}, toggle(k,b){if(b)c.add(k);else c.delete(k);} }; },
   setAttribute() {}, addEventListener() {},
   querySelector(sel) { return sel.includes('data-dec-input') ? draftEl : null; },
+  querySelectorAll() { return []; },
+  contains() { return false; },
 });
 const sample = {
   summary: { total_supply: 2, max_supply: 10, open_decisions: 1, open_signals: 0, merge_gate_prs: 1, unread_reports: 1 },
@@ -2339,10 +2341,10 @@ const click = (attr, dataset) => {
   }
   await sandbox.submitDecision(4, 'approved', null);
   if (postCount !== 1) throw new Error('concurrent decision submission was not blocked: ' + postCount);
-  draftEl = { dataset: { decInput: '4' }, value: els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1], selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  draftEl = { dataset: { decInput: '4' }, value: els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1], selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   finishPost();
   await pSub1;
-  const afterClear = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  const afterClear = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
   if (afterClear !== '') throw new Error('stale submitted draft survived rerender: ' + JSON.stringify(afterClear));
   const btnsAfter = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
   if (btnsAfter.some(b => b.includes(' disabled'))) throw new Error('decision buttons remained disabled after completion');
@@ -2353,7 +2355,7 @@ const click = (attr, dataset) => {
   draftEl = { dataset: { decInput: '4' }, value: 'typed while pending', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   finishPost();
   await pSub2;
-  const afterKeep = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  const afterKeep = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
   if (afterKeep !== 'typed while pending') throw new Error('new draft clobbered by pending submit: ' + JSON.stringify(afterKeep));
 
   // Closed decision drafts are pruned instead of lingering when reopened later
@@ -2363,7 +2365,7 @@ const click = (attr, dataset) => {
   draftEl = null;
   sample.open_decisions = [savedDec];
   sandbox.renderHive();
-  const reopenedVal = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  const reopenedVal = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
   if (reopenedVal !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(reopenedVal));
 
   // Out-of-order refreshes discard stale responses, while overlapping in-order refreshes still apply (no starvation)
@@ -2390,7 +2392,7 @@ const click = (attr, dataset) => {
   staleGate.flush();
   await pStale;
   sandbox.renderHive();
-  const afterStale = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  const afterStale = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
   if (afterStale !== 'unsent draft') throw new Error('stale refresh discarded draft: ' + JSON.stringify(afterStale));
 
   // Draft pruning runs even while viewing Efforts, so close+reopen while away does not revive obsolete draft
@@ -2401,7 +2403,7 @@ const click = (attr, dataset) => {
   sample.open_decisions = [savedDec];
   await sandbox.refresh();
   await click('[data-view]', { view: 'hive' });
-  const afterEffortsReopen = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  const afterEffortsReopen = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
   if (afterEffortsReopen !== '') throw new Error('obsolete draft survived close/reopen while on Efforts: ' + JSON.stringify(afterEffortsReopen));
 
   // Stalled post-Discuss refresh does not keep decision buttons locked; empty Discuss clears prior overmind_reply
@@ -2653,6 +2655,79 @@ keydown({ key: ' ', repeat: false, target: nodeEl, preventDefault: () => { preve
 if (clicks !== 1 || prevented !== 3) throw new Error(`keyboard guard failed: clicks=${clicks} prevented=${prevented}`);
 """
         p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_icons.js"), str(HERE / "ui" / "hive_topology.js")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
+
+    def test_hive_panels_markdown_grouping_and_state(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const fs = require('fs'), vm = require('vm');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let hiveEl = { innerHTML: '', scrollTop: 0, querySelectorAll: () => [], contains: () => true };
+const sandbox = {
+  console,
+  window: { HiveHost: { esc, ago: () => '2m', prChip: p => `<span>PR#${p.number}</span>`, $: () => hiveEl, getRepFilter: () => 'all', getQuery: () => '' } },
+  document: { querySelectorAll: () => [], addEventListener: () => {}, activeElement: null },
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
+vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);
+const panels = sandbox.window.HiveUI.panels;
+
+// XSS, javascript: links, fenced code, ordered list, blockquote, bare URL inside bold emphasis
+const md = panels.renderMarkdown('# Head ###\n\n<script>x</script> [bad](javascript:alert(1)) **https://example.com/docs**\n\n> quote\n\n1. one\n2. two\n\n```js\n<b>code</b>\n```');
+if (md.includes('<script>') || md.includes('javascript:')) throw new Error('XSS leaked in markdown: ' + md);
+if (!md.includes('<b><a href="https://example.com/docs" target="_blank" rel="noopener noreferrer">https://example.com/docs</a></b>')) {
+  throw new Error('bold bare URL broken: ' + md);
+}
+if (!md.includes('<blockquote><p>quote</p></blockquote>') || !md.includes('<ol><li>one</li><li>two</li></ol>') || !md.includes('&lt;b&gt;code&lt;/b&gt;')) {
+  throw new Error('markdown blocks broken: ' + md);
+}
+
+// Linear performance against pathological unmatched brackets, punctuation, and heading whitespace
+const t0 = Date.now();
+panels.renderMarkdown('['.repeat(20000) + ' https://example.com/' + '.'.repeat(20000) + '\n# ' + ' '.repeat(20000) + 'x');
+if (Date.now() - t0 > 500) throw new Error('quadratic markdown slowdown: ' + (Date.now() - t0) + 'ms');
+
+// Grouping (archive collapsed by default), live.doing/state search, truncated unread report counts
+const data = {
+  summary: { unread_reports: 55 },
+  open_decisions: [],
+  recent_decisions: [{ id: 9, title: 'Past choice', status: 'approved', swarm_name: 'hive', decided_at: 100 }],
+  swarms: [{
+    id: 1, name: 'hive', status: 'active', active_supply: 1, max_supply: 10, open_signals: [],
+    stats: { counts_by_status: { in_progress: 1, done: 1 }, completed_24h: 1 },
+    tasks: [
+      { id: 1, title: 'Active task', status: 'in_progress', harness: 'claude', live: { state: 'working', doing: 'running_pytest_e2e', pid_alive: true }, updated_at: 200 },
+      { id: 2, title: 'Finished task', status: 'done', harness: 'codex', updated_at: 100 },
+    ],
+  }],
+  reports: [{ id: 1, kind: 'hourly', author: 'overlord:hive', swarm_name: 'hive', summary_md: 'ok', created_at: 100, acknowledged_at: null }],
+  ci_failures: [{ check_name: 'unit', failures: 4, efforts: 2, latest: 100 }],
+};
+sandbox.window.HiveHost.getHiveData = () => data;
+panels.renderHive(data, '', sandbox.window.HiveHost);
+if (!hiveEl.innerHTML.includes('z-group-archive collapsed')) throw new Error('archive group not collapsed by default');
+if (hiveEl.innerHTML.includes('Finished task')) throw new Error('collapsed archive body should not render');
+if (!hiveEl.innerHTML.includes('All · 55') || hiveEl.innerHTML.includes('1h · 1')) {
+  throw new Error('truncated per-kind unread counts not suppressed: ' + hiveEl.innerHTML);
+}
+if (!hiveEl.innerHTML.includes('z-evo-history collapsed')) throw new Error('recent decisions not collapsed by default');
+
+// Search matches t.live.doing and t.live.state
+panels.renderHive(data, 'running_pytest_e2e', sandbox.window.HiveHost);
+if (!hiveEl.innerHTML.includes('Active task') || hiveEl.innerHTML.includes('Finished task')) throw new Error('live.doing search failed');
+
+// Toggle opens archive group cleanly
+const toggled = panels.handleClick({ target: { closest: () => ({ dataset: { hiveToggle: 'swarm:1:archive' }, getAttribute: () => 'false' }) } }, sandbox.window.HiveHost);
+if (!toggled || !hiveEl.innerHTML.includes('Finished task')) throw new Error('archive toggle failed');
+console.log('OK');
+"""
+        p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_icons.js"), str(HERE / "ui" / "hive_panels.js")],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(p.stdout.strip(), "OK")
