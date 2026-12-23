@@ -27,22 +27,72 @@
       .replace(/~~(?=\S)([^~\n]*?\S)~~/g, '<del>$1</del>');
   }
 
+  // Linear O(n) Markdown link parser avoiding quadratic regex backtracking on unmatched brackets.
+  function parseLinks(s, put) {
+    let out = '', i = 0;
+    while (i < s.length) {
+      const open = s.indexOf('[', i);
+      if (open < 0) { out += s.slice(i); break; }
+      out += s.slice(i, open);
+      const close = s.indexOf(']', open + 1);
+      if (close < 0 || s[close + 1] !== '(') { out += '['; i = open + 1; continue; }
+      const label = s.slice(open + 1, close);
+      if (!label || label.includes('\n')) { out += '['; i = open + 1; continue; }
+      let j = close + 2, depth = 0, urlEnd = -1;
+      while (j < s.length) {
+        const ch = s[j];
+        if (ch === '\n' || ch === '\u0000') break;
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          if (depth === 0) { urlEnd = j; break; }
+          depth--;
+        }
+        j++;
+      }
+      if (urlEnd < 0) { out += '['; i = open + 1; continue; }
+      let inner = s.slice(close + 2, urlEnd).trim();
+      const sp = inner.search(/\s/);
+      if (sp >= 0) {
+        const rest = inner.slice(sp).trim();
+        if (!/^&quot;[^]*&quot;$/.test(rest)) { out += '['; i = open + 1; continue; }
+        inner = inner.slice(0, sp);
+      }
+      if (!inner || /\s/.test(inner)) { out += '['; i = open + 1; continue; }
+      out += /^https?:\/\//i.test(inner)
+        ? put(`<a href="${inner}" target="_blank" rel="noopener noreferrer">${emphasis(label)}</a>`)
+        : label;
+      i = urlEnd + 1;
+    }
+    return out;
+  }
+
+  function trimUrlTail(raw) {
+    let url = raw, tail = '';
+    while (url.length) {
+      const ch = url[url.length - 1];
+      if ('.,:!?]*~_'.includes(ch)) {
+        tail = ch + tail;
+        url = url.slice(0, -1);
+      } else if (ch === ')' && !url.includes('(')) {
+        tail = ')' + tail;
+        url = url.slice(0, -1);
+      } else {
+        break;
+      }
+    }
+    return [url, tail];
+  }
+
   function inline(raw) {
     const stash = [];
     const put = html => { stash.push(html); return PH + (stash.length - 1) + PH; };
     let s = escHtml(raw);
     s = s.replace(/`([^`\n]+)`/g, (m, code) => put(`<code>${code}</code>`));
-    s = s.replace(/\[([^\]\n]+)\]\(((?:[^()\s\u0000]|\([^()\s\u0000]*\))+)(?:\s+&quot;[^\n]*?&quot;)?\)/g, (m, label, url) => (
-      /^https?:\/\//i.test(url)
-        ? put(`<a href="${url}" target="_blank" rel="noopener noreferrer">${emphasis(label)}</a>`)
-        : label
-    ));
+    s = parseLinks(s, put);
     // Bare http(s) URLs. The text is already escaped, so stop at any entity other than &amp;.
     s = s.replace(/https?:\/\/(?:[^\s&\u0000]|&amp;)+/gi, m => {
-      let url = m, tail = '';
-      const trim = url.match(/[.,:!?\]]+$/);
-      if (trim) { tail = trim[0]; url = url.slice(0, -tail.length); }
-      if (url.endsWith(')') && !url.includes('(')) { url = url.slice(0, -1); tail = ')' + tail; }
+      const [url, tail] = trimUrlTail(m);
+      if (!/^https?:\/\/\S/i.test(url)) return m;
       return put(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`) + tail;
     });
     s = emphasis(s);
@@ -86,11 +136,17 @@
 
       if (!line) { flushPara(); i++; continue; }
 
-      const heading = raw.match(/^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/);
+      const heading = raw.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
       if (heading) {
         flushPara(); closeLists();
         const tag = 'h' + (Math.min(heading[1].length, 3) + 2);
-        out += `<${tag}>${inline(heading[2])}</${tag}>`;
+        let title = heading[2].trimEnd();
+        let end = title.length;
+        while (end > 0 && title[end - 1] === '#') end--;
+        if (end < title.length && (end === 0 || /\s/.test(title[end - 1]))) {
+          title = title.slice(0, end).trimEnd();
+        }
+        out += `<${tag}>${inline(title)}</${tag}>`;
         i++;
         continue;
       }
@@ -267,6 +323,7 @@
     const swarmHit = !q || has([s.name, s.goal, s.status, s.repo_root, ol.doing], q);
     const tasks = swarmHit ? allTasks : allTasks.filter(t => has(
       ['#' + t.id, t.title, t.assignee, t.harness, t.model, t.branch, t.worktree, t.status, t.blocker, t.result_summary,
+        t.live && t.live.doing, t.live && t.live.state,
         ...(t.prs || []).map(p => '#' + p.number + ' ' + (p.title || ''))], q));
     const sigs = swarmHit ? allSigs : allSigs.filter(sig => has([sig.kind, sig.body, sig.from_agent, sig.to_agent], q));
     if (!swarmHit && !tasks.length && !sigs.length) return '';
@@ -315,6 +372,7 @@
   function decisionHtml(d, host, icons) {
     const {esc, ago} = host;
     const height = okHeight((decView[d.id] || {}).height);
+    const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id) ? ' disabled' : '';
     // The HTML parser drops one newline right after <textarea>; emit one so a draft's own leading newline survives.
     return `<div class="dec" data-dec-id="${esc(d.id)}">
       <div class="drow">${icons.caste('evo', {size: 16})}<span class="dtitle">#${esc(d.id)} ${esc(d.title)}</span>
@@ -327,10 +385,10 @@
       ${d.overmind_reply ? `<div class="md" style="margin-top:6px;padding:6px 9px;border-left:2px solid var(--rev);background:var(--revsoft);border-radius:4px"><b>Overmind</b>${renderMarkdown(d.overmind_reply)}</div>` : ''}
       <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to decision #${esc(d.id)}"${height ? ` style="height:${height}"` : ''} placeholder="Overmind feedback, conditions, or direction… (⌘/Ctrl+Enter to send as Discuss)">\n${esc(decDrafts[d.id] ?? '')}</textarea>
       <div class="dacts">
-        <button class="btn sm ok" data-dec-act="approved" data-id="${esc(d.id)}">Approve</button>
-        <button class="btn sm" data-dec-act="discussing" data-id="${esc(d.id)}">Discuss</button>
-        <button class="btn sm" data-dec-act="revised" data-id="${esc(d.id)}">Revise</button>
-        <button class="btn sm bad" data-dec-act="rejected" data-id="${esc(d.id)}">Reject</button>
+        <button class="btn sm ok" data-dec-act="approved" data-id="${esc(d.id)}"${busy}>Approve</button>
+        <button class="btn sm" data-dec-act="discussing" data-id="${esc(d.id)}"${busy}>Discuss</button>
+        <button class="btn sm" data-dec-act="revised" data-id="${esc(d.id)}"${busy}>Revise</button>
+        <button class="btn sm bad" data-dec-act="rejected" data-id="${esc(d.id)}"${busy}>Reject</button>
       </div>
     </div>`;
   }
@@ -406,8 +464,9 @@
     const older = read.slice(REP_EXPANDED_READ);
     const archOpen = isOpen('rep-archive', !!q);
 
+    const countsComplete = !(Number.isFinite(summaryUnread) && summaryUnread > loadedUnread);
     const pills = REP_FILTERS.map(([k, l]) => {
-      const n = k === 'all' ? unreadTotal : (unreadBy[k] || 0);
+      const n = k === 'all' ? unreadTotal : (countsComplete ? (unreadBy[k] || 0) : 0);
       return `<button class="btn sm ${repFilter === k ? 'ok' : ''}" data-rep-filter="${k}" aria-pressed="${repFilter === k}"${n ? ` title="${n} unread"` : ''}>${l}${n ? ` · ${n}` : ''}</button>`;
     }).join('');
 
@@ -470,7 +529,13 @@
   }
 
   // ---- Refresh-safe rendering
-  const FOCUS_KEYS = [['decInput', 'data-dec-input'], ['hiveToggle', 'data-hive-toggle'], ['repFilter', 'data-rep-filter'], ['hiveAct', 'data-hive-act']];
+  const FOCUS_KEYS = [
+    ['decInput', 'data-dec-input'],
+    ['decAct', 'data-dec-act'],
+    ['hiveToggle', 'data-hive-toggle'],
+    ['repFilter', 'data-rep-filter'],
+    ['hiveAct', 'data-hive-act'],
+  ];
 
   // Controls can repeat (several "Copy resume" buttons, an inspect title and button per task), so a focused
   // control is identified by its attributes plus its position among the controls that share them.
@@ -523,10 +588,13 @@
 
   function pruneDrafts(openDecisions) {
     const openIds = new Set((openDecisions || []).map(d => String(d.id)));
-    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) delete decDrafts[id]; });
-    document.querySelectorAll('[data-dec-input]').forEach(el => {
-      if (!openIds.has(String(el.dataset.decInput))) el.value = '';
-    });
+    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) clearDraft(id); });
+    Object.keys(decView).forEach(id => { if (!openIds.has(id)) delete decView[id]; });
+    if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll('[data-dec-input]').forEach(el => {
+        if (!openIds.has(String(el.dataset.decInput))) el.value = '';
+      });
+    }
   }
 
   function renderHive(hiveData, q, host) {
@@ -538,9 +606,7 @@
     const topo = HiveUI.topology || {};
     const st = captureState(h);
     // Forget drafts of decisions that were resolved elsewhere (CLI, MCP, another tab).
-    const openIds = new Set((hiveData.open_decisions || []).map(d => String(d.id)));
-    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) clearDraft(id); });
-    Object.keys(decView).forEach(id => { if (!openIds.has(id)) delete decView[id]; });
+    pruneDrafts(hiveData.open_decisions);
 
     const swarms =(hiveData.swarms || []).map(s => swarmHtml(s, q, host, icons, topo)).join('');
     const swarmsHtml = swarms || ((hiveData.swarms || []).length
