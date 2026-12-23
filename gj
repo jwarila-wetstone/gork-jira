@@ -2755,7 +2755,7 @@ def _parse_drone_stream_line(raw):
     sid, doing, final = "", "", ""
     try:
         d = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return sid, clip(raw, 160), final
     if not isinstance(d, dict):
         return sid, doing, final
@@ -2768,33 +2768,39 @@ def _parse_drone_stream_line(raw):
         final = d["result"].strip()
         doing = clip(final, 160)
     elif typ == "assistant":
-        msg = d.get("message") or {}
-        for b in reversed(msg.get("content") or []):
-            if not isinstance(b, dict):
-                continue
-            if b.get("type") == "tool_use":
-                inp = b.get("input") or {}
-                detail = (inp.get("description") or inp.get("file_path") or inp.get("command")
-                          or inp.get("pattern") or "")
-                doing = clip("%s: %s" % (b.get("name", ""), detail) if detail else b.get("name", ""))
-                break
-            if b.get("type") == "text" and (b.get("text") or "").strip():
-                doing = clip(b["text"])
-                break
+        msg = d.get("message")
+        blocks = msg.get("content") if isinstance(msg, dict) else None
+        if isinstance(blocks, list):
+            for b in reversed(blocks):
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_use":
+                    inp = b.get("input")
+                    inp = inp if isinstance(inp, dict) else {}
+                    detail = (inp.get("description") or inp.get("file_path") or inp.get("command")
+                              or inp.get("pattern") or "")
+                    name = b.get("name", "")
+                    doing = clip("%s: %s" % (name, detail) if detail else str(name))
+                    break
+                if b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
+                    doing = clip(b["text"])
+                    break
     elif typ in ("item.completed", "item.started"):
-        item = d.get("item") or {}
-        itype = item.get("type") or ""
-        if itype == "agent_message" and (item.get("text") or "").strip():
-            final = item["text"].strip()
-            doing = clip(final, 160)
-        elif itype == "command_execution":
-            doing = clip("shell: %s" % (item.get("command") or ""))
-        elif itype == "mcp_tool_call":
-            doing = clip("mcp %s/%s" % (item.get("server") or "", item.get("tool") or ""))
-        elif itype == "file_change":
-            changes = item.get("changes") or []
-            paths = ", ".join(c.get("path", "") for c in changes[:3] if isinstance(c, dict))
-            doing = clip("edit: %s" % paths) if paths else "edit"
+        item = d.get("item")
+        if isinstance(item, dict):
+            itype = item.get("type") or ""
+            if itype == "agent_message" and isinstance(item.get("text"), str) and item["text"].strip():
+                final = item["text"].strip()
+                doing = clip(final, 160)
+            elif itype == "command_execution":
+                doing = clip("shell: %s" % (item.get("command") or ""))
+            elif itype == "mcp_tool_call":
+                doing = clip("mcp %s/%s" % (item.get("server") or "", item.get("tool") or ""))
+            elif itype == "file_change":
+                changes = item.get("changes")
+                changes = changes if isinstance(changes, list) else []
+                paths = ", ".join(str(c.get("path", "")) for c in changes[:3] if isinstance(c, dict))
+                doing = clip("edit: %s" % paths) if paths else "edit"
     return sid, doing, final
 
 
@@ -4084,17 +4090,19 @@ def hive_status_data(conn, swarm_ref=None):
     decs_by_swarm, all_open_decs, recent_decisions = {}, [], []
     if swarm_ids:
         ph = ",".join("?" * len(swarm_ids))
-        decisions_sql = (
+        # Single query so a concurrent decision transition cannot appear in both open and recent lists.
+        dec_rows = [dict(r) for r in conn.execute(
             "SELECT d.*, w.name AS swarm_name FROM hive_decisions d JOIN hive_swarms w ON w.id = d.swarm_id "
-            "WHERE d.swarm_id IN (%s) " % ph)
-        for r in conn.execute(decisions_sql + "AND d.status IN ('open', 'discussing') ORDER BY d.created_at ASC",
-                              swarm_ids):
-            d = dict(r)
+            "WHERE d.swarm_id IN (%s) AND d.status IN ('open', 'discussing', 'approved', 'rejected', 'revised')" % ph,
+            swarm_ids)]
+        for d in sorted((x for x in dec_rows if x["status"] in ("open", "discussing")),
+                        key=lambda x: (x["created_at"], x["id"])):
             decs_by_swarm.setdefault(d["swarm_id"], []).append(d)
             all_open_decs.append(d)
-        recent_decisions = [dict(r) for r in conn.execute(
-            decisions_sql + "AND d.status IN ('approved', 'rejected', 'revised') "
-            "ORDER BY COALESCE(d.decided_at, d.created_at) DESC, d.id DESC LIMIT 10", swarm_ids)]
+        recent_decisions = sorted(
+            (x for x in dec_rows if x["status"] in ("approved", "rejected", "revised")),
+            key=lambda x: (-(x["decided_at"] if x["decided_at"] is not None else x["created_at"]), -x["id"]),
+        )[:10]
 
     if swarm_ref and swarm_ids:
         rep_rows = conn.execute(
@@ -5697,12 +5705,19 @@ class Handler(BaseHTTPRequestHandler):
             tid = (q.get("id") or [""])[0]
             if not tid.isdigit() or not hive_tables_exist(conn):
                 return self.send(404, '{"error":"task not found"}')
-            row = conn.execute(
+            task_sql = (
                 "SELECT t.*, w.name AS swarm_name, e.status AS effort_status FROM hive_tasks t "
                 "JOIN hive_swarms w ON w.id = t.swarm_id LEFT JOIN efforts e ON e.id = t.effort_id "
-                "WHERE t.id = ?", (int(tid),)).fetchone()
+                "WHERE t.id = ?")
+            row = conn.execute(task_sql, (int(tid),)).fetchone()
             if not row:
                 return self.send(404, '{"error":"task not found"}')
+            live = task_liveness(dict(row))
+            if live.get("stale_pid"):
+                fresh = conn.execute(task_sql, (int(tid),)).fetchone()
+                if fresh:
+                    row = fresh
+                    live = task_liveness(dict(row))
             task = {k: row[k] for k in (
                 "id", "swarm_id", "swarm_name", "title", "spec", "status", "harness", "model", "assignee",
                 "worktree", "branch", "session_id", "exit_code", "result_summary", "blocker",
@@ -5711,7 +5726,7 @@ class Handler(BaseHTTPRequestHandler):
             if (row["status"] == "pr_open" and not row["pid"] and not row["launch_token"]
                     and row["effort_status"] in ("done", "dropped")):
                 task["status"] = row["effort_status"]
-            task["live"] = task_liveness(dict(row))
+            task["live"] = live
             task["prs"] = []
             if row["effort_id"]:
                 task["prs"] = [dict(p) for p in conn.execute(

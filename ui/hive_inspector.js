@@ -73,7 +73,7 @@
     const events = (data.events || []).map(event => `<div class="z-ev ${esc(event.kind)}">
       <span class="z-ev-kind">${esc(event.kind)}</span>
       <div class="z-ev-text">${esc(event.title)}
-        ${event.detail ? `<div class="z-ev-detail">${esc(event.detail)}</div>` : ''}
+        ${event.detail ? `<div class="z-ev-detail" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(event.detail)}</div>` : ''}
       </div></div>`).join('');
     return `<div class="z-stream">${events || '<div class="hint">No stream events yet.</div>'}</div>`;
   }
@@ -135,7 +135,8 @@
     function render(next) {
       const task = next.task;
       const top = body.scrollTop;
-      const follow = top > 0 && body.scrollHeight - body.clientHeight - top <= 2;
+      const atBottom = body.scrollHeight - body.clientHeight - top <= 2;
+      const follow = Boolean(data && atBottom && task.live?.pid_alive);
       notice.innerHTML = '';
       // Leave focused buttons and the resume command in place as the clock ticks.
       const head = header(task, esc);
@@ -166,12 +167,14 @@
         const response = await fetch('/api/drone/log?id=' + encodeURIComponent(id), {
           cache: 'no-store', signal: session.controller.signal,
         });
+        if (!response.ok) {
+          const err = await response.json().catch(() => ({}));
+          if (active !== session) return;
+          if (response.status === 404) clearInterval(session.timer);
+          throw new Error(err.error || response.statusText || ('HTTP ' + response.status));
+        }
         const next = await response.json();
         if (active !== session) return;
-        if (!response.ok) {
-          if (response.status === 404) clearInterval(session.timer);
-          throw new Error(next.error || response.statusText);
-        }
         if (!next.task.live?.pid_alive) clearInterval(session.timer);
         else if (session.timer === null) session.timer = setInterval(refresh, 2500);
         render(next);
