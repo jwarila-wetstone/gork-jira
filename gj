@@ -5394,9 +5394,14 @@ $('syncbtn').addEventListener('click', async () => {
   catch (e) { toast(e.message); }
   b.disabled = false; b.textContent = 'Sync';
 });
+const pendingDecisions = new Set();
 async function submitDecision(id, status, btn) {
+  const key = String(id);
+  if (pendingDecisions.has(key)) return;
   const inp = document.querySelector(`[data-dec-input="${id}"]`);
   const reply = inp ? inp.value : '';
+  pendingDecisions.add(key);
+  document.querySelectorAll(`[data-dec-act][data-id="${id}"]`).forEach(b => { b.disabled = true; });
   if (btn) btn.disabled = true;
   try {
     await post('/api/decision', {id, status, reply});
@@ -5409,7 +5414,10 @@ async function submitDecision(id, status, btn) {
   } catch (err) {
     toast(err.message);
   } finally {
+    pendingDecisions.delete(key);
+    document.querySelectorAll(`[data-dec-act][data-id="${id}"]`).forEach(b => { b.disabled = false; });
     if (btn) btn.disabled = false;
+    if (view === 'hive' && hiveData) renderHive();
   }
 }
 $('q').addEventListener('input', render);
@@ -5432,6 +5440,7 @@ window.HiveHost = {
   getQuery: () => ($('q').value || '').trim().toLowerCase(),
   getRepFilter: () => repFilter,
   setRepFilter: f => { repFilter = f; renderHive(); },
+  isDecisionPending: id => pendingDecisions.has(String(id)),
   openDrawerHtml,
   closeDrawer,
 };

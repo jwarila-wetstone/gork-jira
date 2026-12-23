@@ -16,13 +16,17 @@
     const selStart = focusDec ? activeEl.selectionStart : 0;
     const selEnd = focusDec ? activeEl.selectionEnd : 0;
     document.querySelectorAll('[data-dec-input]').forEach(el => { decDrafts[el.dataset.decInput] = el.value; });
+    const openIds = new Set(hiveData.open_decisions.map(d => String(d.id)));
+    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) delete decDrafts[id]; });
 
     const scrollTop = h.scrollTop;
     const repFilter = host.getRepFilter();
 
     const evoHtml = hiveData.open_decisions.length ? `<section class="panel evo">
       <div class="phead"><h3>Evolution Chamber · Design Discourse</h3><span class="chip warn">${hiveData.open_decisions.length} open</span></div>
-      ${hiveData.open_decisions.map(d => `<div class="dec">
+      ${hiveData.open_decisions.map(d => {
+        const busy = host.isDecisionPending && host.isDecisionPending(d.id) ? ' disabled' : '';
+        return `<div class="dec">
         <div class="drow"><span class="dtitle">#${d.id} ${esc(d.title)}</span><span class="chip">${esc(d.swarm_name)}</span><span class="chip warn">${esc(d.status)}</span><span class="age">${ago(d.created_at)}</span></div>
         <div class="md" style="margin-top:6px">${renderMarkdown(d.context_md)}</div>
         ${d.options_md ? `<div class="md" style="margin-top:6px"><h3>Options</h3>${renderMarkdown(d.options_md)}</div>` : ''}
@@ -30,12 +34,13 @@
         ${d.overmind_reply ? `<div class="md" style="margin-top:6px;padding:6px 9px;border-left:2px solid var(--rev);background:var(--revsoft);border-radius:4px"><b>Overmind:</b> ${renderMarkdown(d.overmind_reply)}</div>` : ''}
         <textarea data-dec-input="${d.id}" placeholder="Overmind feedback, conditions, or direction… (⌘/Ctrl+Enter to send as Discuss)">${esc(decDrafts[d.id] ?? '')}</textarea>
         <div class="dacts">
-          <button class="btn sm ok" data-dec-act="approved" data-id="${d.id}">Approve</button>
-          <button class="btn sm" data-dec-act="discussing" data-id="${d.id}">Discuss</button>
-          <button class="btn sm" data-dec-act="revised" data-id="${d.id}">Revise</button>
-          <button class="btn sm bad" data-dec-act="rejected" data-id="${d.id}">Reject</button>
+          <button class="btn sm ok" data-dec-act="approved" data-id="${d.id}"${busy}>Approve</button>
+          <button class="btn sm" data-dec-act="discussing" data-id="${d.id}"${busy}>Discuss</button>
+          <button class="btn sm" data-dec-act="revised" data-id="${d.id}"${busy}>Revise</button>
+          <button class="btn sm bad" data-dec-act="rejected" data-id="${d.id}"${busy}>Reject</button>
         </div>
-      </div>`).join('')}
+      </div>`;
+      }).join('')}
     </section>` : '';
 
     const swarms = hiveData.swarms.filter(s => !q || JSON.stringify(s).toLowerCase().includes(q));

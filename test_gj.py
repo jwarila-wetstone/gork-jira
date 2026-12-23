@@ -2313,20 +2313,29 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   if (els.hive.innerHTML.includes('two hour report')) throw new Error('report filter failed');
   if (!els.hive.innerHTML.includes('Overmind draft text')) throw new Error('draft not preserved across rerender');
 
-  // Delayed Discuss POST with intervening renderHive() must clear replaced textarea if unchanged, and keep new edits
+  // Delayed Discuss POST with intervening renderHive() must clear replaced textarea if unchanged, keep new edits,
+  // keep decision buttons disabled across renders, and reject concurrent submissions for the same decision
   const origFetch = sandbox.fetch;
-  let finishPost = null;
+  let finishPost = null, postCount = 0;
   sandbox.fetch = (url, opts) => url === '/api/decision'
-    ? new Promise(r => { finishPost = () => r({ ok: true, status: 200, json: async () => ({}) }); })
+    ? new Promise(r => { postCount++; finishPost = () => r({ ok: true, status: 200, json: async () => ({}) }); })
     : origFetch(url, opts);
   draftEl = { dataset: { decInput: '4' }, value: 'sent text', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   const pSub1 = sandbox.submitDecision(4, 'discussing', null);
   sandbox.renderHive();
+  const btnsWhileBusy = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  if (btnsWhileBusy.length !== 4 || !btnsWhileBusy.every(b => b.includes(' disabled'))) {
+    throw new Error('decision buttons not kept disabled across rerender: ' + JSON.stringify(btnsWhileBusy));
+  }
+  await sandbox.submitDecision(4, 'approved', null);
+  if (postCount !== 1) throw new Error('concurrent decision submission was not blocked: ' + postCount);
   draftEl = { dataset: { decInput: '4' }, value: els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1], selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   finishPost();
   await pSub1;
   const afterClear = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
   if (afterClear !== '') throw new Error('stale submitted draft survived rerender: ' + JSON.stringify(afterClear));
+  const btnsAfter = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  if (btnsAfter.some(b => b.includes(' disabled'))) throw new Error('decision buttons remained disabled after completion');
 
   draftEl = { dataset: { decInput: '4' }, value: 'first reply', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   const pSub2 = sandbox.submitDecision(4, 'discussing', null);
@@ -2336,6 +2345,16 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   await pSub2;
   const afterKeep = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
   if (afterKeep !== 'typed while pending') throw new Error('new draft clobbered by pending submit: ' + JSON.stringify(afterKeep));
+
+  // Closed decision drafts are pruned instead of lingering when reopened later
+  const savedDec = sample.open_decisions[0];
+  sample.open_decisions = [];
+  sandbox.renderHive();
+  draftEl = null;
+  sample.open_decisions = [savedDec];
+  sandbox.renderHive();
+  const reopenedVal = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (reopenedVal !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(reopenedVal));
   sandbox.fetch = origFetch;
 
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
