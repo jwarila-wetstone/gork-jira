@@ -379,7 +379,9 @@
     if (st === 'working') return lv.doing || '';
     if (st === 'blocked') return t.blocker || '';
     if (st === 'pr_open') {
-      const prs = Array.isArray(t.prs) ? t.prs.filter(p => p && p.number).map(p => 'PR #' + p.number) : [];
+      const prs = Array.isArray(t.prs)
+        ? t.prs.filter(p => p && p.number && (!p.state || p.state === 'OPEN')).map(p => 'PR #' + p.number)
+        : [];
       return prs.join(' ') || t.branch || '';
     }
     if (st === 'done') return agoText(doneAt(t));
@@ -590,6 +592,7 @@
       const el = ev.target;
       if (!el || typeof el.matches !== 'function' || !el.matches('.z-node[data-hive-act]')) return;
       ev.preventDefault();
+      if (ev.repeat || document.querySelector('#drawer.on')) return;
       el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
   }
