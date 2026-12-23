@@ -2287,6 +2287,7 @@ const sandbox = {
   console,
   document: {
     getElementById: elem,
+    querySelector: (sel) => sel.includes('data-dec-input') ? draftEl : null,
     querySelectorAll: (sel) => sel.includes('data-dec-input') && draftEl ? [draftEl] : [],
     addEventListener: (n, fn) => { hooks[n] = fn; },
     body: elem('body'),
@@ -2311,6 +2312,31 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   await click('[data-rep-filter]', { repFilter: 'hourly' });
   if (els.hive.innerHTML.includes('two hour report')) throw new Error('report filter failed');
   if (!els.hive.innerHTML.includes('Overmind draft text')) throw new Error('draft not preserved across rerender');
+
+  // Delayed Discuss POST with intervening renderHive() must clear replaced textarea if unchanged, and keep new edits
+  const origFetch = sandbox.fetch;
+  let finishPost = null;
+  sandbox.fetch = (url, opts) => url === '/api/decision'
+    ? new Promise(r => { finishPost = () => r({ ok: true, status: 200, json: async () => ({}) }); })
+    : origFetch(url, opts);
+  draftEl = { dataset: { decInput: '4' }, value: 'sent text', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  const pSub1 = sandbox.submitDecision(4, 'discussing', null);
+  sandbox.renderHive();
+  draftEl = { dataset: { decInput: '4' }, value: els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1], selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  finishPost();
+  await pSub1;
+  const afterClear = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterClear !== '') throw new Error('stale submitted draft survived rerender: ' + JSON.stringify(afterClear));
+
+  draftEl = { dataset: { decInput: '4' }, value: 'first reply', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  const pSub2 = sandbox.submitDecision(4, 'discussing', null);
+  sandbox.renderHive();
+  draftEl = { dataset: { decInput: '4' }, value: 'typed while pending', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  finishPost();
+  await pSub2;
+  const afterKeep = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterKeep !== 'typed while pending') throw new Error('new draft clobbered by pending submit: ' + JSON.stringify(afterKeep));
+  sandbox.fetch = origFetch;
 
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
   await click('[data-view]', { view: 'efforts' });

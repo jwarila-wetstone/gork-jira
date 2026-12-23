@@ -5400,7 +5400,9 @@ async function submitDecision(id, status, btn) {
   if (btn) btn.disabled = true;
   try {
     await post('/api/decision', {id, status, reply});
-    if (inp) inp.value = '';
+    const cur = document.querySelector(`[data-dec-input="${id}"]`);
+    if (cur && cur.value === reply) cur.value = '';
+    if (inp && inp !== cur && inp.value === reply) inp.value = '';
     if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id);
     toast(`Decision #${id} → ${status}`);
     await refresh();
