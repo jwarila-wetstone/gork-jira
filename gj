@@ -2550,6 +2550,11 @@ HIVE_SCHEMA_STMTS = (
         session_id        TEXT NOT NULL DEFAULT '',
         pid               INTEGER,
         launch_token      TEXT NOT NULL DEFAULT '',
+        launcher_pid      INTEGER,
+        launch_prompt     TEXT NOT NULL DEFAULT '',
+        launch_resume     INTEGER NOT NULL DEFAULT 0,
+        kill_reason       TEXT NOT NULL DEFAULT '',
+        repo_root         TEXT NOT NULL DEFAULT '',
         log_path          TEXT NOT NULL DEFAULT '',
         worktree          TEXT NOT NULL DEFAULT '',
         branch            TEXT NOT NULL DEFAULT '',
@@ -2639,9 +2644,19 @@ class _ImmediateTx:
 def ensure_hive_schema(conn):
     if hive_tables_exist(conn):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(hive_tasks)")}
-        if "launch_token" not in cols:
+        migrations = (
+            ("launch_token", "TEXT NOT NULL DEFAULT ''"),
+            ("launcher_pid", "INTEGER"),
+            ("launch_prompt", "TEXT NOT NULL DEFAULT ''"),
+            ("launch_resume", "INTEGER NOT NULL DEFAULT 0"),
+            ("kill_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("repo_root", "TEXT NOT NULL DEFAULT ''"),
+        )
+        missing = [(c, decl) for c, decl in migrations if c not in cols]
+        if missing:
             with _ImmediateTx(conn):
-                conn.execute("ALTER TABLE hive_tasks ADD COLUMN launch_token TEXT NOT NULL DEFAULT ''")
+                for c, decl in missing:
+                    conn.execute("ALTER TABLE hive_tasks ADD COLUMN %s %s" % (c, decl))
         return
     with _ImmediateTx(conn):
         for stmt in HIVE_SCHEMA_STMTS:
@@ -2649,7 +2664,8 @@ def ensure_hive_schema(conn):
 
 
 def drones_dir():
-    d = DB_PATH.parent / "drones"
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", DB_PATH.name)
+    d = DB_PATH.parent / ("drones-" + slug)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -2672,14 +2688,24 @@ def pid_alive(pid):
         return True
 
 
-def supervisor_owns_pid(pid, task_id, launch_token):
-    """True only when `pid` is alive and its command line matches this task's supervisor token."""
-    if not pid_alive(pid) or not launch_token:
-        return False
+def supervisor_pid_state(pid, task_id, launch_token):
+    """Return 'owned', 'dead', or 'unknown' (when process inspection via ps is unavailable)."""
+    if not pid or not launch_token:
+        return "dead"
+    if not pid_alive(pid):
+        return "dead"
     cmdline = run(["ps", "-p", str(int(pid)), "-o", "command="], timeout=5)
-    if not cmdline:
-        return False
-    return ("_supervise" in cmdline and str(int(task_id)) in cmdline and launch_token in cmdline)
+    if cmdline is None:
+        return "unknown"
+    if not cmdline.strip():
+        return "dead" if not pid_alive(pid) else "unknown"
+    if "_supervise" in cmdline and str(int(task_id)) in cmdline and launch_token in cmdline:
+        return "owned"
+    return "dead"
+
+
+def supervisor_owns_pid(pid, task_id, launch_token):
+    return supervisor_pid_state(pid, task_id, launch_token) == "owned"
 
 
 def _parse_drone_stream_line(raw):
@@ -2767,9 +2793,9 @@ def tail_drone_log(log_path, max_bytes=32768):
 
 
 def _reap_dead_drones_tx(conn, swarm_id=None):
-    """Reap dead supervised tasks inside an active write transaction, guarded against concurrent exit."""
+    """Reap confirmed-dead supervised tasks and abandoned launch reservations inside a write tx."""
     q = ("SELECT * FROM hive_tasks WHERE harness IN ('codex', 'claude') "
-         "AND pid IS NOT NULL")
+         "AND (pid IS NOT NULL OR launch_token != '')")
     params = []
     if swarm_id is not None:
         q += " AND swarm_id = ?"
@@ -2777,32 +2803,50 @@ def _reap_dead_drones_tx(conn, swarm_id=None):
     rows = conn.execute(q, params).fetchall()
     reaped = 0
     for r in rows:
-        if supervisor_owns_pid(r["pid"], r["id"], r["launch_token"]):
-            continue
         t = now()
-        msg = "drone process exited unexpectedly (pid %s not running)" % r["pid"]
-        if r["status"] in HIVE_ACTIVE_STATUSES:
+        if r["pid"] is not None:
+            state = supervisor_pid_state(r["pid"], r["id"], r["launch_token"])
+            if state != "dead":
+                continue   # never reap 'owned' or 'unknown' (e.g. ps denied in sandbox)
+            msg = "drone process exited unexpectedly (pid %s not running)" % r["pid"]
+            if r["status"] in ("claimed", "in_progress", "pr_open"):
+                cur = conn.execute(
+                    "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
+                    "launch_prompt = '', kill_reason = '', status = 'blocked', "
+                    "blocker = CASE WHEN blocker = '' THEN ? ELSE blocker END, "
+                    "finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END, updated_at = ? "
+                    "WHERE id = ? AND pid = ? AND launch_token = ?",
+                    (msg, t, t, r["id"], r["pid"], r["launch_token"]))
+                if cur.rowcount == 1:
+                    existing = conn.execute(
+                        "SELECT 1 FROM hive_signals WHERE task_id = ? AND kind = 'BLOCKED' AND resolved_at IS NULL LIMIT 1",
+                        (r["id"],)).fetchone()
+                    if not existing:
+                        conn.execute(
+                            "INSERT INTO hive_signals(swarm_id, task_id, from_agent, to_agent, kind, body, created_at) "
+                            "VALUES (?, ?, ?, 'overlord', 'BLOCKED', ?, ?)",
+                            (r["swarm_id"], r["id"], r["assignee"] or r["harness"], msg, t))
+                    reaped += 1
+            else:
+                cur = conn.execute(
+                    "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
+                    "launch_prompt = '', kill_reason = '', updated_at = ? "
+                    "WHERE id = ? AND pid = ? AND launch_token = ?",
+                    (t, r["id"], r["pid"], r["launch_token"]))
+                if cur.rowcount == 1:
+                    reaped += 1
+        elif r["launch_token"]:
+            # Pending reservation without a supervisor PID yet: reclaim only if launcher process died.
+            if r["launcher_pid"] and pid_alive(r["launcher_pid"]):
+                continue
+            msg = "abandoned drone launch reservation (launcher pid %s gone)" % (r["launcher_pid"] or "?")
             cur = conn.execute(
-                "UPDATE hive_tasks SET pid = NULL, launch_token = '', status = 'blocked', "
+                "UPDATE hive_tasks SET launch_token = '', launcher_pid = NULL, launch_prompt = '', "
+                "kill_reason = '', status = 'blocked', "
                 "blocker = CASE WHEN blocker = '' THEN ? ELSE blocker END, "
                 "finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END, updated_at = ? "
-                "WHERE id = ? AND pid = ? AND launch_token = ? AND status IN ('claimed', 'in_progress')",
-                (msg, t, t, r["id"], r["pid"], r["launch_token"]))
-            if cur.rowcount == 1:
-                existing = conn.execute(
-                    "SELECT 1 FROM hive_signals WHERE task_id = ? AND kind = 'BLOCKED' AND resolved_at IS NULL LIMIT 1",
-                    (r["id"],)).fetchone()
-                if not existing:
-                    conn.execute(
-                        "INSERT INTO hive_signals(swarm_id, task_id, from_agent, to_agent, kind, body, created_at) "
-                        "VALUES (?, ?, ?, 'overlord', 'BLOCKED', ?, ?)",
-                        (r["swarm_id"], r["id"], r["assignee"] or r["harness"], msg, t))
-                reaped += 1
-        else:
-            cur = conn.execute(
-                "UPDATE hive_tasks SET pid = NULL, launch_token = '', updated_at = ? "
-                "WHERE id = ? AND pid = ? AND launch_token = ?",
-                (t, r["id"], r["pid"], r["launch_token"]))
+                "WHERE id = ? AND pid IS NULL AND launch_token = ?",
+                (msg, t, t, r["id"], r["launch_token"]))
             if cur.rowcount == 1:
                 reaped += 1
     return reaped
@@ -2817,7 +2861,8 @@ def reap_dead_drones(conn, swarm_id=None):
 
 def _active_supply_tx(conn, swarm_id, exclude_task_id=None):
     q = ("SELECT COUNT(*) FROM hive_tasks WHERE swarm_id = ? "
-         "AND (status IN ('claimed', 'in_progress') OR (pid IS NOT NULL AND harness IN ('codex', 'claude')))")
+         "AND (status IN ('claimed', 'in_progress') "
+         "OR ((pid IS NOT NULL OR launch_token != '') AND harness IN ('codex', 'claude')))")
     params = [swarm_id]
     if exclude_task_id is not None:
         q += " AND id != ?"
@@ -2832,7 +2877,8 @@ def active_supply(conn, swarm_id, exclude_task_id=None):
 
 def _worktree_owner_tx(conn, wt_real, exclude_task_id=None):
     q = ("SELECT id, worktree FROM hive_tasks WHERE worktree != '' "
-         "AND (status IN ('claimed', 'in_progress') OR (pid IS NOT NULL AND harness IN ('codex', 'claude')))")
+         "AND (status IN ('claimed', 'in_progress') "
+         "OR ((pid IS NOT NULL OR launch_token != '') AND harness IN ('codex', 'claude')))")
     params = []
     if exclude_task_id is not None:
         q += " AND id != ?"
@@ -2862,6 +2908,8 @@ def hive_swarm_create(conn, name, goal=None, repo_root=None, overlord_session=No
     name = (name or "").strip()
     if not name:
         raise ValueError("swarm name is required")
+    if name.isdigit():
+        raise ValueError("swarm name cannot be purely numeric (ambiguous with swarm id)")
     if max_supply is not None:
         max_supply = int(max_supply)
         if not (1 <= max_supply <= HIVE_MAX_SUPPLY):
@@ -2939,6 +2987,12 @@ def hive_task_update(conn, task_id, **fields):
             raise ValueError("no task #%s" % task_id)
         if not updates:
             return dict(row)
+        if row["launch_token"] or row["pid"] is not None:
+            locked = sorted(k for k in ("worktree", "harness", "branch", "session_id")
+                            if k in updates and updates[k] != row[k])
+            if locked:
+                raise ValueError("cannot modify %s while task #%s has an active supervisor"
+                                 % (", ".join(locked), task_id))
         if "status" in updates:
             if updates["status"] in HIVE_ACTIVE_STATUSES and row["status"] not in HIVE_ACTIVE_STATUSES:
                 sw = conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (row["swarm_id"],)).fetchone()
@@ -2956,6 +3010,20 @@ def hive_task_update(conn, task_id, **fields):
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone())
 
 
+def hive_task_promote(conn, task_id):
+    ensure_hive_schema(conn)
+    with _ImmediateTx(conn):
+        row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
+        if not row:
+            raise ValueError("no task #%s" % task_id)
+        cur = conn.execute(
+            "UPDATE hive_tasks SET status = 'queued', updated_at = ? WHERE id = ? AND status = 'proposed'",
+            (now(), int(task_id)))
+        if cur.rowcount == 0:
+            raise ValueError("task #%s is %r, not 'proposed'" % (task_id, row["status"]))
+    return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone())
+
+
 def hive_signal_post(conn, swarm_ref, from_agent, to_agent, kind, body, task_id=None):
     ensure_hive_schema(conn)
     sw = hive_get_swarm(conn, swarm_ref)
@@ -2965,11 +3033,18 @@ def hive_signal_post(conn, swarm_ref, from_agent, to_agent, kind, body, task_id=
                          % ", ".join(HIVE_SIGNAL_KINDS))
     if not (body or "").strip():
         raise ValueError("signal body is required")
+    tid = int(task_id) if task_id else None
+    if tid is not None:
+        trow = conn.execute("SELECT swarm_id FROM hive_tasks WHERE id = ?", (tid,)).fetchone()
+        if not trow:
+            raise ValueError("no task #%d" % tid)
+        if trow["swarm_id"] != sw["id"]:
+            raise ValueError("task #%d does not belong to swarm %r" % (tid, sw["name"]))
     t = now()
     sid = conn.execute(
         "INSERT INTO hive_signals(swarm_id, task_id, from_agent, to_agent, kind, body, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (sw["id"], int(task_id) if task_id else None, (from_agent or "unknown").strip(),
+        (sw["id"], tid, (from_agent or "unknown").strip(),
          (to_agent or "overlord").strip(), kind, body.strip(), t)).lastrowid
     conn.commit()
     return dict(conn.execute("SELECT * FROM hive_signals WHERE id = ?", (sid,)).fetchone())
@@ -2992,11 +3067,18 @@ def hive_decision_open(conn, swarm_ref, title, context_md, options_md="", recomm
     title = (title or "").strip()
     if not title or not (context_md or "").strip():
         raise ValueError("decision title and context_md are required")
+    tid = int(task_id) if task_id else None
+    if tid is not None:
+        trow = conn.execute("SELECT swarm_id FROM hive_tasks WHERE id = ?", (tid,)).fetchone()
+        if not trow:
+            raise ValueError("no task #%d" % tid)
+        if trow["swarm_id"] != sw["id"]:
+            raise ValueError("task #%d does not belong to swarm %r" % (tid, sw["name"]))
     t = now()
     did = conn.execute(
         "INSERT INTO hive_decisions(swarm_id, task_id, title, context_md, options_md, recommendation, status, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, 'open', ?)",
-        (sw["id"], int(task_id) if task_id else None, title, context_md.strip(),
+        (sw["id"], tid, title, context_md.strip(),
          (options_md or "").strip(), (recommendation or "").strip(), t)).lastrowid
     conn.commit()
     return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
@@ -3115,35 +3197,48 @@ def _repo_git_dir(repo_root, worktree):
 
 
 def _canonical_path(path):
-    p = os.path.abspath(os.path.expanduser(path))
-    parent = os.path.realpath(os.path.dirname(p))
-    return os.path.join(parent, os.path.basename(p)) if os.path.basename(p) else parent
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def _git_primary_checkout(any_path):
+    """Resolve the repository's true main checkout root via git worktree list (independent of caller path)."""
+    out = run(["git", "worktree", "list", "--porcelain"], cwd=any_path)
+    if out:
+        for line in out.splitlines():
+            if line.startswith("worktree "):
+                return os.path.realpath(line[len("worktree "):].strip())
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=any_path)
+    return os.path.realpath(top) if top else os.path.realpath(any_path)
 
 
 def verify_worktree(repo_root, worktree, expected_branch=""):
-    """Verify `worktree` is a dedicated git worktree root belonging to `repo_root` (never primary checkout)."""
+    """Verify `worktree` is a linked git worktree root belonging to `repo_root` (never the primary checkout)."""
     if not repo_root:
         raise ValueError("repo_root is required to verify worktree")
     repo_real = os.path.realpath(repo_root)
+    if not os.path.isdir(repo_real) or run(["git", "rev-parse", "--git-dir"], cwd=repo_real) is None:
+        raise ValueError("repo_root is not a git repository: %s" % repo_root)
+    primary = _git_primary_checkout(repo_real)
     wt_real = os.path.realpath(worktree)
     if not os.path.isdir(wt_real):
         raise ValueError("worktree does not exist: %s" % worktree)
-    if wt_real == repo_real:
-        raise ValueError("refusing to run drone in primary checkout %s; use a dedicated worktree" % repo_real)
+    if wt_real == primary or wt_real.startswith(primary + os.sep):
+        raise ValueError("refusing to run drone in primary checkout %s; use a dedicated worktree" % primary)
     top = run(["git", "rev-parse", "--show-toplevel"], cwd=wt_real)
     if not top or os.path.realpath(top) != wt_real:
         raise ValueError("worktree path %s is not a standalone git worktree root (toplevel: %s)"
                          % (wt_real, top or "none"))
-    if os.path.realpath(top) == repo_real:
-        raise ValueError("refusing to run drone inside primary checkout %s" % repo_real)
-    repo_common = _repo_git_dir(repo_real, repo_real)
+    if not (Path(wt_real) / ".git").is_file():
+        raise ValueError("worktree %s is not a linked git worktree (.git is not a worktree link file)" % wt_real)
+    repo_common = _repo_git_dir(primary, primary)
     wt_common = _repo_git_dir("", wt_real)
     if not repo_common or wt_common != repo_common:
-        raise ValueError("worktree %s does not belong to repository %s" % (wt_real, repo_real))
+        raise ValueError("worktree %s does not belong to repository %s" % (wt_real, primary))
     cur_branch = run(["git", "branch", "--show-current"], cwd=wt_real) or ""
-    if expected_branch and cur_branch and cur_branch != expected_branch:
-        raise ValueError("worktree %s is on branch %r, expected %r" % (wt_real, cur_branch, expected_branch))
-    return wt_real, cur_branch or expected_branch
+    if expected_branch and cur_branch != expected_branch:
+        raise ValueError("worktree %s is on branch %r, expected %r"
+                         % (wt_real, cur_branch or "(detached HEAD)", expected_branch))
+    return wt_real, cur_branch
 
 
 def ensure_worktree(repo_root, slug, branch="", worktree="", base_ref=""):
@@ -3154,34 +3249,35 @@ def ensure_worktree(repo_root, slug, branch="", worktree="", base_ref=""):
         raise ValueError("repo_root does not exist: %s" % repo_root)
     if run(["git", "rev-parse", "--git-dir"], cwd=repo_real) is None:
         raise ValueError("repo_root is not a git repository: %s" % repo_real)
+    primary = _git_primary_checkout(repo_real)
     clean_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", (slug or "").strip()).strip("-")
     if not clean_slug:
         clean_slug = "drone-%d" % int(now())
     requested_branch = (branch or "").strip()
     target_branch = requested_branch or ("hive/" + clean_slug)
     if not worktree:
-        wt_abs = _canonical_path(str(Path(repo_real).parent / (Path(repo_real).name + "-worktrees") / clean_slug))
+        wt_abs = _canonical_path(str(Path(primary).parent / (Path(primary).name + "-worktrees") / clean_slug))
     else:
         wt_abs = _canonical_path(worktree)
-    if wt_abs == repo_real or wt_abs.startswith(repo_real + os.sep):
-        raise ValueError("refusing to run drone in or inside primary checkout %s; use a dedicated worktree" % repo_real)
+    if wt_abs == primary or wt_abs.startswith(primary + os.sep):
+        raise ValueError("refusing to run drone in or inside primary checkout %s; use a dedicated worktree" % primary)
     if os.path.exists(wt_abs):
-        return verify_worktree(repo_real, wt_abs, expected_branch=requested_branch)
+        return verify_worktree(primary, wt_abs, expected_branch=requested_branch)
     Path(wt_abs).parent.mkdir(parents=True, exist_ok=True)
     if not base_ref:
         for cand in ("origin/master", "origin/main", "HEAD"):
-            if run(["git", "rev-parse", "--verify", cand], cwd=repo_real) is not None:
+            if run(["git", "rev-parse", "--verify", cand], cwd=primary) is not None:
                 base_ref = cand
                 break
-    has_branch = run(["git", "show-ref", "--verify", "refs/heads/" + target_branch], cwd=repo_real) is not None
+    has_branch = run(["git", "show-ref", "--verify", "refs/heads/" + target_branch], cwd=primary) is not None
     if has_branch:
         cmd = ["git", "worktree", "add", wt_abs, target_branch]
     else:
         cmd = ["git", "worktree", "add", "-b", target_branch, wt_abs, base_ref]
-    p = subprocess.run(cmd, cwd=repo_real, capture_output=True, text=True, timeout=60)
+    p = subprocess.run(cmd, cwd=primary, capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
         raise ValueError("git worktree add failed: %s" % clip(p.stderr or p.stdout, 300))
-    return verify_worktree(repo_real, wt_abs, expected_branch=target_branch)
+    return verify_worktree(primary, wt_abs, expected_branch=target_branch)
 
 
 def build_drone_cmd(harness, bin_path, worktree, session_id, last_msg_path, model="", resume=False,
@@ -3249,10 +3345,7 @@ def drone_brief(swarm, task, spec):
     )
 
 
-def _launch_supervisor(task_id, launch_token, launch_data, env):
-    ddir = drones_dir()
-    launch_path = ddir / ("task-%d.launch.json" % task_id)
-    _write_atomic(launch_path, json.dumps(launch_data, indent=2) + "\n")
+def _launch_supervisor(task_id, launch_token, env):
     r = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "_supervise", str(task_id),
          "--token", launch_token, "--daemonize"],
@@ -3263,29 +3356,38 @@ def _launch_supervisor(task_id, launch_token, launch_data, env):
     return int(r.stdout.strip())
 
 
-def _rollback_reservation(conn, tid, prev_row, err_msg):
+def _rollback_reservation(conn, tid, token, prev_row, err_msg):
     t = now()
     with _ImmediateTx(conn):
         if prev_row is not None:
             conn.execute(
-                "UPDATE hive_tasks SET status = ?, pid = NULL, launch_token = '', blocker = ?, updated_at = ? "
-                "WHERE id = ?",
-                (prev_row["status"], clip(err_msg, 400), t, tid))
+                "UPDATE hive_tasks SET title = ?, spec = ?, status = ?, harness = ?, model = ?, "
+                "assignee = ?, session_id = ?, pid = NULL, launch_token = '', launcher_pid = NULL, "
+                "launch_prompt = '', launch_resume = 0, kill_reason = '', repo_root = ?, log_path = ?, "
+                "worktree = ?, branch = ?, exit_code = ?, started_at = ?, finished_at = ?, "
+                "blocker = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
+                (prev_row["title"], prev_row["spec"], prev_row["status"], prev_row["harness"],
+                 prev_row["model"], prev_row["assignee"], prev_row["session_id"],
+                 prev_row["repo_root"], prev_row["log_path"], prev_row["worktree"], prev_row["branch"],
+                 prev_row["exit_code"], prev_row["started_at"], prev_row["finished_at"],
+                 clip(err_msg, 400) if prev_row["status"] == "blocked" else prev_row["blocker"],
+                 t, tid, token))
         else:
-            conn.execute("DELETE FROM hive_tasks WHERE id = ?", (tid,))
+            conn.execute("DELETE FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token))
 
 
 def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="", branch="",
                      worktree="", repo_root="", task_id=None, base_ref=""):
     ensure_hive_schema(conn)
     harness = (harness or "").strip().lower()
-    bin_path = find_harness_bin(harness)   # rejects gemini + unknown harnesses before mutating state
+    find_harness_bin(harness)   # rejects gemini + unknown harnesses before mutating state
     if not (spec or "").strip():
         raise ValueError("spec (drone brief) is required")
 
     t = now()
     token = uuid.uuid4().hex
     sid = str(uuid.uuid4()) if harness == "claude" else ""
+    my_pid = os.getpid()
     prev_row = None
 
     # Phase 1: atomically validate swarm/task ownership, supply cap, and reserve the slot.
@@ -3295,6 +3397,9 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
         if not repo:
             raise ValueError("repo_root is required (set it on the swarm or pass repo_root)")
         repo_real = os.path.realpath(repo)
+        if not os.path.isdir(repo_real) or run(["git", "rev-parse", "--git-dir"], cwd=repo_real) is None:
+            raise ValueError("repo_root is not a git repository: %s" % repo)
+        primary = _git_primary_checkout(repo_real)
         _reap_dead_drones_tx(conn, sw["id"])
         cur = _active_supply_tx(conn, sw["id"], exclude_task_id=task_id)
         if cur >= sw["max_supply"]:
@@ -3313,71 +3418,73 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
                 raise ValueError("no task #%s" % task_id)
             if existing["swarm_id"] != sw["id"]:
                 raise ValueError("task #%s belongs to another swarm, not %r" % (task_id, sw["name"]))
+            if existing["launch_token"]:
+                raise ValueError("task #%s already has an active or pending drone launch" % task_id)
             if existing["status"] not in HIVE_LAUNCHABLE_STATUSES:
                 raise ValueError("task #%s has status %r and cannot be spawned (must be one of: %s)"
                                  % (task_id, existing["status"], ", ".join(HIVE_LAUNCHABLE_STATUSES)))
             if existing["effort_id"] is not None:
                 raise ValueError("task #%s already has linked effort #%s; create a new task or resume it"
                                  % (task_id, existing["effort_id"]))
-            if existing["pid"] and supervisor_owns_pid(existing["pid"], existing["id"], existing["launch_token"]):
-                raise ValueError("task #%s already has a running drone (pid %s)" % (task_id, existing["pid"]))
             prev_row = dict(existing)
             tid = int(task_id)
             if not wt_target:
                 wt_target = _canonical_path(str(
-                    Path(repo_real).parent / (Path(repo_real).name + "-worktrees")
+                    Path(primary).parent / (Path(primary).name + "-worktrees")
                     / ("%s-t%d-%s" % (sw["name"], tid, slug_base))))
                 owner = _worktree_owner_tx(conn, wt_target, exclude_task_id=tid)
                 if owner is not None:
                     raise ValueError("worktree %s is already occupied by active task #%d" % (wt_target, owner))
             conn.execute(
                 "UPDATE hive_tasks SET title = ?, spec = ?, status = 'in_progress', harness = ?, model = ?, "
-                "assignee = ?, session_id = ?, pid = NULL, launch_token = ?, worktree = ?, blocker = '', "
+                "assignee = ?, session_id = ?, pid = NULL, launch_token = ?, launcher_pid = ?, "
+                "launch_resume = 0, kill_reason = '', repo_root = ?, worktree = ?, blocker = '', "
                 "exit_code = NULL, started_at = ?, finished_at = 0, updated_at = ? WHERE id = ?",
                 (title or existing["title"], spec, harness, model or "", assignee or existing["assignee"] or slug_base,
-                 sid, token, wt_target, t, t, tid))
+                 sid, token, my_pid, primary, wt_target, t, t, tid))
         else:
             tid = conn.execute(
                 "INSERT INTO hive_tasks(swarm_id, title, spec, status, harness, model, assignee, session_id, "
-                "launch_token, worktree, created_at, started_at, updated_at) "
-                "VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "launch_token, launcher_pid, launch_resume, repo_root, worktree, created_at, started_at, updated_at) "
+                "VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
                 (sw["id"], title or slug_base, spec, harness, model or "", assignee or slug_base,
-                 sid, token, wt_target, t, t, t)).lastrowid
+                 sid, token, my_pid, primary, wt_target, t, t, t)).lastrowid
             if not wt_target:
                 wt_target = _canonical_path(str(
-                    Path(repo_real).parent / (Path(repo_real).name + "-worktrees")
+                    Path(primary).parent / (Path(primary).name + "-worktrees")
                     / ("%s-t%d-%s" % (sw["name"], tid, slug_base))))
                 owner = _worktree_owner_tx(conn, wt_target, exclude_task_id=tid)
                 if owner is not None:
                     raise ValueError("worktree %s is already occupied by active task #%d" % (wt_target, owner))
                 conn.execute("UPDATE hive_tasks SET worktree = ? WHERE id = ?", (wt_target, tid))
 
-    # Phase 2: prepare isolated worktree and launch detached supervisor outside the DB write lock.
+    # Phase 2: prepare isolated worktree, verify occupancy on canonical path, store prompt in DB, launch supervisor.
     try:
-        wt, br = ensure_worktree(repo_real, "%s-t%d-%s" % (sw["name"], tid, slug_base),
+        wt, br = ensure_worktree(primary, "%s-t%d-%s" % (sw["name"], tid, slug_base),
                                  branch=branch, worktree=wt_target, base_ref=base_ref)
-        repo_git_dir = _repo_git_dir(repo_real, wt)
-        ddir = drones_dir()
-        log_path = str(ddir / ("task-%d.jsonl" % tid))
-        last_msg_path = str(ddir / ("task-%d.last.txt" % tid))
+        log_path = str(drones_dir() / ("task-%d.jsonl" % tid))
         with _ImmediateTx(conn):
-            conn.execute("UPDATE hive_tasks SET worktree = ?, branch = ?, log_path = ?, updated_at = ? WHERE id = ?",
-                         (wt, br, log_path, now(), tid))
-        task = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid,)).fetchone())
-        cmd = build_drone_cmd(harness, bin_path, wt, sid, last_msg_path, model=model or "",
-                              resume=False, repo_git_dir=repo_git_dir)
+            owner = _worktree_owner_tx(conn, wt, exclude_task_id=tid)
+            if owner is not None:
+                raise ValueError("worktree %s is already occupied by active task #%d" % (wt, owner))
+            task_preview = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid,)).fetchone())
+            task_preview["worktree"], task_preview["branch"] = wt, br
+            prompt_text = drone_brief(sw, task_preview, spec)
+            cur = conn.execute(
+                "UPDATE hive_tasks SET worktree = ?, branch = ?, log_path = ?, launch_prompt = ?, "
+                "updated_at = ? WHERE id = ? AND launch_token = ?",
+                (wt, br, log_path, prompt_text, now(), tid, token))
+            if cur.rowcount != 1:
+                raise ValueError("task #%d reservation was superseded before launch" % tid)
         env = _drone_env(tid, sw["name"])
-        launch = {
-            "task_id": tid, "swarm_id": sw["id"], "swarm_name": sw["name"], "harness": harness,
-            "launch_token": token, "cmd": cmd, "cwd": wt, "prompt": drone_brief(sw, task, spec),
-            "log_path": log_path, "last_msg_path": last_msg_path, "resume": False,
-        }
-        pid = _launch_supervisor(tid, token, launch, env)
+        pid = _launch_supervisor(tid, token, env)
         with _ImmediateTx(conn):
-            conn.execute("UPDATE hive_tasks SET pid = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
-                         (pid, now(), tid, token))
+            conn.execute(
+                "UPDATE hive_tasks SET pid = COALESCE(pid, ?), launcher_pid = NULL, updated_at = ? "
+                "WHERE id = ? AND launch_token = ?",
+                (pid, now(), tid, token))
     except Exception as ex:
-        _rollback_reservation(conn, tid, prev_row, str(ex))
+        _rollback_reservation(conn, tid, token, prev_row, str(ex))
         raise
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid,)).fetchone())
 
@@ -3388,6 +3495,7 @@ def hive_resume_drone(conn, task_id, prompt, model=""):
         raise ValueError("prompt is required")
     token = uuid.uuid4().hex
     t = now()
+    my_pid = os.getpid()
 
     with _ImmediateTx(conn):
         row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
@@ -3395,66 +3503,76 @@ def hive_resume_drone(conn, task_id, prompt, model=""):
             raise ValueError("no task #%s" % task_id)
         task = dict(row)
         harness = task["harness"]
-        bin_path = find_harness_bin(harness)
+        find_harness_bin(harness)
         if not task["session_id"]:
             raise ValueError("task #%s has no recorded session_id to resume" % task_id)
         sw = dict(conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (task["swarm_id"],)).fetchone())
         _reap_dead_drones_tx(conn, sw["id"])
         row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
         task = dict(row)
-        if task["pid"] and supervisor_owns_pid(task["pid"], task["id"], task["launch_token"]):
-            raise ValueError("task #%s drone is still running (pid %s)" % (task_id, task["pid"]))
+        if task["launch_token"] or task["pid"] is not None:
+            raise ValueError("task #%s already has an active or pending drone launch" % task_id)
         cur = _active_supply_tx(conn, sw["id"], exclude_task_id=task["id"])
         if cur >= sw["max_supply"]:
             raise ValueError("swarm %r at supply cap (%d/%d)" % (sw["name"], cur, sw["max_supply"]))
         wt = task["worktree"]
         if not wt or not os.path.isdir(wt):
             raise ValueError("task #%s worktree does not exist: %s" % (task_id, wt))
-        wt_real = os.path.realpath(wt)
+        wt_real = _canonical_path(wt)
         owner = _worktree_owner_tx(conn, wt_real, exclude_task_id=task["id"])
         if owner is not None:
             raise ValueError("worktree %s is already occupied by active task #%d" % (wt_real, owner))
+        eff_repo = task["repo_root"] or sw["repo_root"]
+        if not eff_repo:
+            raise ValueError("task #%s has no recorded repo_root to verify worktree" % task_id)
         prev_row = dict(task)
         use_model = model or task["model"] or ""
-        ddir = drones_dir()
-        log_path = task["log_path"] or str(ddir / ("task-%d.jsonl" % task["id"]))
+        log_path = task["log_path"] or str(drones_dir() / ("task-%d.jsonl" % task["id"]))
         conn.execute(
             "UPDATE hive_tasks SET status = 'in_progress', model = ?, pid = NULL, launch_token = ?, "
+            "launcher_pid = ?, launch_prompt = ?, launch_resume = 1, kill_reason = '', repo_root = ?, "
             "blocker = '', exit_code = NULL, finished_at = 0, log_path = ?, updated_at = ? WHERE id = ?",
-            (use_model, token, log_path, t, task["id"]))
+            (use_model, token, my_pid, prompt.strip() + "\n", eff_repo, log_path, t, task["id"]))
 
     try:
-        wt_verified, _ = verify_worktree(sw["repo_root"], wt_real, expected_branch=task["branch"])
-        repo_git_dir = _repo_git_dir(sw["repo_root"], wt_verified)
-        last_msg_path = str(drones_dir() / ("task-%d.last.txt" % task["id"]))
-        cmd = build_drone_cmd(harness, bin_path, wt_verified, task["session_id"], last_msg_path,
-                              model=use_model, resume=True, repo_git_dir=repo_git_dir)
-        env = _drone_env(task["id"], sw["name"])
-        launch = {
-            "task_id": task["id"], "swarm_id": sw["id"], "swarm_name": sw["name"], "harness": harness,
-            "launch_token": token, "cmd": cmd, "cwd": wt_verified, "prompt": prompt.strip() + "\n",
-            "log_path": log_path, "last_msg_path": last_msg_path, "resume": True,
-        }
-        pid = _launch_supervisor(task["id"], token, launch, env)
+        wt_verified, _ = verify_worktree(eff_repo, wt_real, expected_branch=task["branch"])
         with _ImmediateTx(conn):
-            conn.execute("UPDATE hive_tasks SET pid = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
-                         (pid, now(), task["id"], token))
+            owner = _worktree_owner_tx(conn, wt_verified, exclude_task_id=task["id"])
+            if owner is not None:
+                raise ValueError("worktree %s is already occupied by active task #%d" % (wt_verified, owner))
+            cur = conn.execute(
+                "UPDATE hive_tasks SET worktree = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
+                (wt_verified, now(), task["id"], token))
+            if cur.rowcount != 1:
+                raise ValueError("task #%d resume reservation was superseded" % task["id"])
+        env = _drone_env(task["id"], sw["name"])
+        pid = _launch_supervisor(task["id"], token, env)
+        with _ImmediateTx(conn):
+            conn.execute(
+                "UPDATE hive_tasks SET pid = COALESCE(pid, ?), launcher_pid = NULL, updated_at = ? "
+                "WHERE id = ? AND launch_token = ?",
+                (pid, now(), task["id"], token))
     except Exception as ex:
-        _rollback_reservation(conn, task["id"], prev_row, str(ex))
+        _rollback_reservation(conn, task["id"], token, prev_row, str(ex))
         raise
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (task["id"],)).fetchone())
 
 
 def hive_kill_drone(conn, task_id, reason="killed by overlord"):
     ensure_hive_schema(conn)
-    row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
-    if not row:
-        raise ValueError("no task #%s" % task_id)
-    if row["harness"] not in HIVE_SPAWN_HARNESSES:
-        raise ValueError("task #%s uses harness %r and is not supervised by gj" % (task_id, row["harness"] or "-"))
-    pid, token = row["pid"], row["launch_token"]
-    if not pid or not supervisor_owns_pid(pid, row["id"], token):
-        raise ValueError("task #%s has no verified running drone process" % task_id)
+    clean_reason = (reason or "killed by overlord").strip()
+    with _ImmediateTx(conn):
+        row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
+        if not row:
+            raise ValueError("no task #%s" % task_id)
+        if row["harness"] not in HIVE_SPAWN_HARNESSES:
+            raise ValueError("task #%s uses harness %r and is not supervised by gj" % (task_id, row["harness"] or "-"))
+        pid, token = row["pid"], row["launch_token"]
+        if not pid or not token or supervisor_pid_state(pid, row["id"], token) != "owned":
+            raise ValueError("task #%s has no verified running drone process" % task_id)
+        conn.execute(
+            "UPDATE hive_tasks SET kill_reason = ?, updated_at = ? WHERE id = ? AND pid = ? AND launch_token = ?",
+            (clean_reason, now(), int(task_id), pid, token))
     try:
         os.killpg(int(pid), signal.SIGTERM)
     except OSError:
@@ -3463,9 +3581,9 @@ def hive_kill_drone(conn, task_id, reason="killed by overlord"):
         except OSError:
             pass
     deadline = now() + 3.0
-    while now() < deadline and supervisor_owns_pid(pid, row["id"], token):
+    while now() < deadline and supervisor_pid_state(pid, int(task_id), token) == "owned":
         time.sleep(0.1)
-    if supervisor_owns_pid(pid, row["id"], token):
+    if supervisor_pid_state(pid, int(task_id), token) == "owned":
         try:
             os.killpg(int(pid), signal.SIGKILL)
         except OSError:
@@ -3473,22 +3591,62 @@ def hive_kill_drone(conn, task_id, reason="killed by overlord"):
     t = now()
     with _ImmediateTx(conn):
         cur = conn.execute(
-            "UPDATE hive_tasks SET pid = NULL, launch_token = '', status = 'dropped', blocker = ?, "
-            "finished_at = ?, updated_at = ? WHERE id = ? AND pid = ? AND launch_token = ?",
-            (reason or "killed", t, t, int(task_id), pid, token))
+            "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, launch_prompt = '', "
+            "kill_reason = '', status = 'dropped', blocker = ?, finished_at = ?, updated_at = ? "
+            "WHERE id = ? AND launch_token = ?",
+            (clean_reason, t, t, int(task_id), token))
         if cur.rowcount == 0:
             latest = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
-            if latest and latest["status"] in ("done", "pr_open"):
-                raise ValueError("task #%s already completed with status %r" % (task_id, latest["status"]))
+            if latest and latest["status"] not in ("dropped",):
+                raise ValueError("task #%s finished with status %r before kill took effect"
+                                 % (task_id, latest["status"]))
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone())
 
 
+def _terminate_child(child):
+    if child is None or child.poll() is not None:
+        return
+    try:
+        child.terminate()
+    except OSError:
+        pass
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            child.kill()
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def supervise_drone(task_id, token=""):
-    launch_path = drones_dir() / ("task-%d.launch.json" % int(task_id))
-    spec = json.loads(launch_path.read_text())
-    expected_token = token or spec.get("launch_token") or ""
-    log_path = Path(spec["log_path"])
-    last_msg_path = Path(spec["last_msg_path"])
+    if not token:
+        return
+    conn = db()
+    try:
+        with _ImmediateTx(conn):
+            row = conn.execute("SELECT * FROM hive_tasks WHERE id = ? AND launch_token = ?",
+                               (int(task_id), token)).fetchone()
+            if not row:
+                return
+            if row["pid"] is not None and row["pid"] != os.getpid():
+                return
+            task = dict(row)
+            sw = dict(conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (task["swarm_id"],)).fetchone())
+            conn.execute(
+                "UPDATE hive_tasks SET pid = ?, launcher_pid = NULL, updated_at = ? "
+                "WHERE id = ? AND launch_token = ?",
+                (os.getpid(), now(), int(task_id), token))
+    finally:
+        conn.close()
+
+    harness = task["harness"]
+    log_path = Path(task["log_path"] or str(drones_dir() / ("task-%d.jsonl" % int(task_id))))
+    last_msg_path = drones_dir() / ("task-%d-%s.last.txt" % (int(task_id), token[:12]))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     if last_msg_path.exists():
         try:
@@ -3514,22 +3672,26 @@ def supervise_drone(task_id, token=""):
     rc = 1
     captured_sid = ""
     final_text = ""
-    init_c = db()
-    init_row = init_c.execute("SELECT result_summary FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
-    initial_summary = init_row["result_summary"] if init_row else ""
-    init_c.close()
+    initial_summary = task["result_summary"]
+    is_resume = bool(task["launch_resume"])
     try:
+        bin_path = find_harness_bin(harness)
+        eff_repo = task["repo_root"] or sw["repo_root"]
+        wt, _ = verify_worktree(eff_repo, task["worktree"], expected_branch=task["branch"])
+        repo_git_dir = _repo_git_dir(eff_repo, wt)
+        cmd = build_drone_cmd(harness, bin_path, wt, task["session_id"], last_msg_path,
+                              model=task["model"] or "", resume=is_resume, repo_git_dir=repo_git_dir)
         with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
             lf.write("\n--- %s %s (pid %d) ---\n" % (
-                "resume" if spec.get("resume") else "spawn",
+                "resume" if is_resume else "spawn",
                 datetime.now().isoformat(timespec="seconds"), os.getpid()))
             lf.flush()
             child = subprocess.Popen(
-                spec["cmd"], cwd=spec["cwd"], stdin=subprocess.PIPE,
+                cmd, cwd=wt, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
             )
             try:
-                child.stdin.write(spec["prompt"])
+                child.stdin.write(task["launch_prompt"] or task["spec"])
                 child.stdin.close()
             except OSError:
                 pass
@@ -3540,12 +3702,14 @@ def supervise_drone(task_id, token=""):
                 if sid and sid != captured_sid:
                     captured_sid = sid
                     c = db()
-                    c.execute(
-                        "UPDATE hive_tasks SET session_id = ?, updated_at = ? "
-                        "WHERE id = ? AND launch_token = ?",
-                        (captured_sid, now(), int(task_id), expected_token))
-                    c.commit()
-                    c.close()
+                    try:
+                        c.execute(
+                            "UPDATE hive_tasks SET session_id = ?, updated_at = ? "
+                            "WHERE id = ? AND launch_token = ?",
+                            (captured_sid, now(), int(task_id), token))
+                        c.commit()
+                    finally:
+                        c.close()
                 if final:
                     final_text = final
             rc = child.wait()
@@ -3553,50 +3717,58 @@ def supervise_drone(task_id, token=""):
         with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
             lf.write("\n--- supervisor error: %s ---\n" % ex)
         final_text = "supervisor error: %s" % ex
+    finally:
+        _terminate_child(child)
 
     if not final_text and last_msg_path.exists():
         try:
             final_text = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             pass
+    if last_msg_path.exists():
+        try:
+            last_msg_path.unlink()
+        except OSError:
+            pass
 
     conn = db()
     try:
         with _ImmediateTx(conn):
-            row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
-            if not row or (expected_token and row["launch_token"] != expected_token):
+            row = conn.execute("SELECT * FROM hive_tasks WHERE id = ? AND launch_token = ?",
+                               (int(task_id), token)).fetchone()
+            if not row:
                 return
             t = now()
             cur_status = row["status"]
             summary = row["result_summary"]
             blocker = row["blocker"]
             new_status = cur_status
-            if terminated:
-                if cur_status in HIVE_ACTIVE_STATUSES:
-                    new_status = "dropped"
-                    blocker = blocker or "terminated by signal"
+            if terminated or row["kill_reason"]:
+                new_status = "dropped"
+                blocker = row["kill_reason"] or blocker or "terminated by signal"
                 conn.execute(
-                    "UPDATE hive_tasks SET pid = NULL, launch_token = '', exit_code = COALESCE(exit_code, ?), "
+                    "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
+                    "launch_prompt = '', kill_reason = '', exit_code = COALESCE(exit_code, ?), "
                     "status = ?, blocker = ?, finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END, "
                     "updated_at = ? WHERE id = ? AND launch_token = ?",
-                    (rc, new_status, blocker, t, t, int(task_id), expected_token))
+                    (rc, new_status, blocker, t, t, int(task_id), token))
                 return
-            if cur_status in HIVE_ACTIVE_STATUSES:
+            if cur_status in ("claimed", "in_progress", "pr_open"):
                 if rc == 0:
                     open_blk = conn.execute(
-                        "SELECT kind, body FROM hive_signals WHERE task_id = ? "
+                        "SELECT kind, body FROM hive_signals WHERE task_id = ? AND swarm_id = ? "
                         "AND kind IN ('BLOCKED', 'DESIGN') AND resolved_at IS NULL ORDER BY id DESC LIMIT 1",
-                        (row["id"],)).fetchone()
+                        (row["id"], row["swarm_id"])).fetchone()
                     open_dec = conn.execute(
-                        "SELECT title FROM hive_decisions WHERE task_id = ? "
+                        "SELECT title FROM hive_decisions WHERE task_id = ? AND swarm_id = ? "
                         "AND status IN ('open', 'discussing') ORDER BY id DESC LIMIT 1",
-                        (row["id"],)).fetchone()
+                        (row["id"], row["swarm_id"])).fetchone()
                     if open_blk or open_dec:
                         new_status = "blocked"
                         if not blocker:
                             blocker = (clip(open_blk["body"], 400) if open_blk
                                        else ("waiting on Evolution Chamber decision: %s" % open_dec["title"]))
-                    else:
+                    elif cur_status in HIVE_ACTIVE_STATUSES:
                         has_open_pr = False
                         if row["effort_id"]:
                             has_open_pr = conn.execute(
@@ -3614,17 +3786,19 @@ def supervise_drone(task_id, token=""):
                         "VALUES (?, ?, ?, 'overlord', 'BLOCKED', ?, ?)",
                         (row["swarm_id"], row["id"], row["assignee"] or row["harness"], blocker, t))
             conn.execute(
-                "UPDATE hive_tasks SET pid = NULL, launch_token = '', exit_code = ?, status = ?, "
+                "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
+                "launch_prompt = '', kill_reason = '', exit_code = ?, status = ?, "
                 "result_summary = ?, blocker = ?, finished_at = ?, updated_at = ? "
                 "WHERE id = ? AND launch_token = ?",
-                (rc, new_status, summary, blocker, t, t, int(task_id), expected_token))
+                (rc, new_status, summary, blocker, t, t, int(task_id), token))
     finally:
         conn.close()
 
 
 def task_liveness(task):
-    alive = bool(task.get("pid") and supervisor_owns_pid(task["pid"], task["id"], task.get("launch_token") or ""))
-    stale_pid = bool(task.get("pid") and not alive)
+    state = supervisor_pid_state(task.get("pid"), task["id"], task.get("launch_token") or "") if task.get("pid") else "dead"
+    alive = state in ("owned", "unknown")
+    stale_pid = bool(task.get("pid") and state == "dead")
     live = {"seen": 0, "state": "", "doing": "", "pid_alive": alive, "stale_pid": stale_pid}
     if task.get("harness") and task.get("session_id"):
         live.update(liveness({"agent": task["harness"], "session_id": task["session_id"],
@@ -3733,8 +3907,14 @@ def hive_status_data(conn, swarm_ref=None):
         s["overlord_live"] = (liveness({"agent": "gemini", "session_id": s["overlord_session"], "cwd": s["repo_root"]})
                               if s["overlord_session"] else {"seen": 0, "state": "", "doing": ""})
         s["overlord_resume"] = "conversation://%s" % s["overlord_session"] if s["overlord_session"] else ""
-        s["latest_hourly"] = next((r for r in reports if r["swarm_id"] == s["id"] and r["kind"] == "hourly"), None)
-        s["latest_meta"] = next((r for r in reports if r["swarm_id"] == s["id"] and r["kind"] == "meta_2h"), None)
+        lh = conn.execute(
+            "SELECT * FROM hive_reports WHERE swarm_id = ? AND kind = 'hourly' ORDER BY created_at DESC, id DESC LIMIT 1",
+            (s["id"],)).fetchone()
+        lm = conn.execute(
+            "SELECT * FROM hive_reports WHERE swarm_id = ? AND kind = 'meta_2h' ORDER BY created_at DESC, id DESC LIMIT 1",
+            (s["id"],)).fetchone()
+        s["latest_hourly"] = dict(lh) if lh else None
+        s["latest_meta"] = dict(lm) if lm else None
 
     if swarm_ref:
         if effort_ids_in_scope:
@@ -5329,7 +5509,7 @@ class Handler(BaseHTTPRequestHandler):
                 row = hive_report_ack(conn, int(body["id"]))
                 return self.send(200, json.dumps(row, default=str))
             if self.path == "/api/task/promote":
-                row = hive_task_update(conn, int(body["id"]), status="queued")
+                row = hive_task_promote(conn, int(body["id"]))
                 return self.send(200, json.dumps(row, default=str))
             if self.path == "/api/drone/kill":
                 row = hive_kill_drone(conn, int(body["id"]), reason=str(body.get("reason", "killed from dashboard")))
@@ -5361,10 +5541,14 @@ def add_pr_checked(conn, eid, url):
 
 def _notify_macos(title, body):
     if sys.platform != "darwin":
-        return
-    t = json.dumps(clip(title, 80))
-    b = json.dumps(clip(body, 160))
-    run(["osascript", "-e", "display notification %s with title %s" % (b, t)], timeout=5)
+        return False
+    script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
+    try:
+        p = subprocess.run(["osascript", "-e", script, clip(title, 80), clip(body, 160)],
+                           capture_output=True, text=True, timeout=5)
+        return p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def hive_notify_once(conn, seen_dec, seen_sig, notify=_notify_macos):
@@ -5376,16 +5560,16 @@ def hive_notify_once(conn, seen_dec, seen_sig, notify=_notify_macos):
             "SELECT d.id, d.title, w.name FROM hive_decisions d JOIN hive_swarms w ON w.id = d.swarm_id "
             "WHERE d.status = 'open' ORDER BY d.id"):
         if r["id"] not in seen_dec:
-            seen_dec.add(r["id"])
-            notify("Evolution Chamber · %s" % r["name"], "#%d: %s" % (r["id"], r["title"]))
-            sent += 1
+            if notify("Evolution Chamber · %s" % r["name"], "#%d: %s" % (r["id"], r["title"])) is not False:
+                seen_dec.add(r["id"])
+                sent += 1
     for r in conn.execute(
             "SELECT s.id, s.kind, s.from_agent, s.body, w.name FROM hive_signals s JOIN hive_swarms w ON w.id = s.swarm_id "
             "WHERE s.resolved_at IS NULL AND (s.to_agent = 'overmind' OR s.kind = 'ESCALATE') ORDER BY s.id"):
         if r["id"] not in seen_sig:
-            seen_sig.add(r["id"])
-            notify("Hive %s · %s" % (r["kind"], r["name"]), "%s: %s" % (r["from_agent"], r["body"]))
-            sent += 1
+            if notify("Hive %s · %s" % (r["kind"], r["name"]), "%s: %s" % (r["from_agent"], r["body"])) is not False:
+                seen_sig.add(r["id"])
+                sent += 1
     return sent
 
 
@@ -5578,7 +5762,12 @@ MCP_TARGETS = {
 }
 CODEX_RULES = HOME / ".codex/rules/gj.rules"
 CODEX_RULES_HEADER = "# gj:managed\n"
-CODEX_RULES_TEXT = CODEX_RULES_HEADER + 'prefix_rule(pattern=["gj"], decision="allow")\n'
+CODEX_RULES_TEXT = (
+    CODEX_RULES_HEADER
+    + 'prefix_rule(pattern=["gj"], decision="allow")\n'
+    + 'prefix_rule(pattern=["gj", "_supervise"], decision="forbidden")\n'
+    + 'prefix_rule(pattern=["gj", ["spawn", "resume-drone", "kill-drone", "decide", "serve", "service", "install"]], decision="prompt")\n'
+)
 
 
 def _write_atomic(path, text):

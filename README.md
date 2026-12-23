@@ -103,7 +103,7 @@ CLI calls auto-approve. `gj install --uninstall` removes everything cleanly.
     worktrees (`../<repo>-worktrees/<slug>`) under a detached supervisor, enforcing the 10-supply
     cap and stripping parent session env vars. `gj` never spawns `gemini` (Gemini Overlords use
     Antigravity's native subagents and track them via `task_create`/`task_update`).
-  - **No-acks Creep bus:** `signals` enforces `BLOCKED | DESIGN | ESCALATE | META_REDIRECT | QUEEN_FIX`
+  - **No-acks Creep bus:** `hive_signals` enforces `BLOCKED | DESIGN | ESCALATE | META_REDIRECT | QUEEN_FIX`
     at the SQLite schema level — task row updates replace chatter.
   - **Evolution Chamber & zero-token waits:** Overlords open design RFCs with `decision_open` and
     park on `gj decision-wait <id>` (or `gj swarm-wait <swarm>`), waking immediately when the human

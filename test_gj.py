@@ -2251,6 +2251,247 @@ print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "t
             else:
                 os.environ["GJ_CODEX_BIN"] = prev
 
+    def test_round2_hardening_trust_boundary_isolation_and_state(self):
+        # 1. Codex auto-approval rule forbids _supervise and prompts on spawn/resume/kill
+        self.assertIn('pattern=["gj", "_supervise"], decision="forbidden"', gj.CODEX_RULES_TEXT)
+        self.assertIn('"spawn"', gj.CODEX_RULES_TEXT)
+        self.assertIn('"resume-drone"', gj.CODEX_RULES_TEXT)
+        self.assertIn('"kill-drone"', gj.CODEX_RULES_TEXT)
+
+        # 2. drones_dir namespaces by full DB filename (a.db vs a.sqlite vs b.db)
+        prev_db = gj.DB_PATH
+        try:
+            gj.DB_PATH = self.tmp / "a.db"
+            d1 = gj.drones_dir()
+            gj.DB_PATH = self.tmp / "a.sqlite"
+            d2 = gj.drones_dir()
+            gj.DB_PATH = self.tmp / "b.db"
+            d3 = gj.drones_dir()
+            self.assertEqual(len({d1, d2, d3}), 3)
+        finally:
+            gj.DB_PATH = prev_db
+
+        # 3. verify_worktree rejects true primary checkout even when repo_root is a linked worktree,
+        #    and rejects detached HEAD when expected_branch is given
+        wt1, br1 = gj.ensure_worktree(str(self.repo), "wt-linked")
+        with self.assertRaises(ValueError) as ctx:
+            gj.verify_worktree(wt1, str(self.repo))
+        self.assertIn("primary checkout", str(ctx.exception))
+        self._git(wt1, "checkout", "--detach", "HEAD")
+        with self.assertRaises(ValueError) as dctx:
+            gj.verify_worktree(str(self.repo), wt1, expected_branch=br1)
+        self.assertIn("detached HEAD", str(dctx.exception))
+        self._git(wt1, "checkout", br1)
+
+        # 4. Symlink alias to an occupied worktree is rejected before launch
+        conn = gj.db()
+        try:
+            # Purely numeric swarm name is rejected
+            with self.assertRaises(ValueError):
+                gj.hive_swarm_create(conn, "1", goal="bad")
+            sw = gj.hive_swarm_create(conn, "r2", goal="hardening", repo_root="", max_supply=5)
+            sw_other = gj.hive_swarm_create(conn, "r2-other", goal="other", repo_root=str(self.repo), max_supply=5)
+
+            occ = gj.hive_task_create(conn, "r2", "holder", harness="gemini", status="in_progress", worktree=wt1)
+            alias = self.tmp / "wt-alias"
+            alias.symlink_to(wt1)
+            fake_cx = self._write_fake_bin("fake_r2_cx", """
+import json, os, sqlite3, sys, time
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+tid = int(os.environ["GJ_TASK_ID"])
+if "PROPEN_FAIL" in prompt:
+    c = sqlite3.connect(os.environ["GJ_DB"])
+    c.execute("UPDATE hive_tasks SET status = 'pr_open' WHERE id = ?", (tid,))
+    c.commit()
+    c.close()
+    print(json.dumps({"type": "thread.started", "thread_id": "cx-pr-fail"}), flush=True)
+    sys.exit(3)
+if "PROPEN_KILL" in prompt:
+    c = sqlite3.connect(os.environ["GJ_DB"])
+    c.execute("UPDATE hive_tasks SET status = 'pr_open' WHERE id = ?", (tid,))
+    c.commit()
+    c.close()
+    print(json.dumps({"type": "thread.started", "thread_id": "cx-pr-kill"}), flush=True)
+    time.sleep(30)
+    sys.exit(0)
+if "HOLD_CHILD" in prompt:
+    print(json.dumps({"type": "thread.started", "thread_id": "cx-hold"}), flush=True)
+    time.sleep(30)
+    sys.exit(0)
+out_path = args[args.index("-o") + 1]
+sid = "cx-r2-1" if "resume" not in args else args[args.index("-o") + 2]
+print(json.dumps({"type": "thread.started", "thread_id": sid}), flush=True)
+msg = "ok:" + prompt.strip()[:40]
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": msg}}), flush=True)
+open(out_path, "w").write(msg)
+""")
+            prev_cx = os.environ.get("GJ_CODEX_BIN")
+            os.environ["GJ_CODEX_BIN"] = fake_cx
+            try:
+                with self.assertRaises(ValueError) as sctx:
+                    gj.hive_spawn_drone(conn, "r2", "dup", "work", "codex",
+                                        repo_root=str(self.repo), worktree=str(alias))
+                self.assertIn("already occupied", str(sctx.exception))
+
+                # 5. Per-launch repo_root override (when swarm repo_root is empty) persists and resumes cleanly;
+                #    no writable *.launch.json file is ever created
+                t_ov = gj.hive_spawn_drone(conn, "r2", "override-repo", "ship A", "codex",
+                                           assignee="ov1", repo_root=str(self.repo))
+                self.assertEqual(list(gj.drones_dir().glob("*.launch.json")), [])
+                self._wait_task_done(conn, t_ov["id"])
+                gj.hive_resume_drone(conn, t_ov["id"], "follow up B")
+                self._wait_task_done(conn, t_ov["id"])
+                r_ov = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_ov["id"],)).fetchone())
+                self.assertEqual(r_ov["status"], "done")
+                self.assertIn("follow up B", r_ov["result_summary"])
+
+                # 6. Failed respawn rollback restores full previous task fields (session_id, worktree, branch, etc.)
+                gj.hive_task_update(conn, t_ov["id"], status="blocked")
+                orig = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_ov["id"],)).fetchone())
+                with self.assertRaises(ValueError):
+                    gj.hive_spawn_drone(conn, "r2", "new-title", "new-spec", "codex",
+                                        task_id=t_ov["id"], repo_root=str(self.repo),
+                                        worktree=str(self.repo))   # primary checkout fails in Phase 2
+                after_rb = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_ov["id"],)).fetchone())
+                for col in ("title", "spec", "status", "harness", "session_id", "worktree", "branch", "repo_root"):
+                    self.assertEqual(after_rb[col], orig[col], col)
+                self.assertEqual(after_rb["launch_token"], "")
+
+                # 7. Cross-swarm task_id rejected in signal_post and decision_open
+                with self.assertRaises(ValueError):
+                    gj.hive_signal_post(conn, "r2-other", "d", "overlord", "BLOCKED", "x", task_id=t_ov["id"])
+                with self.assertRaises(ValueError):
+                    gj.hive_decision_open(conn, "r2-other", "D", "ctx", task_id=t_ov["id"])
+
+                # 8. Concurrent resume rejected while launch_token is reserved; task_update locks identity fields;
+                #    abandoned reservation (dead launcher_pid) is reaped while live launcher_pid is preserved
+                conn.execute("UPDATE hive_tasks SET launch_token = 'tok-live', launcher_pid = ?, status = 'in_progress' "
+                             "WHERE id = ?", (os.getpid(), t_ov["id"]))
+                conn.commit()
+                with self.assertRaises(ValueError) as rctx:
+                    gj.hive_resume_drone(conn, t_ov["id"], "concurrent")
+                self.assertIn("active or pending", str(rctx.exception))
+                with self.assertRaises(ValueError) as uctx:
+                    gj.hive_task_update(conn, t_ov["id"], harness="gemini")
+                self.assertIn("cannot modify", str(uctx.exception))
+                # Normal status/result_summary updates remain allowed
+                gj.hive_task_update(conn, t_ov["id"], result_summary="progress note")
+                self.assertEqual(gj.reap_dead_drones(conn, sw["id"]), 0)   # live launcher_pid preserved
+                # Dead launcher_pid -> reclaimed
+                conn.execute("UPDATE hive_tasks SET launcher_pid = 999999 WHERE id = ?", (t_ov["id"],))
+                conn.commit()
+                self.assertEqual(gj.reap_dead_drones(conn, sw["id"]), 1)
+                reclaimed = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_ov["id"],)).fetchone())
+                self.assertEqual((reclaimed["status"], reclaimed["launch_token"]), ("blocked", ""))
+
+                # 9. Nonzero exit after task marked pr_open transitions to blocked + posts BLOCKED signal
+                t_pf = gj.hive_spawn_drone(conn, "r2", "pr-fail", "PROPEN_FAIL", "codex",
+                                           assignee="pf1", repo_root=str(self.repo))
+                self._wait_task_done(conn, t_pf["id"])
+                r_pf = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_pf["id"],)).fetchone())
+                self.assertEqual(r_pf["status"], "blocked")
+                self.assertEqual(r_pf["exit_code"], 3)
+                self.assertIsNotNone(conn.execute(
+                    "SELECT 1 FROM hive_signals WHERE task_id = ? AND kind = 'BLOCKED'", (t_pf["id"],)).fetchone())
+
+                # 10. hive_kill_drone preserves custom reason and marks dropped even when task is pr_open
+                t_pk = gj.hive_spawn_drone(conn, "r2", "pr-kill", "PROPEN_KILL", "codex",
+                                           assignee="pk1", repo_root=str(self.repo))
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    st = conn.execute("SELECT status FROM hive_tasks WHERE id = ?", (t_pk["id"],)).fetchone()["status"]
+                    if st == "pr_open":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(st, "pr_open")
+                killed = gj.hive_kill_drone(conn, t_pk["id"], reason="superseded by PR #9")
+                self.assertEqual(killed["status"], "dropped")
+                self.assertEqual(killed["blocker"], "superseded by PR #9")
+
+                # 11. supervisor_pid_state returns 'unknown' when ps is denied -> reaper does NOT reap live drone
+                t_unk = gj.hive_task_create(conn, "r2", "unk", harness="codex", status="in_progress")
+                conn.execute("UPDATE hive_tasks SET pid = ?, launch_token = 'tok-u' WHERE id = ?",
+                             (os.getpid(), t_unk["id"]))
+                conn.commit()
+                real_run = gj.run
+                gj.run = lambda cmd, **kw: None if cmd and cmd[0] == "ps" else real_run(cmd, **kw)
+                try:
+                    self.assertEqual(gj.supervisor_pid_state(os.getpid(), t_unk["id"], "tok-u"), "unknown")
+                    self.assertEqual(gj.reap_dead_drones(conn, sw["id"]), 0)
+                    with self.assertRaises(ValueError):
+                        gj.hive_kill_drone(conn, t_unk["id"])
+                finally:
+                    gj.run = real_run
+                conn.execute("UPDATE hive_tasks SET pid = NULL, launch_token = '', status = 'done' WHERE id = ?",
+                             (t_unk["id"],))
+                conn.commit()
+
+                # 12. Supervise terminates & reaps child if stream processing raises mid-flight
+                t_ex = gj.hive_task_create(conn, "r2", "ex-child", harness="codex", status="in_progress")
+                wt_ex, br_ex = gj.ensure_worktree(str(self.repo), "wt-ex-child")
+                conn.execute(
+                    "UPDATE hive_tasks SET launch_token = 'tok-ex', worktree = ?, branch = ?, repo_root = ?, "
+                    "launch_prompt = 'HOLD_CHILD\n', log_path = ? WHERE id = ?",
+                    (wt_ex, br_ex, str(self.repo), str(gj.drones_dir() / ("task-%d.jsonl" % t_ex["id"])), t_ex["id"]))
+                conn.commit()
+                spawned_pids = []
+                real_popen = gj.subprocess.Popen
+                real_parse = gj._parse_drone_stream_line
+                def tracking_popen(*a, **kw):
+                    p = real_popen(*a, **kw)
+                    if a and a[0] and a[0][0] == fake_cx:
+                        spawned_pids.append(p.pid)
+                    return p
+                def failing_parse(line):
+                    raise RuntimeError("boom in stream parser")
+                gj.subprocess.Popen = tracking_popen
+                gj._parse_drone_stream_line = failing_parse
+                try:
+                    gj.supervise_drone(t_ex["id"], token="tok-ex")
+                finally:
+                    gj.subprocess.Popen = real_popen
+                    gj._parse_drone_stream_line = real_parse
+                self.assertEqual(len(spawned_pids), 1)
+                self.assertFalse(gj.pid_alive(spawned_pids[0]))
+                r_ex = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_ex["id"],)).fetchone())
+                self.assertEqual((r_ex["status"], r_ex["launch_token"]), ("blocked", ""))
+                self.assertIn("boom in stream parser", r_ex["blocker"])
+
+                # 13. hive_task_promote rejects non-proposed tasks
+                with self.assertRaises(ValueError):
+                    gj.hive_task_promote(conn, occ["id"])
+
+                # 14. Failed notifications are NOT marked as seen
+                d_fail = gj.hive_decision_open(conn, "r2", "Notify test", "ctx")
+                seen_d, seen_s = set(), set()
+                self.assertEqual(gj.hive_notify_once(conn, seen_d, seen_s, notify=lambda t, b: False), 0)
+                self.assertNotIn(d_fail["id"], seen_d)
+                self.assertEqual(gj.hive_notify_once(conn, seen_d, seen_s, notify=lambda t, b: True), 1)
+                self.assertIn(d_fail["id"], seen_d)
+
+                # 15. latest_hourly / latest_meta selects newest by created_at even when acknowledged
+                #     and when >40 unread reports exist on another swarm
+                r_old = gj.hive_report_post(conn, "hourly", "overlord:r2", "old unread", swarm_ref="r2")
+                conn.execute("UPDATE hive_reports SET created_at = 100 WHERE id = ?", (r_old["id"],))
+                r_new = gj.hive_report_post(conn, "hourly", "overlord:r2", "new acked", swarm_ref="r2")
+                conn.execute("UPDATE hive_reports SET created_at = 200 WHERE id = ?", (r_new["id"],))
+                conn.commit()
+                gj.hive_report_ack(conn, r_new["id"])
+                for i in range(45):
+                    gj.hive_report_post(conn, "hourly", "overlord:r2-other", "noise %d" % i, swarm_ref="r2-other")
+                snap = gj.hive_status_data(conn)
+                r2_snap = next(s for s in snap["swarms"] if s["name"] == "r2")
+                self.assertEqual(r2_snap["latest_hourly"]["id"], r_new["id"])
+                self.assertEqual(r2_snap["latest_hourly"]["summary_md"], "new acked")
+            finally:
+                if prev_cx is None:
+                    os.environ.pop("GJ_CODEX_BIN", None)
+                else:
+                    os.environ["GJ_CODEX_BIN"] = prev_cx
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
