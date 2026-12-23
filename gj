@@ -5319,7 +5319,7 @@ function tick() {
   $('live').classList.toggle('off', off);
   $('live').title = !lastOk ? 'connecting…' : off ? 'disconnected, retrying' : 'live, refreshes every 5s';
 }
-let refreshSeq = 0;
+let refreshSeq = 0, lastAppliedSeq = 0;
 async function refresh() {
   const seq = ++refreshSeq;
   try {
@@ -5330,9 +5330,13 @@ async function refresh() {
     if (!rb.ok) throw new Error(rb.status);
     const nextData = await rb.json();
     const nextHive = rh.ok ? await rh.json() : null;
-    if (seq !== refreshSeq) return;
+    if (seq <= lastAppliedSeq) return;
+    lastAppliedSeq = seq;
     data = nextData;
-    if (nextHive !== null) hiveData = nextHive;
+    if (nextHive !== null) {
+      hiveData = nextHive;
+      if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions);
+    }
     lastOk = Date.now();
     render();
   } catch (e) {}
@@ -5410,10 +5414,24 @@ async function submitDecision(id, status, btn) {
   if (btn) btn.disabled = true;
   try {
     await post('/api/decision', {id, status, reply});
+    lastAppliedSeq = ++refreshSeq;
     const cur = document.querySelector(`[data-dec-input="${id}"]`);
     if (cur && cur.value === reply) cur.value = '';
     if (inp && inp !== cur && inp.value === reply) inp.value = '';
     if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id);
+    if (hiveData && Array.isArray(hiveData.open_decisions)) {
+      if (status === 'discussing') {
+        const d = hiveData.open_decisions.find(x => String(x.id) === key);
+        if (d) { d.status = 'discussing'; if (reply) d.overmind_reply = reply; }
+      } else {
+        const before = hiveData.open_decisions.length;
+        hiveData.open_decisions = hiveData.open_decisions.filter(x => String(x.id) !== key);
+        if (hiveData.summary && hiveData.open_decisions.length < before) {
+          hiveData.summary.open_decisions = Math.max(0, (hiveData.summary.open_decisions || 0) - (before - hiveData.open_decisions.length));
+        }
+      }
+      if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions);
+    }
     toast(`Decision #${id} → ${status}`);
     await refresh();
   } catch (err) {

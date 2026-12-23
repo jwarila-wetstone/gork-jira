@@ -2356,9 +2356,25 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   const reopenedVal = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
   if (reopenedVal !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(reopenedVal));
 
-  // Out-of-order refreshes must discard stale responses and preserve drafts
-  let finishStale = null;
+  // Out-of-order refreshes discard stale responses, while overlapping in-order refreshes still apply (no starvation)
+  let finishSlow1 = null, finishSlow2 = null;
   const staleSample = { ...sample, open_decisions: [], summary: { ...sample.summary, open_decisions: 0 } };
+  const freshSample = { ...sample, summary: { ...sample.summary, total_supply: 5 } };
+  sandbox.fetch = url => url.includes('board')
+    ? new Promise(r => { finishSlow1 = () => r({ ok: true, status: 200, json: async () => ({ efforts: [] }) }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => freshSample });
+  const pSlow1 = sandbox.refresh();
+  sandbox.fetch = url => url.includes('board')
+    ? new Promise(r => { finishSlow2 = () => r({ ok: true, status: 200, json: async () => ({ efforts: [] }) }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => sample });
+  const pSlow2 = sandbox.refresh();
+  finishSlow1();
+  await pSlow1;
+  if (!els.counts.innerHTML.includes('5/10')) throw new Error('overlapping in-order refresh starved: ' + els.counts.innerHTML);
+  finishSlow2();
+  await pSlow2;
+
+  let finishStale = null;
   sandbox.fetch = url => url.includes('board')
     ? new Promise(r => { finishStale = () => r({ ok: true, status: 200, json: async () => ({ efforts: [] }) }); })
     : Promise.resolve({ ok: true, status: 200, json: async () => staleSample });
@@ -2371,7 +2387,27 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   sandbox.renderHive();
   const afterStale = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
   if (afterStale !== 'unsent draft') throw new Error('stale refresh discarded draft: ' + JSON.stringify(afterStale));
+
+  // Draft pruning runs even while viewing Efforts, so close+reopen while away does not revive obsolete draft
+  draftEl = { dataset: { decInput: '4' }, value: 'obsolete while on efforts', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  await click('[data-view]', { view: 'efforts' });
+  sample.open_decisions = [];
+  await sandbox.refresh();
+  sample.open_decisions = [savedDec];
+  await sandbox.refresh();
+  await click('[data-view]', { view: 'hive' });
+  const afterEffortsReopen = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterEffortsReopen !== '') throw new Error('obsolete draft survived close/reopen while on Efforts: ' + JSON.stringify(afterEffortsReopen));
+
+  // Terminal decision POST removes decision immediately so stale polls cannot re-enable buttons
+  sandbox.fetch = (url, opts) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+    : Promise.reject(new Error('transient refresh error'));
+  await sandbox.submitDecision(4, 'approved', null);
+  if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('approved decision remained clickable after refresh failure');
+  sample.open_decisions = [savedDec];
   sandbox.fetch = origFetch;
+  await sandbox.refresh();
 
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
   await click('[data-view]', { view: 'efforts' });

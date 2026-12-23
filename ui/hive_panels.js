@@ -6,6 +6,14 @@
     return window.HiveHost.md(t || '');
   }
 
+  function pruneDrafts(openDecisions) {
+    const openIds = new Set((openDecisions || []).map(d => String(d.id)));
+    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) delete decDrafts[id]; });
+    document.querySelectorAll('[data-dec-input]').forEach(el => {
+      if (!openIds.has(String(el.dataset.decInput))) el.value = '';
+    });
+  }
+
   function renderHive(hiveData, q, host) {
     const { $, esc, ago, prChip } = host;
     const topo = HiveUI.topology || {};
@@ -16,8 +24,7 @@
     const selStart = focusDec ? activeEl.selectionStart : 0;
     const selEnd = focusDec ? activeEl.selectionEnd : 0;
     document.querySelectorAll('[data-dec-input]').forEach(el => { decDrafts[el.dataset.decInput] = el.value; });
-    const openIds = new Set(hiveData.open_decisions.map(d => String(d.id)));
-    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) delete decDrafts[id]; });
+    pruneDrafts(hiveData.open_decisions);
 
     const scrollTop = h.scrollTop;
     const repFilter = host.getRepFilter();
@@ -134,5 +141,5 @@
     return false;
   }
 
-  HiveUI.panels = { renderHive, renderMarkdown, clearDraft, handleClick };
+  HiveUI.panels = { renderHive, renderMarkdown, clearDraft, pruneDrafts, handleClick };
 })();
