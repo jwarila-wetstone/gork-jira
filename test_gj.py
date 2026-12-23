@@ -2399,9 +2399,46 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   const afterEffortsReopen = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
   if (afterEffortsReopen !== '') throw new Error('obsolete draft survived close/reopen while on Efforts: ' + JSON.stringify(afterEffortsReopen));
 
+  // Stalled post-Discuss refresh does not keep decision buttons locked; empty Discuss clears prior overmind_reply
+  savedDec.overmind_reply = 'Old reply';
+  sample.open_decisions = [{ ...savedDec }];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  if (!els.hive.innerHTML.includes('Old reply')) throw new Error('expected prior reply before clear');
+  draftEl = { dataset: { decInput: '4' }, value: '', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', overmind_reply: '' }) })
+    : new Promise(() => {});
+  await sandbox.submitDecision(4, 'discussing', null);
+  const btnsAfterStalledRefresh = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  if (btnsAfterStalledRefresh.length !== 4 || btnsAfterStalledRefresh.some(b => b.includes(' disabled'))) {
+    throw new Error('decision buttons stayed disabled when post-submit refresh stalled');
+  }
+  if (els.hive.innerHTML.includes('Old reply')) throw new Error('empty Discuss reply did not clear prior overmind_reply');
+
+  // Newer refresh whose /api/hive fails must not block an older successful /api/hive response
+  let finishOlderHive = null;
+  const closedSample = { ...sample, open_decisions: [], summary: { ...sample.summary, open_decisions: 0 } };
+  sandbox.fetch = url => url.includes('hive')
+    ? new Promise(r => { finishOlderHive = () => r({ ok: true, status: 200, json: async () => closedSample }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) });
+  const pOlder = sandbox.refresh();
+  sandbox.fetch = url => url.includes('hive')
+    ? Promise.resolve({ ok: false, status: 500, json: async () => ({}) })
+    : Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) });
+  await sandbox.refresh();
+  finishOlderHive();
+  await pOlder;
+  if (els.hive.innerHTML.includes('data-dec-act="approved"')) {
+    throw new Error('failed newer /api/hive blocked older successful /api/hive');
+  }
+
   // Terminal decision POST removes decision immediately so stale polls cannot re-enable buttons
+  sample.open_decisions = [{ ...savedDec }];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
   sandbox.fetch = (url, opts) => url === '/api/decision'
-    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', overmind_reply: '' }) })
     : Promise.reject(new Error('transient refresh error'));
   await sandbox.submitDecision(4, 'approved', null);
   if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('approved decision remained clickable after refresh failure');

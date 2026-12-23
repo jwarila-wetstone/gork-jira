@@ -5319,7 +5319,7 @@ function tick() {
   $('live').classList.toggle('off', off);
   $('live').title = !lastOk ? 'connecting…' : off ? 'disconnected, retrying' : 'live, refreshes every 5s';
 }
-let refreshSeq = 0, lastAppliedSeq = 0;
+let refreshSeq = 0, boardAppliedSeq = 0, hiveAppliedSeq = 0;
 async function refresh() {
   const seq = ++refreshSeq;
   try {
@@ -5330,13 +5330,19 @@ async function refresh() {
     if (!rb.ok) throw new Error(rb.status);
     const nextData = await rb.json();
     const nextHive = rh.ok ? await rh.json() : null;
-    if (seq <= lastAppliedSeq) return;
-    lastAppliedSeq = seq;
-    data = nextData;
-    if (nextHive !== null) {
+    let changed = false;
+    if (seq > boardAppliedSeq) {
+      boardAppliedSeq = seq;
+      data = nextData;
+      changed = true;
+    }
+    if (nextHive !== null && seq > hiveAppliedSeq) {
+      hiveAppliedSeq = seq;
       hiveData = nextHive;
       if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions);
+      changed = true;
     }
+    if (!changed) return;
     lastOk = Date.now();
     render();
   } catch (e) {}
@@ -5412,17 +5418,22 @@ async function submitDecision(id, status, btn) {
   pendingDecisions.add(key);
   document.querySelectorAll(`[data-dec-act][data-id="${id}"]`).forEach(b => { b.disabled = true; });
   if (btn) btn.disabled = true;
+  let ok = false;
   try {
-    await post('/api/decision', {id, status, reply});
-    lastAppliedSeq = ++refreshSeq;
+    const saved = await post('/api/decision', {id, status, reply});
+    hiveAppliedSeq = ++refreshSeq;
     const cur = document.querySelector(`[data-dec-input="${id}"]`);
     if (cur && cur.value === reply) cur.value = '';
     if (inp && inp !== cur && inp.value === reply) inp.value = '';
     if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id);
     if (hiveData && Array.isArray(hiveData.open_decisions)) {
-      if (status === 'discussing') {
+      const nextStatus = (saved && saved.status) || status;
+      if (nextStatus === 'discussing') {
         const d = hiveData.open_decisions.find(x => String(x.id) === key);
-        if (d) { d.status = 'discussing'; if (reply) d.overmind_reply = reply; }
+        if (d) {
+          d.status = 'discussing';
+          d.overmind_reply = saved && Object.prototype.hasOwnProperty.call(saved, 'overmind_reply') ? saved.overmind_reply : reply;
+        }
       } else {
         const before = hiveData.open_decisions.length;
         hiveData.open_decisions = hiveData.open_decisions.filter(x => String(x.id) !== key);
@@ -5433,7 +5444,7 @@ async function submitDecision(id, status, btn) {
       if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions);
     }
     toast(`Decision #${id} → ${status}`);
-    await refresh();
+    ok = true;
   } catch (err) {
     toast(err.message);
   } finally {
@@ -5442,6 +5453,7 @@ async function submitDecision(id, status, btn) {
     if (btn) btn.disabled = false;
     if (view === 'hive' && hiveData) renderHive();
   }
+  if (ok) void refresh();
 }
 $('q').addEventListener('input', render);
 document.addEventListener('keydown', e => {
