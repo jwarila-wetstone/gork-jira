@@ -42,6 +42,11 @@ Treat these as starting defaults and refine from experience over time, **except 
 
 ## Swarm Startup Checklist
 
+Before registering tasks, run a two-point preflight to avoid permission prompt churn:
+
+- **Workspace alignment:** Check that `repo_root` and its sibling `../<repo>-worktrees` directory are in your Active Workspaces. If the target repo is outside your current Antigravity project, tell the Overmind upfront (every file edit and local shell command outside the active workspace prompts) and delegate implementation, test, and commit loops to `spawn_drone` Drones instead of running unsandboxed loops hands-on.
+- **MCP freshness:** Check that `gj` MCP exposes Hive tools (`hive_status`, `swarm_create`, `report_post`, `drone_log`). If a Hive tool is missing or stale, tell the Overmind to refresh `gj` in **MCP Servers** (`... > MCP Servers`) and fall back to standalone `gj` CLI subcommands (`gj swarm-create`, `gj task-create`, `gj task-update`, `gj spawn`, `gj report-post`, `gj drone-log`). Never write throwaway `scratch/*.py` scripts to drive `gj mcp`.
+
 1. Register the Swarm via `gj` MCP:
    `swarm_create(name="<slug>", goal="<objective>", repo_root="<abs primary repo path>", overlord_session="<your conversation id>", max_supply=10)`
 2. Split the goal into non-overlapping file/module slices. Avoid putting two writers on the same files.
@@ -57,6 +62,12 @@ Treat these as starting defaults and refine from experience over time, **except 
 5. When parking to wait on external `codex`/`claude` Drones or Overmind replies, capture the watermark from `hive_status` (`now` field, or before launching Drones) and run one background shell (`WaitMsBeforeAsync: 500`):
    `gj swarm-wait <swarm-name> --since <watermark>`
    Passing `--since` ensures events between launch/inspection and starting the wait are never missed; it costs zero tokens while waiting.
+
+## Permission Hygiene (Antigravity)
+
+- **Never chain `BypassSandbox: true` commands** with `&&`, `;`, `||`, or `|` (chaining disables prefix auto-approval and prompts on every call). Issue one standalone command per call, and keep local `git add`/`commit` and syntax checks inside the sandbox whenever working in the active workspace.
+- **Never use `BypassSandbox: true` shell commands to read files or Drone logs** (`tail`, `cat`, `grep`, `ls`). Use `read_file` directly or `gj` MCP `drone_log`, `hive_status`, and `query`.
+- **Cap local Codex review loops at 3 rounds** per PR so review churn does not multiply test, commit, and push approvals.
 
 ## Every Drone Brief Must Include
 

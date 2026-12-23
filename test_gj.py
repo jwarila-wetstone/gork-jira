@@ -3195,5 +3195,198 @@ open(out_path, "w").write(msg)
             conn.close()
 
 
+class HiveCliAndPermHygiene(unittest.TestCase):
+    def setUp(self):
+        self.prev_db = gj.DB_PATH
+        self.tmp = Path(tempfile.mkdtemp())
+        gj.DB_PATH = self.tmp / "hive_cli.db"
+
+    def tearDown(self):
+        gj.DB_PATH = self.prev_db
+
+    def _run_cli(self, argv, stdin_text=None):
+        import contextlib
+        import io
+        import sys
+        out = io.StringIO()
+        prev_stdin = sys.stdin
+        if stdin_text is not None:
+            sys.stdin = io.StringIO(stdin_text)
+        try:
+            with contextlib.redirect_stdout(out):
+                gj.main(argv)
+        finally:
+            sys.stdin = prev_stdin
+        return out.getvalue()
+
+    def test_hive_cli_subcommands_and_stdin(self):
+        sw = json.loads(self._run_cli([
+            "swarm-create", "alpha", "--goal", "ship fixes",
+            "--repo-root", str(self.tmp), "--overlord-session", "sess-1", "--max-supply", "6",
+        ]))
+        self.assertEqual(sw["name"], "alpha")
+        self.assertEqual(sw["max_supply"], 6)
+        self.assertEqual(sw["overlord_session"], "sess-1")
+
+        sw2 = json.loads(self._run_cli(["swarm-create", "alpha", "--status", "paused"]))
+        self.assertEqual(sw2["goal"], "ship fixes")
+        self.assertEqual(sw2["status"], "paused")
+
+        t = json.loads(self._run_cli(
+            ["task-create", "--swarm", "alpha", "--title", "Build parser",
+             "--spec", "-", "--harness", "gemini", "--assignee", "zergling-1",
+             "--status", "in_progress", "--priority", "10"],
+            stdin_text="Detailed spec from stdin\n",
+        ))
+        self.assertEqual(t["title"], "Build parser")
+        self.assertEqual(t["spec"], "Detailed spec from stdin\n")
+        self.assertEqual(t["priority"], 10)
+
+        t2 = json.loads(self._run_cli(
+            ["task-update", str(t["id"]), "--status", "done", "--result-summary", "-"],
+            stdin_text="Verified 12 tests",
+        ))
+        self.assertEqual(t2["status"], "done")
+        self.assertEqual(t2["result_summary"], "Verified 12 tests")
+
+        sig = json.loads(self._run_cli(
+            ["signal-post", "--swarm", "alpha", "--from", "drone-1", "--to", "overlord",
+             "--kind", "blocked", "--body", "-", "--task-id", str(t["id"])],
+            stdin_text="Need API token",
+        ))
+        self.assertEqual(sig["kind"], "BLOCKED")
+        self.assertEqual(sig["body"], "Need API token")
+
+        sig_res = json.loads(self._run_cli(
+            ["signal-resolve", str(sig["id"]), "--resolution", "-"],
+            stdin_text="Provisioned token",
+        ))
+        self.assertIsNotNone(sig_res["resolved_at"])
+        self.assertEqual(sig_res["resolution"], "Provisioned token")
+
+        dec = json.loads(self._run_cli(
+            ["decision-open", "--swarm", "alpha", "--title", "Schema v2",
+             "--context", "-", "--options", "A vs B", "--recommendation", "A",
+             "--task-id", str(t["id"])],
+            stdin_text="## Context\nNeed column X",
+        ))
+        self.assertEqual(dec["status"], "open")
+        self.assertEqual(dec["context_md"], "## Context\nNeed column X")
+        self.assertEqual(dec["options_md"], "A vs B")
+
+        rep = json.loads(self._run_cli(
+            ["report-post", "--kind", "hourly", "--author", "overlord:alpha",
+             "--swarm", "alpha", "--summary", "-", "--metrics", '{"prs":1}'],
+            stdin_text="## Hourly\n- shipped",
+        ))
+        self.assertEqual(rep["kind"], "hourly")
+        self.assertEqual(rep["summary_md"], "## Hourly\n- shipped")
+        self.assertEqual(rep["metrics_json"], '{"prs":1}')
+
+        with self.assertRaises(SystemExit) as bad_stdin:
+            self._run_cli([
+                "decision-open", "--swarm", "alpha", "--title", "Dup",
+                "--context", "-", "--options", "-",
+            ], stdin_text="x")
+        self.assertIn("at most one option", str(bad_stdin.exception))
+
+        with self.assertRaises(SystemExit) as bad_task:
+            self._run_cli(["drone-log", "99999"])
+        self.assertIn("no task #99999", str(bad_task.exception))
+
+    def test_drone_log_cli_and_mcp(self):
+        missing = gj.mcp_handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "drone_log", "arguments": {"task_id": 1}},
+        })["result"]
+        self.assertTrue(missing["isError"])
+        self.assertIn("no task #1", missing["content"][0]["text"])
+        conn_check = gj.db()
+        try:
+            self.assertFalse(gj.hive_tables_exist(conn_check))
+        finally:
+            conn_check.close()
+
+        conn = gj.db()
+        try:
+            gj.hive_swarm_create(conn, "logswarm", goal="logs")
+            t = gj.hive_task_create(conn, "logswarm", "Run job", harness="codex", assignee="drone-log")
+            t_empty = gj.hive_task_create(conn, "logswarm", "No log", harness="claude")
+            log_file = self.tmp / "task-1.jsonl"
+            log_file.write_text("\n".join("line-%02d" % i for i in range(1, 21)) + "\n")
+            conn.execute("UPDATE hive_tasks SET log_path = ? WHERE id = ?", (str(log_file), t["id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+        tools = {t_def["name"]: t_def for t_def in gj.mcp_handle(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        )["result"]["tools"]}
+        self.assertIn("drone_log", tools)
+        self.assertTrue(tools["drone_log"]["annotations"]["readOnlyHint"])
+
+        r = gj.mcp_handle({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "drone_log", "arguments": {"task_id": t["id"], "max_lines": 3, "max_bytes": 4096}},
+        })["result"]
+        self.assertFalse(r["isError"], r)
+        payload = json.loads(r["content"][0]["text"])
+        self.assertEqual(payload["id"], t["id"])
+        self.assertEqual(payload["tail"], "line-18\nline-19\nline-20")
+
+        r_cut = gj.mcp_handle({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "drone_log", "arguments": {"task_id": t["id"], "max_lines": 10, "max_bytes": 20}},
+        })["result"]
+        self.assertFalse(r_cut["isError"], r_cut)
+        self.assertEqual(json.loads(r_cut["content"][0]["text"])["tail"], "line-19\nline-20")
+
+        r_empty = gj.mcp_handle({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "drone_log", "arguments": {"task_id": t_empty["id"]}},
+        })["result"]
+        self.assertFalse(r_empty["isError"], r_empty)
+        self.assertEqual(json.loads(r_empty["content"][0]["text"])["tail"], "")
+
+        cli_text = self._run_cli(["drone-log", str(t["id"]), "--lines", "2"])
+        self.assertIn("#%d [queued] drone-log (codex)" % t["id"], cli_text)
+        self.assertIn("line-19\nline-20", cli_text)
+        self.assertNotIn("line-18", cli_text)
+
+        cli_json = json.loads(self._run_cli(["drone-log", str(t["id"]), "--lines", "1", "--json"]))
+        self.assertEqual(cli_json["tail"], "line-20")
+
+    def test_codex_rules_and_gemini_install_hint(self):
+        import contextlib
+        import io
+        for sub in ("swarm-create", "task-create", "task-update", "signal-post",
+                    "signal-resolve", "decision-open", "report-post", "drone-log"):
+            self.assertIn(sub, gj.CODEX_SAFE_SUBCMDS)
+            self.assertIn('"%s"' % sub, gj.CODEX_RULES_TEXT)
+
+        d = self.tmp / "home"
+        (d / ".gemini/config").mkdir(parents=True)
+        prev_targets = dict(gj.TARGETS)
+        prev_mcp = dict(gj.MCP_TARGETS)
+        gj.TARGETS["gemini"] = d / ".gemini/config/GEMINI.md"
+        gj.MCP_TARGETS["gemini"] = d / ".gemini/config/mcp_config.json"
+        try:
+            out_in = io.StringIO()
+            with contextlib.redirect_stdout(out_in):
+                gj.cmd_install(type("A", (), {"agents": ["gemini"], "uninstall": False})())
+            self.assertIn("write_file(%s)" % gj.DB_PATH.parent, out_in.getvalue())
+            self.assertIn("reload the gj MCP server", out_in.getvalue())
+
+            out_un = io.StringIO()
+            with contextlib.redirect_stdout(out_un):
+                gj.cmd_install(type("A", (), {"agents": ["gemini"], "uninstall": True})())
+            self.assertNotIn("write_file(", out_un.getvalue())
+        finally:
+            gj.TARGETS.clear()
+            gj.TARGETS.update(prev_targets)
+            gj.MCP_TARGETS.clear()
+            gj.MCP_TARGETS.update(prev_mcp)
+
+
 if __name__ == "__main__":
     unittest.main()
