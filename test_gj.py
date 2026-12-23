@@ -2098,13 +2098,21 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
         ext_js = self.tmp / "secret.js"
         ext_js.write_text("secret = true;\n")
         (ui_dir / "link.js").symlink_to(ext_js)
+        os.mkfifo(str(ui_dir / "fifo.js"))
+        dir_link = self.tmp / "ui_symlink"
+        dir_link.symlink_to(ui_dir)
         prev_fn = gj.ui_assets_dir
         gj.ui_assets_dir = lambda: ui_dir
         try:
             body, ctype = gj.load_ui_asset("ok.js")
             self.assertEqual((body, ctype), (b"window.ok = 1;\n", "application/javascript"))
             self.assertEqual(gj.load_ui_asset("link.js"), (None, None))
+            self.assertEqual(gj.load_ui_asset("fifo.js"), (None, None))
             self.assertEqual(gj.load_ui_asset("../secret.js"), (None, None))
+
+            gj.ui_assets_dir = lambda: dir_link
+            self.assertEqual(gj.load_ui_asset("ok.js"), (None, None))
+            gj.ui_assets_dir = lambda: ui_dir
 
             from http.server import ThreadingHTTPServer
             import threading
@@ -2182,6 +2190,12 @@ const okJson = (obj) => ({ ok: true, json: () => Promise.resolve(obj) });
   pending[2].resolve(okJson({ title: 'FiveOld', log_path: '/t5', log: 'OLD5' }));
   await p3;
   if (!lastHtml.includes('NEW5')) throw new Error('stale reopen overwrote NEW5: ' + lastHtml);
+
+  // HTTP 404 renders error instead of (empty)
+  const pErr = insp.open(99, sandbox.window.HiveHost);
+  pending[4].resolve({ ok: false, status: 404, statusText: 'Not Found', json: () => Promise.resolve({ error: 'task not found' }) });
+  await pErr;
+  if (!lastHtml.includes('task not found')) throw new Error('expected 404 error, got: ' + lastHtml);
 })().catch(e => { console.error(e); process.exit(1); });
 """
         p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_inspector.js")],
@@ -2226,6 +2240,62 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
         p2 = subprocess.run([node, "-e", sum_script, str(HERE / "gj"), str(HERE / "ui")],
                             capture_output=True, text=True)
         self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+
+        # Startup & full extracted render coverage: counts, escaping, report filter, draft preservation
+        render_script = r"""
+const fs = require('fs'), vm = require('vm');
+const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
+const els = {}, hooks = {};
+let draftEl = null;
+const elem = (id) => els[id] ??= ({
+  value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
+  classes: new Set(),
+  get classList() { const c = this.classes; return { add(...a){a.forEach(x=>c.add(x));}, remove(...a){a.forEach(x=>c.delete(x));}, toggle(k,b){if(b)c.add(k);else c.delete(k);} }; },
+  setAttribute() {}, addEventListener() {},
+  querySelector(sel) { return sel.includes('data-dec-input') ? draftEl : null; },
+});
+const sample = {
+  summary: { total_supply: 2, max_supply: 10, open_decisions: 1, open_signals: 0, merge_gate_prs: 1, unread_reports: 1 },
+  open_decisions: [{ id: 4, title: 'Decide', swarm_name: 'hive', status: 'open', context_md: '**Test** <decision>', created_at: 100 }],
+  swarms: [{ id: 2, name: 'hive', active_supply: 2, max_supply: 10, status: 'active', tasks: [{ id: 3, title: 'Log task', status: 'in_progress', harness: 'codex', log_path: '/foo', updated_at: 100 }], open_signals: [] }],
+  reports: [
+    { id: 2, kind: 'hourly', author: 'overlord:hive', swarm_name: 'hive', summary_md: 'hourly report', created_at: 100 },
+    { id: 3, kind: 'meta_2h', author: 'overlord:hive', swarm_name: 'hive', summary_md: 'two hour report', created_at: 90 },
+  ],
+  ci_failures: [],
+};
+const sandbox = {
+  console,
+  document: {
+    getElementById: elem,
+    querySelectorAll: (sel) => sel.includes('data-dec-input') && draftEl ? [draftEl] : [],
+    addEventListener: (n, fn) => { hooks[n] = fn; },
+    body: elem('body'),
+    activeElement: null,
+  },
+  location: { hash: '#hive' }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
+  fetch: async (url) => ({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : sample }),
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
+  vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
+}
+const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
+setImmediate(async () => {
+  await new Promise(r => setImmediate(r));
+  if (!els.counts.innerHTML.includes('2/10')) throw new Error('missing supply count: ' + els.counts.innerHTML);
+  if (!els.hive.innerHTML.includes('&lt;decision&gt;')) throw new Error('unescaped context');
+  if (!els.hive.innerHTML.includes('two hour report')) throw new Error('missing meta report');
+  draftEl = { dataset: { decInput: '4' }, value: 'Overmind draft text', selectionStart: 3, selectionEnd: 3, focus() {}, setSelectionRange() {} };
+  await click('[data-rep-filter]', { repFilter: 'hourly' });
+  if (els.hive.innerHTML.includes('two hour report')) throw new Error('report filter failed');
+  if (!els.hive.innerHTML.includes('Overmind draft text')) throw new Error('draft not preserved across rerender');
+});
+"""
+        p3 = subprocess.run([node, "-e", render_script, str(HERE / "gj"), str(HERE / "ui")],
+                            capture_output=True, text=True)
+        self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"

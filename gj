@@ -5453,9 +5453,16 @@ def load_ui_asset(rel_name):
     dir_fd = None
     fd = None
     try:
-        root = ui_assets_dir().resolve()
-        dir_fd = os.open(str(root), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        fd = os.open(rel_name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+        root = ui_assets_dir()
+        dir_fd = os.open(
+            str(root),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        fd = os.open(
+            rel_name,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            dir_fd=dir_fd,
+        )
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, None
