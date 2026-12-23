@@ -2617,17 +2617,30 @@ for (let i = 1; i <= 25; i++) {
     id: i, title: i === 1 ? '<script>x</script>' : 'Task ' + i,
     status: i <= 2 ? 'in_progress' : i === 3 ? 'pr_open' : i === 4 ? 'blocked' : 'done',
     harness: i % 2 ? 'claude' : 'codex', assignee: 'drone-' + i, updated_at: 1000 + i,
-    prs: i === 3 ? [{ number: 10, state: 'MERGED' }, { number: 11, state: 'OPEN' }, { number: 12, state: 'CLOSED' }] : [],
+    prs: i === 3 ? [{ number: 9, state: '' }, { number: 10, state: 'MERGED' }, { number: 11, state: 'OPEN' }, { number: 12, state: 'CLOSED' }] : [],
   });
 }
 const fullSvg = topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
 if (fullSvg.includes('<script>x</script>') || !fullSvg.includes('&lt;script&gt;x&lt;/script&gt;')) throw new Error('title not escaped');
 if (!fullSvg.includes('+15 archived')) throw new Error('missing +15 archived overflow badge');
-if (fullSvg.includes('PR #10') || fullSvg.includes('PR #12') || !fullSvg.includes('PR #11')) throw new Error('PR state filter failed');
+if (fullSvg.includes('PR #9') || fullSvg.includes('PR #10') || fullSvg.includes('PR #12') || !fullSvg.includes('PR #11')) throw new Error('PR state filter failed');
+if (!fullSvg.includes('data-topo-id="zt-2"') || !fullSvg.includes('data-hive-scroll="topo:zt-2"')) throw new Error('missing topo scroll attrs');
 
-// Supply strip has 10 cocoon pips
+// Supply strip has 10 cocoon pips and labels pr_open accurately as PR open
 const strip = topo.renderSupplyStrip({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
 if ((strip.match(/class="z-pip /g) || []).length !== 10) throw new Error('expected 10 pips');
+if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
+
+// Horizontal scroll preservation across rerender microtask
+let currentWrap = { scrollLeft: 140 };
+const nextWrap = { scrollLeft: 0 };
+sandbox.document.querySelector = (sel) => sel === '#drawer.on' && drawerOpen ? {} : (sel === '.z-topo-wrap[data-topo-id="zt-2"]' ? currentWrap : null);
+topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
+currentWrap = nextWrap;
+Promise.resolve().then(() => {
+  if (nextWrap.scrollLeft !== 140) { console.error('scrollLeft not preserved:', nextWrap.scrollLeft); process.exit(1); }
+  console.log('OK');
+});
 
 // Keyboard Enter/Space ignores key repeat and ignores when drawer is already open
 let clicks = 0;
@@ -2638,7 +2651,6 @@ keydown({ key: 'Enter', repeat: true, target: nodeEl, preventDefault: () => { pr
 drawerOpen = true;
 keydown({ key: ' ', repeat: false, target: nodeEl, preventDefault: () => { prevented++; } });
 if (clicks !== 1 || prevented !== 3) throw new Error(`keyboard guard failed: clicks=${clicks} prevented=${prevented}`);
-console.log('OK');
 """
         p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_icons.js"), str(HERE / "ui" / "hive_topology.js")],
                            capture_output=True, text=True, timeout=30)

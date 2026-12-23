@@ -28,7 +28,7 @@
   };
   const STATE_COLOR = { working: C.acid, blocked: C.blood, pr_open: C.violet, queued: C.larva, done: C.faint };
   const STATE_RANK = { working: 0, blocked: 1, pr_open: 2, queued: 3, done: 4 };
-  const LEGEND = [['working', 'working'], ['blocked', 'blocked'], ['pr_open', 'merge gate'], ['queued', 'larvae'], ['done', 'done']];
+  const LEGEND = [['working', 'working'], ['blocked', 'blocked'], ['pr_open', 'PR open'], ['queued', 'larvae'], ['done', 'done']];
   const FALLBACK_LABELS = {
     claude: 'Drone · Claude', codex: 'Hydralisk · Codex', gemini: 'Zergling · Gemini',
     overlord: 'Overlord', overmind: 'Overmind', hatchery: 'Hatchery',
@@ -297,7 +297,7 @@
       freshnessChip(sw.last_report_at, '1h report', 70),
       freshnessChip(sw.last_meta_at, '2h meta', 130),
       broodChip(c.working, 'working', 'ok', 'Drones claimed, in progress, or with a live process'),
-      broodChip(c.pr_open, 'merge gate', 'merged', 'Tasks with a PR open'),
+      broodChip(c.pr_open, 'PR open', 'merged', 'Tasks with a PR open'),
       broodChip(c.blocked, 'blocked', 'bad', 'Blocked tasks that need the Overlord'),
       broodChip(c.queued, 'larvae', 'warn', 'Queued and proposed tasks'),
     ].join('');
@@ -370,7 +370,7 @@
   function unitStatusText(t, st) {
     const lv = liveOf(t);
     if (st === 'working') return lv.state === 'stalled' ? 'stalled' : 'working';
-    if (st === 'pr_open') return 'merge gate';
+    if (st === 'pr_open') return 'PR open';
     return statusOf(t) || 'larva';
   }
 
@@ -380,7 +380,7 @@
     if (st === 'blocked') return t.blocker || '';
     if (st === 'pr_open') {
       const prs = Array.isArray(t.prs)
-        ? t.prs.filter(p => p && p.number && (!p.state || p.state === 'OPEN')).map(p => 'PR #' + p.number)
+        ? t.prs.filter(p => p && p.number && p.state === 'OPEN').map(p => 'PR #' + p.number)
         : [];
       return prs.join(' ') || t.branch || '';
     }
@@ -458,7 +458,7 @@
     const H = n === 0 ? 130 : Math.max(185, span + 70);
     const cy = n === 0 ? 54 : Math.round(H / 2) - 4;
     const uid = 'zt-' + (String(sw.id == null ? sw.name || '' : sw.id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'swarm');
-    keepUnitFocus();
+    keepUnitFocus(uid);
     const OM = 50;
     const OL = 168;
     const HX = 298;
@@ -527,7 +527,7 @@
 
     // Hatchery hub.
     const hxTip = [`Hatchery · ${name}`, `Supply ${sup.used}/${sup.cap}${sup.level === 'full' ? ' (at cap)' : sup.level === 'warn' ? ' (nearing cap)' : ''}`,
-      `${counts.working} working · ${counts.blocked} blocked · ${counts.pr_open} merge gate · ${counts.queued} larvae · ${counts.done} done`].join('\n');
+      `${counts.working} working · ${counts.blocked} blocked · ${counts.pr_open} PR open · ${counts.queued} larvae · ${counts.done} done`].join('\n');
     out.push(`<g class="z-node hatchery${sup.level ? ' ' + sup.level : ''}"><title>${esc(hxTip)}</title>`
       + `<polygon points="${hexPoints(HX, cy, 27)}" stroke-width="2" style="fill:${C.surface2};stroke:${hexColor}"/>`
       + `<polygon points="${hexPoints(HX, cy, 21)}" fill="none" stroke-width="1" opacity=".45" style="stroke:${C.creep}"/>`
@@ -564,21 +564,28 @@
       + `<span class="z-topo-legend">${legendHtml()}</span>`
       + (hiddenUnits.length ? ` <span class="chip">${n}/${sup.tasks.length} plotted</span>` : '')
       + '</div>';
-    return `<div class="z-topo-wrap">${head}`
+    return `<div class="z-topo-wrap" data-topo-id="${esc(uid)}" data-hive-scroll="topo:${esc(uid)}">${head}`
       + `<svg class="z-topo-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="xMidYMid meet" `
       + `role="group" aria-label="${esc(aria)}" font-family="${MONO}">${out.join('')}</svg></div>`;
   }
 
-  // The Hive view rebuilds #hive every 5s. If a unit node had keyboard focus, refocus its replacement
-  // once the caller has swapped in the new markup (a microtask runs after the synchronous render).
-  function keepUnitFocus() {
-    if (typeof document === 'undefined' || !document || !document.activeElement) return;
+  // The Hive view rebuilds #hive every 5s. Preserve horizontal map scroll and focused unit node
+  // across the synchronous DOM swap via a microtask.
+  function keepUnitFocus(uid) {
+    if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return;
+    const prevWrap = uid ? document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`) : null;
+    const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
     const prev = document.activeElement;
-    if (typeof prev.matches !== 'function' || !prev.matches('.z-node[data-hive-act]')) return;
-    const id = String(prev.getAttribute('data-id') || '').replace(/["\\]/g, '\\$&');
+    const keepFocus = !!(prev && typeof prev.matches === 'function' && prev.matches('.z-node[data-hive-act]'));
+    if (!keepFocus && !prevScrollLeft) return;
+    const id = keepFocus ? String(prev.getAttribute('data-id') || '').replace(/["\\]/g, '\\$&') : '';
     const later = typeof queueMicrotask === 'function' ? queueMicrotask : fn => Promise.resolve().then(fn);
     later(() => {
-      if (prev.isConnected) return;
+      if (prevScrollLeft && uid) {
+        const nextWrap = document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`);
+        if (nextWrap && nextWrap !== prevWrap) nextWrap.scrollLeft = prevScrollLeft;
+      }
+      if (!keepFocus || prev.isConnected) return;
       const cur = document.activeElement;
       if (cur && cur !== document.body && cur !== document.documentElement) return;
       const next = document.querySelector(`.z-node[data-hive-act][data-id="${id}"]`);
