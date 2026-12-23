@@ -54,9 +54,9 @@ Treat these as starting defaults and refine from experience over time, **except 
    )
    ```
 4. Launch your initial Drones and stay hands-on with reviews, verification, and any implementation or integration work you take directly.
-5. When parking to wait on external `codex`/`claude` Drones or Overmind replies, run one background shell (`WaitMsBeforeAsync: 500`):
-   `gj swarm-wait <swarm-name>`
-   It costs zero tokens while waiting and wakes you on the first Drone exit, signal, or Overmind decision reply.
+5. When parking to wait on external `codex`/`claude` Drones or Overmind replies, capture the watermark from `hive_status` (`now` field, or before launching Drones) and run one background shell (`WaitMsBeforeAsync: 500`):
+   `gj swarm-wait <swarm-name> --since <watermark>`
+   Passing `--since` ensures events between launch/inspection and starting the wait are never missed; it costs zero tokens while waiting.
 
 ## Every Drone Brief Must Include
 
@@ -87,5 +87,5 @@ Runs automatically alongside the hourly report on even-hour `[overlord-tick]` wa
 
 When a design decision arises:
 1. Call `decision_open(swarm=..., task_id=..., title=..., context_md=..., options_md=..., recommendation=...)`.
-2. Park the blocked slice and run `gj decision-wait <id>` as a background command (`WaitMsBeforeAsync: 500`).
+2. Park the blocked slice and run `gj decision-wait <id>` as a background command (`WaitMsBeforeAsync: 500`). For follow-up rounds after a `discussing` reply, pass `--since <decided_at>` from the previous output.
 3. Keep working on unblocked slices until the Overmind replies in the Hive UI (`http://gj.localhost:7777/#hive`).

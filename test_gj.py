@@ -1635,7 +1635,11 @@ class Mcp(unittest.TestCase):
             self.assertEqual(cx.count("# gj:mcp:begin"), 1)
             self.assertIn("[mcp_servers.gj]", cx)
             self.assertTrue(gj.CODEX_RULES.exists())
-            self.assertIn('prefix_rule(pattern=["gj"], decision="allow")', gj.CODEX_RULES.read_text())
+            rules_txt = gj.CODEX_RULES.read_text()
+            self.assertNotIn('pattern=["gj"], decision="allow"', rules_txt)
+            self.assertIn('"start"', rules_txt)
+            self.assertIn('pattern=["gj", "_supervise"], decision="forbidden"', rules_txt)
+            self.assertIn('"mcp"', rules_txt)
 
             # grok has single mcp block with enabled = true
             gk = (d / ".grok/config.toml").read_text()
@@ -2489,6 +2493,191 @@ open(out_path, "w").write(msg)
                     os.environ.pop("GJ_CODEX_BIN", None)
                 else:
                     os.environ["GJ_CODEX_BIN"] = prev_cx
+        finally:
+            conn.close()
+
+    def test_round3_process_groups_manual_isolation_and_state(self):
+        import contextlib
+        import io
+        import signal
+        import subprocess
+        import sys
+
+        # 1. CODEX_RULES_TEXT uses explicit safe allowlist (no blanket gj allow; mcp requires prompt)
+        self.assertNotIn('pattern=["gj"], decision="allow"', gj.CODEX_RULES_TEXT)
+        self.assertIn('"mcp"', gj.CODEX_RULES_TEXT)
+        self.assertIn('"_supervise"', gj.CODEX_RULES_TEXT)
+
+        # 2. Relative GJ_DB resolves to absolute paths in _drone_env and drones_dir
+        prev_db = gj.DB_PATH
+        prev_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            gj.DB_PATH = Path("rel.db")
+            self.assertTrue(os.path.isabs(gj._drone_env(1, "s")["GJ_DB"]))
+            self.assertTrue(gj.drones_dir().is_absolute())
+        finally:
+            os.chdir(prev_cwd)
+            gj.DB_PATH = prev_db
+
+        conn = gj.db()
+        try:
+            # 3. Swarm with path traversal characters sanitizes generated worktree inside <repo>-worktrees
+            sw_tr = gj.hive_swarm_create(conn, "../../escape/sw", goal="g", repo_root=str(self.repo), max_supply=4)
+            wt_cand, leaf = gj._default_worktree_path(os.path.realpath(str(self.repo)), sw_tr["name"], 7, "../bad")
+            expected_root = os.path.realpath(str(self.repo.parent / (self.repo.name + "-worktrees")))
+            self.assertTrue(wt_cand.startswith(expected_root + os.sep), wt_cand)
+            self.assertNotIn("..", leaf)
+
+            # 4. Manual task_create & task_update enforce canonical worktree ownership
+            sw = gj.hive_swarm_create(conn, "r3", goal="g", repo_root=str(self.repo), max_supply=5)
+            wt_a, br_a = gj.ensure_worktree(str(self.repo), "wt-r3-a")
+            t_hold = gj.hive_task_create(conn, "r3", "holder", harness="gemini", status="in_progress", worktree=wt_a)
+            with self.assertRaises(ValueError):
+                gj.hive_task_create(conn, "r3", "dup-active", harness="gemini", status="in_progress", worktree=wt_a)
+            t_q = gj.hive_task_create(conn, "r3", "queued-dup", harness="gemini", status="queued", worktree=wt_a)
+            with self.assertRaises(ValueError):
+                gj.hive_task_update(conn, t_q["id"], status="in_progress")
+            gj.hive_task_update(conn, t_hold["id"], status="done")
+
+            # 5. Reactivating manual task clears finished_at; completing again stamps new finished_at
+            first_fin = conn.execute("SELECT finished_at FROM hive_tasks WHERE id = ?", (t_hold["id"],)).fetchone()["finished_at"]
+            self.assertGreater(first_fin, 0)
+            gj.hive_task_update(conn, t_hold["id"], status="in_progress")
+            self.assertEqual(conn.execute("SELECT finished_at FROM hive_tasks WHERE id = ?", (t_hold["id"],)).fetchone()["finished_at"], 0)
+            time.sleep(0.02)
+            gj.hive_task_update(conn, t_hold["id"], status="done")
+            second_fin = conn.execute("SELECT finished_at FROM hive_tasks WHERE id = ?", (t_hold["id"],)).fetchone()["finished_at"]
+            self.assertGreater(second_fin, first_fin)
+
+            # 6. Auto-infer task_id from GJ_TASK_ID on signal_post and decision_open
+            prev_tid = os.environ.get("GJ_TASK_ID")
+            os.environ["GJ_TASK_ID"] = str(t_q["id"])
+            try:
+                s_env = gj.hive_signal_post(conn, "r3", "d1", "overlord", "BLOCKED", "env inferred")
+                d_env = gj.hive_decision_open(conn, "r3", "Env dec", "ctx")
+                self.assertEqual(s_env["task_id"], t_q["id"])
+                self.assertEqual(d_env["task_id"], t_q["id"])
+            finally:
+                if prev_tid is None:
+                    os.environ.pop("GJ_TASK_ID", None)
+                else:
+                    os.environ["GJ_TASK_ID"] = prev_tid
+
+            # 7. hourly and meta_2h reports require a swarm; queen/defiler allow global
+            with self.assertRaises(ValueError):
+                gj.hive_report_post(conn, "hourly", "overlord:x", "no swarm")
+            with self.assertRaises(ValueError):
+                gj.hive_report_post(conn, "meta_2h", "overlord:x", "no swarm")
+            qrep = gj.hive_report_post(conn, "queen_patrol", "queen", "global sweep ok")
+            self.assertIsNone(qrep["swarm_id"])
+
+            # 8. Preserving queued task worktree, branch, and model when spawning by task_id
+            fake_cx = self._write_fake_bin("fake_r3_cx", """
+import json, os, sys
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+model = args[args.index("-m") + 1] if "-m" in args else ""
+print(json.dumps({"type": "thread.started", "thread_id": "cx-r3"}), flush=True)
+msg = "model=" + model + " cwd=" + os.getcwd()
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": msg}}), flush=True)
+open(out_path, "w").write(msg)
+""")
+            prev_cx = os.environ.get("GJ_CODEX_BIN")
+            os.environ["GJ_CODEX_BIN"] = fake_cx
+            try:
+                t_pre = gj.hive_task_create(conn, "r3", "prepared", harness="codex", model="gpt-6.3-astra",
+                                            status="queued", worktree=wt_a, branch=br_a)
+                gj.hive_spawn_drone(conn, "r3", "", "run prepared slice", "codex", task_id=t_pre["id"])
+                self._wait_task_done(conn, t_pre["id"])
+                r_pre = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_pre["id"],)).fetchone())
+                self.assertEqual(r_pre["worktree"], wt_a)
+                self.assertEqual(r_pre["branch"], br_a)
+                self.assertEqual(r_pre["model"], "gpt-6.3-astra")
+                self.assertIn("model=gpt-6.3-astra", r_pre["result_summary"])
+            finally:
+                if prev_cx is None:
+                    os.environ.pop("GJ_CODEX_BIN", None)
+                else:
+                    os.environ["GJ_CODEX_BIN"] = prev_cx
+
+            # 9. Orphaned process group keeps reservation until killed via hive_kill_drone
+            orphan_launcher = subprocess.run(
+                [sys.executable, "-c",
+                 "import os, subprocess, sys; "
+                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                 "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                 "print(os.getpid()); sys.stdout.flush()"],
+                start_new_session=True, capture_output=True, text=True, check=True)
+            dead_leader_pgid = int(orphan_launcher.stdout.strip())
+            try:
+                self.assertFalse(gj.pid_alive(dead_leader_pgid))
+                self.assertTrue(gj.pgid_alive(dead_leader_pgid))
+                t_og = gj.hive_task_create(conn, "r3", "orphan-pg", harness="codex", status="in_progress", worktree=wt_a)
+                conn.execute("UPDATE hive_tasks SET pid = ?, launch_token = 'tok-og' WHERE id = ?",
+                             (dead_leader_pgid, t_og["id"]))
+                conn.commit()
+                self.assertEqual(gj.supervisor_pid_state(dead_leader_pgid, t_og["id"], "tok-og"), "orphaned_pg")
+                self.assertEqual(gj.reap_dead_drones(conn, sw["id"]), 0)
+                gj.hive_kill_drone(conn, t_og["id"], reason="cleanup orphan pg")
+                self.assertFalse(gj.pgid_alive(dead_leader_pgid))
+            finally:
+                try:
+                    os.killpg(dead_leader_pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            # 10. Stalled liveness preserved when log & transcript are old even while supervisor PID is owned
+            old_log = self.tmp / "stale.jsonl"
+            old_log.write_text("old\n")
+            old_ts = time.time() - (gj.WORKING_SECS + 120)
+            os.utime(old_log, (old_ts, old_ts))
+            real_sps = gj.supervisor_pid_state
+            gj.supervisor_pid_state = lambda *a: "owned"
+            try:
+                lv = gj.task_liveness({"id": 1, "pid": os.getpid(), "launch_token": "tok",
+                                       "log_path": str(old_log), "started_at": old_ts,
+                                       "harness": "", "session_id": ""})
+                self.assertEqual(lv["state"], "stalled")
+                self.assertTrue(lv["pid_alive"])
+            finally:
+                gj.supervisor_pid_state = real_sps
+
+            # 11. pr_open task reconciled when linked effort closes & terminal tasks skip liveness()
+            now_ts = time.time()
+            eid = conn.execute("INSERT INTO efforts(title, status, created_at, updated_at) "
+                               "VALUES ('merged pr', 'done', ?, ?)", (now_ts, now_ts)).lastrowid
+            t_pr = gj.hive_task_create(conn, "r3", "pr task", harness="codex", status="pr_open")
+            conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (eid, t_pr["id"]))
+            conn.commit()
+            calls = []
+            real_tl = gj.task_liveness
+            gj.task_liveness = lambda t: (calls.append(t["id"]), real_tl(t))[1]
+            try:
+                snap = gj.hive_status_data(conn, swarm_ref="r3")
+            finally:
+                gj.task_liveness = real_tl
+            pr_snap = next(x for x in snap["swarms"][0]["tasks"] if x["id"] == t_pr["id"])
+            self.assertEqual(pr_snap["status"], "done")
+            self.assertNotIn(t_pr["id"], calls)
+            self.assertNotIn(t_hold["id"], calls)
+
+            # 12. decision-wait immediately returns a discussing reply received before wait starts,
+            #     and respects --since for subsequent replies
+            d_fast = gj.hive_decision_open(conn, "r3", "Fast Discuss", "ctx")
+            replied = gj.hive_decision_reply(conn, d_fast["id"], "discussing", reply="First question")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                gj.cmd_decision_wait(type("A", (), {"decision_id": d_fast["id"], "since": None, "timeout": 1, "interval": 0.05})())
+            self.assertIn("First question", out.getvalue())
+            self.assertIn("decided_at=", out.getvalue())
+            # Passing --since <prev decided_at> waits for a newer reply
+            replied2 = gj.hive_decision_reply(conn, d_fast["id"], "discussing", reply="Second question")
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                gj.cmd_decision_wait(type("A", (), {"decision_id": d_fast["id"], "since": replied["decided_at"],
+                                                    "timeout": 1, "interval": 0.05})())
+            self.assertIn("Second question", out2.getvalue())
         finally:
             conn.close()
 
