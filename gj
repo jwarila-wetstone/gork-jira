@@ -5448,11 +5448,14 @@ def load_ui_asset(rel_name):
     ctype = STATIC_CONTENT_TYPES.get(Path(rel_name).suffix.lower())
     if not ctype:
         return None, None
-    root = ui_assets_dir().resolve()
-    target = (root / rel_name).resolve()
-    if target.parent != root or not target.is_file():
+    try:
+        root = ui_assets_dir().resolve()
+        target = (root / rel_name).resolve()
+        if target.parent != root or not target.is_file():
+            return None, None
+        return target.read_bytes(), ctype
+    except (OSError, RuntimeError):
         return None, None
-    return target.read_bytes(), ctype
 
 
 class Handler(BaseHTTPRequestHandler):

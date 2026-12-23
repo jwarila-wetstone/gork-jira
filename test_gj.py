@@ -2087,8 +2087,106 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
             body, ctype = gj.load_ui_asset(name)
             self.assertIsNotNone(body, name)
             self.assertEqual(ctype, expected_ct)
-        for bad in ("", "..", "../gj", "sub/hive.js", "hive.py", "missing.js", "hive.css\x00.js"):
+        for bad in ("", "..", "../gj", "sub/hive.js", "hive.py", "missing.js", "hive.css\x00.js",
+                    "a" * 300 + ".js"):
             self.assertEqual(gj.load_ui_asset(bad), (None, None), bad)
+
+        # Containment & symlink escape against a real external .js file
+        ui_dir = self.tmp / "ui_test"
+        ui_dir.mkdir()
+        (ui_dir / "ok.js").write_text("window.ok = 1;\n")
+        ext_js = self.tmp / "secret.js"
+        ext_js.write_text("secret = true;\n")
+        (ui_dir / "link.js").symlink_to(ext_js)
+        prev_fn = gj.ui_assets_dir
+        gj.ui_assets_dir = lambda: ui_dir
+        try:
+            body, ctype = gj.load_ui_asset("ok.js")
+            self.assertEqual((body, ctype), (b"window.ok = 1;\n", "application/javascript"))
+            self.assertEqual(gj.load_ui_asset("link.js"), (None, None))
+            self.assertEqual(gj.load_ui_asset("../secret.js"), (None, None))
+
+            from http.server import ThreadingHTTPServer
+            import threading
+            import urllib.error
+            import urllib.request
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                for p in ("/static/hive/link.js", "/static/hive/%2e%2e%2fsecret.js",
+                          "/static/hive/" + ("a" * 300) + ".js"):
+                    with self.assertRaises(urllib.error.HTTPError) as hctx:
+                        urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, p))
+                    self.assertEqual(hctx.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            gj.ui_assets_dir = prev_fn
+
+    def test_hive_inspector_drawer_races(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+let cleanup = null, lastHtml = '';
+const pending = [];
+const sandbox = {
+  window: {},
+  document: { querySelector: () => null, addEventListener: () => {} },
+  setInterval: () => 0,
+  clearInterval: () => {},
+  fetch: (url) => new Promise((resolve, reject) => pending.push({url, resolve, reject})),
+};
+sandbox.window.HiveHost = {
+  esc: s => String(s ?? ''),
+  ago: () => 'now',
+  prChip: () => '',
+  toast: () => {},
+  openDrawerHtml: (html, opts) => {
+    if (cleanup) { const fn = cleanup; cleanup = null; fn(); }
+    lastHtml = html;
+    cleanup = opts && typeof opts.onClose === 'function' ? opts.onClose : null;
+  },
+  closeDrawer: () => { if (cleanup) { const fn = cleanup; cleanup = null; fn(); } },
+};
+vm.runInNewContext(code, sandbox);
+const insp = sandbox.window.HiveUI.inspector;
+const okJson = (obj) => ({ ok: true, json: () => Promise.resolve(obj) });
+
+(async () => {
+  // Race 1: open task 1, then immediately open task 2 while task 1 is still in flight
+  const p1 = insp.open(1, sandbox.window.HiveHost);
+  const p2 = insp.open(2, sandbox.window.HiveHost);
+  pending[1].resolve(okJson({ title: 'Two', log_path: '/t2', log: 'LOG2' }));
+  await p2;
+  if (!lastHtml.includes('LOG2')) throw new Error('expected LOG2, got: ' + lastHtml);
+  pending[0].resolve(okJson({ title: 'One', log_path: '/t1', log: 'LOG1' }));
+  await p1;
+  if (!lastHtml.includes('LOG2')) throw new Error('stale task 1 overwrote task 2: ' + lastHtml);
+
+  // Race 2: close and reopen same task; delayed first response must not overwrite second
+  const p3 = insp.open(5, sandbox.window.HiveHost);
+  if (cleanup) { const fn = cleanup; cleanup = null; fn(); }
+  const p4 = insp.open(5, sandbox.window.HiveHost);
+  pending[3].resolve(okJson({ title: 'FiveNew', log_path: '/t5', log: 'NEW5' }));
+  await p4;
+  if (!lastHtml.includes('NEW5')) throw new Error('expected NEW5, got: ' + lastHtml);
+  pending[2].resolve(okJson({ title: 'FiveOld', log_path: '/t5', log: 'OLD5' }));
+  await p3;
+  if (!lastHtml.includes('NEW5')) throw new Error('stale reopen overwrote NEW5: ' + lastHtml);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_inspector.js")],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"

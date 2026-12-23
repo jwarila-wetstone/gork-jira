@@ -1,34 +1,38 @@
 (function () {
   const HiveUI = (window.HiveUI = window.HiveUI || {});
-  let activeTaskId = null;
+  let activeToken = 0;
+  let seq = 0;
 
   function close() {
-    activeTaskId = null;
+    activeToken = 0;
   }
 
   async function open(id, host) {
     const { esc } = host;
-    activeTaskId = id;
+    const token = ++seq;
     host.openDrawerHtml(
       `<div class="dhead"><span class="title">Drone task #${id} log</span><button class="x" data-act="close">×</button></div>`
       + `<div class="dbody"><div class="wait"><span class="pulse"></span>Loading log…</div></div>`,
       { wide: true, onClose: close }
     );
+    activeToken = token;
     try {
       const r = await (await fetch('/api/drone/log?id=' + id, { cache: 'no-store' })).json();
-      if (activeTaskId !== id) return;
+      if (activeToken !== token) return;
       host.openDrawerHtml(
         `<div class="dhead"><span class="title">Task #${id} · ${esc(r.title || '')}</span><button class="x" data-act="close">×</button></div>`
         + `<div class="dbody"><h4>${esc(r.log_path || '')}</h4><pre style="max-height:none">${esc(r.log || '(empty)')}</pre></div>`,
         { wide: true, onClose: close }
       );
+      activeToken = token;
     } catch (e) {
-      if (activeTaskId !== id) return;
+      if (activeToken !== token) return;
       host.openDrawerHtml(
         `<div class="dhead"><span class="title">Task #${id}</span><button class="x" data-act="close">×</button></div>`
         + `<div class="dbody"><div class="txt why">${esc(e.message)}</div></div>`,
         { wide: true, onClose: close }
       );
+      activeToken = token;
     }
   }
 
