@@ -2055,9 +2055,464 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
             self.assertEqual(h2["summary"]["open_signals"], 0)
             self.assertEqual(h2["summary"]["unread_reports"], 0)
             self.assertEqual(h2["swarms"][0]["tasks"][0]["status"], "queued")
+
+            with urllib.request.urlopen("http://127.0.0.1:%d/" % port) as r:
+                html = r.read().decode()
+            for asset in ("hive.css", "hive_icons.js", "hive_topology.js", "hive_panels.js", "hive_inspector.js"):
+                self.assertIn("/static/hive/" + asset, html)
+            with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/hive.css" % port) as r:
+                self.assertIn("text/css", r.headers["Content-Type"])
+                self.assertEqual(r.headers["Cache-Control"], "no-cache")
+                self.assertIn(".hive", r.read().decode())
+            with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/hive_panels.js" % port) as r:
+                self.assertIn("application/javascript", r.headers["Content-Type"])
+                self.assertIn("HiveUI.panels", r.read().decode())
+            for bad_path in ("/static/hive/../gj", "/static/hive/%2e%2e/gj", "/static/hive/missing.js",
+                             "/static/hive/test_gj.py"):
+                with self.assertRaises(urllib.error.HTTPError) as hctx:
+                    urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, bad_path))
+                self.assertEqual(hctx.exception.code, 404)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_load_ui_asset_validation(self):
+        for name, expected_ct in (
+            ("hive.css", "text/css"),
+            ("hive_icons.js", "application/javascript"),
+            ("hive_topology.js", "application/javascript"),
+            ("hive_panels.js", "application/javascript"),
+            ("hive_inspector.js", "application/javascript"),
+        ):
+            body, ctype = gj.load_ui_asset(name)
+            self.assertIsNotNone(body, name)
+            self.assertEqual(ctype, expected_ct)
+        for bad in ("", "..", "../gj", "sub/hive.js", "hive.py", "missing.js", "hive.css\x00.js",
+                    "a" * 300 + ".js"):
+            self.assertEqual(gj.load_ui_asset(bad), (None, None), bad)
+
+        # Containment & symlink escape against a real external .js file
+        ui_dir = self.tmp / "ui_test"
+        ui_dir.mkdir()
+        (ui_dir / "ok.js").write_text("window.ok = 1;\n")
+        ext_js = self.tmp / "secret.js"
+        ext_js.write_text("secret = true;\n")
+        (ui_dir / "link.js").symlink_to(ext_js)
+        os.mkfifo(str(ui_dir / "fifo.js"))
+        dir_link = self.tmp / "ui_symlink"
+        dir_link.symlink_to(ui_dir)
+        prev_fn = gj.ui_assets_dir
+        gj.ui_assets_dir = lambda: ui_dir
+        try:
+            body, ctype = gj.load_ui_asset("ok.js")
+            self.assertEqual((body, ctype), (b"window.ok = 1;\n", "application/javascript"))
+            self.assertEqual(gj.load_ui_asset("link.js"), (None, None))
+            self.assertEqual(gj.load_ui_asset("fifo.js"), (None, None))
+            self.assertEqual(gj.load_ui_asset("../secret.js"), (None, None))
+
+            gj.ui_assets_dir = lambda: dir_link
+            self.assertEqual(gj.load_ui_asset("ok.js"), (None, None))
+            gj.ui_assets_dir = lambda: ui_dir
+
+            from http.server import ThreadingHTTPServer
+            import threading
+            import urllib.error
+            import urllib.request
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                for p in ("/static/hive/link.js", "/static/hive/%2e%2e%2fsecret.js",
+                          "/static/hive/" + ("a" * 300) + ".js"):
+                    with self.assertRaises(urllib.error.HTTPError) as hctx:
+                        urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, p))
+                    self.assertEqual(hctx.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            gj.ui_assets_dir = prev_fn
+
+    def test_hive_inspector_drawer_races(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.argv[1], 'utf8');
+let cleanup = null, lastHtml = '';
+const pending = [];
+const sandbox = {
+  window: {},
+  document: { querySelector: () => null, addEventListener: () => {} },
+  setInterval: () => 0,
+  clearInterval: () => {},
+  fetch: (url) => new Promise((resolve, reject) => pending.push({url, resolve, reject})),
+};
+sandbox.window.HiveHost = {
+  esc: s => String(s ?? ''),
+  ago: () => 'now',
+  prChip: () => '',
+  toast: () => {},
+  openDrawerHtml: (html, opts) => {
+    if (cleanup) { const fn = cleanup; cleanup = null; fn(); }
+    lastHtml = html;
+    cleanup = opts && typeof opts.onClose === 'function' ? opts.onClose : null;
+  },
+  closeDrawer: () => { if (cleanup) { const fn = cleanup; cleanup = null; fn(); } },
+};
+vm.runInNewContext(code, sandbox);
+const insp = sandbox.window.HiveUI.inspector;
+const okJson = (obj) => ({ ok: true, json: () => Promise.resolve(obj) });
+
+(async () => {
+  // Race 1: open task 1, then immediately open task 2 while task 1 is still in flight
+  const p1 = insp.open(1, sandbox.window.HiveHost);
+  const p2 = insp.open(2, sandbox.window.HiveHost);
+  pending[1].resolve(okJson({ title: 'Two', log_path: '/t2', log: 'LOG2' }));
+  await p2;
+  if (!lastHtml.includes('LOG2')) throw new Error('expected LOG2, got: ' + lastHtml);
+  pending[0].resolve(okJson({ title: 'One', log_path: '/t1', log: 'LOG1' }));
+  await p1;
+  if (!lastHtml.includes('LOG2')) throw new Error('stale task 1 overwrote task 2: ' + lastHtml);
+
+  // Race 2: close and reopen same task; delayed first response must not overwrite second
+  const p3 = insp.open(5, sandbox.window.HiveHost);
+  if (cleanup) { const fn = cleanup; cleanup = null; fn(); }
+  const p4 = insp.open(5, sandbox.window.HiveHost);
+  pending[3].resolve(okJson({ title: 'FiveNew', log_path: '/t5', log: 'NEW5' }));
+  await p4;
+  if (!lastHtml.includes('NEW5')) throw new Error('expected NEW5, got: ' + lastHtml);
+  pending[2].resolve(okJson({ title: 'FiveOld', log_path: '/t5', log: 'OLD5' }));
+  await p3;
+  if (!lastHtml.includes('NEW5')) throw new Error('stale reopen overwrote NEW5: ' + lastHtml);
+
+  // HTTP 404 renders error instead of (empty)
+  const pErr = insp.open(99, sandbox.window.HiveHost);
+  pending[4].resolve({ ok: false, status: 404, statusText: 'Not Found', json: () => Promise.resolve({ error: 'task not found' }) });
+  await pErr;
+  if (!lastHtml.includes('task not found')) throw new Error('expected 404 error, got: ' + lastHtml);
+
+  // Truncated/invalid JSON on HTTP 200 renders parse error instead of (empty)
+  const pBadJson = insp.open(100, sandbox.window.HiveHost);
+  pending[5].resolve({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('Unexpected end of JSON input')) });
+  await pBadJson;
+  if (!lastHtml.includes('Unexpected end of JSON input')) throw new Error('expected parse error, got: ' + lastHtml);
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_inspector.js")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
+
+        # Race 3 & 4: summary() and Escape closeDrawer() while drone log fetch is pending must invalidate inspector
+        sum_script = r"""
+const fs = require('fs'), vm = require('vm');
+const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
+const els = {}, hooks = {}, pend = [];
+const elem = (id) => els[id] ??= ({
+  value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
+  classList: { add() {}, remove() {}, toggle() {} },
+  setAttribute() {}, addEventListener() {}, querySelector() { return null; },
+});
+const sandbox = {
+  console,
+  document: { getElementById: elem, querySelectorAll: () => [], addEventListener: (n, fn) => { hooks[n] = fn; }, body: elem('body') },
+  location: { hash: '#hive' }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
+  fetch: (url) => new Promise((resolve, reject) => pend.push({ url, respond: (body, ok = true) => resolve({ ok, json: () => Promise.resolve(body) }), reject })),
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
+  if (tag[2].startsWith('setView(view)')) continue;
+  vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
+}
+const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
+(async () => {
+  // Race 3: Escape closes drawer while drone log fetch is pending; delayed response must not reopen
+  const pEsc = click('[data-hive-act]', { hiveAct: 'log', id: '1' });
+  hooks.keydown({ key: 'Escape' });
+  pend[0].respond({ id: 1, title: 'esc log', log_path: '/t1', log: 'STALE_ESC', events: [], task: { id: 1, title: 'esc log', status: 'done', live: { pid_alive: false }, prs: [] } });
+  await pEsc;
+  if (vm.runInContext('drawerOpen', sandbox)) throw new Error('Escape race reopened drawer');
+  if (els.drawer.innerHTML.includes('STALE_ESC')) throw new Error('Escape race rendered stale log');
+
+  // Race 4: starting summary() while drone log fetch is pending must invalidate inspector
+  const pLog = click('[data-hive-act]', { hiveAct: 'log', id: '2' });
+  const pSum = click('[data-sum]', { sum: 'daily' });
+  pend[1].respond({ id: 2, title: 'stale log', log_path: '/t2', log: 'STALE', events: [], task: { id: 2, title: 'stale log', status: 'done', live: { pid_alive: false }, prs: [] } });
+  await pLog;
+  pend[2].respond({ text: 'Daily summary body', created_at: 1000 });
+  await pSum;
+  if (!els.drawer.innerHTML.includes('Daily summary body')) {
+    throw new Error('stale drone log clobbered summary: ' + els.drawer.innerHTML);
+  }
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p2 = subprocess.run([node, "-e", sum_script, str(HERE / "gj"), str(HERE / "ui")],
+                            capture_output=True, text=True, timeout=30)
+        self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+        self.assertEqual(p2.stdout.strip(), "OK")
+
+        # Startup & full extracted render coverage: counts, escaping, report filter, draft preservation, missing-asset error
+        render_script = r"""
+const fs = require('fs'), vm = require('vm');
+const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
+const els = {}, hooks = {};
+let draftEl = null;
+const elem = (id) => els[id] ??= ({
+  value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
+  classes: new Set(),
+  get classList() { const c = this.classes; return { add(...a){a.forEach(x=>c.add(x));}, remove(...a){a.forEach(x=>c.delete(x));}, toggle(k,b){if(b)c.add(k);else c.delete(k);} }; },
+  setAttribute() {}, addEventListener() {},
+  querySelector(sel) { return sel.includes('data-dec-input') ? draftEl : null; },
+});
+const sample = {
+  summary: { total_supply: 2, max_supply: 10, open_decisions: 1, open_signals: 0, merge_gate_prs: 1, unread_reports: 1 },
+  open_decisions: [{ id: 4, title: 'Decide', swarm_name: 'hive', status: 'open', context_md: '**Test** <decision>', created_at: 100 }],
+  swarms: [{ id: 2, name: 'hive', active_supply: 2, max_supply: 10, status: 'active', tasks: [{ id: 3, title: 'Log task', status: 'in_progress', harness: 'codex', log_path: '/foo', updated_at: 100 }], open_signals: [] }],
+  reports: [
+    { id: 2, kind: 'hourly', author: 'overlord:hive', swarm_name: 'hive', summary_md: 'hourly report', created_at: 100 },
+    { id: 3, kind: 'meta_2h', author: 'overlord:hive', swarm_name: 'hive', summary_md: 'two hour report', created_at: 90 },
+  ],
+  ci_failures: [],
+};
+const sandbox = {
+  console,
+  document: {
+    getElementById: elem,
+    querySelector: (sel) => sel.includes('data-dec-input') ? draftEl : null,
+    querySelectorAll: (sel) => sel.includes('data-dec-input') && draftEl ? [draftEl] : [],
+    addEventListener: (n, fn) => { hooks[n] = fn; },
+    body: elem('body'),
+    activeElement: null,
+  },
+  location: { hash: '#hive', reload() {} }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
+  fetch: async (url) => ({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : sample }),
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
+  vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
+}
+const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
+(async () => {
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  if (!els.counts.innerHTML.includes('2/10')) throw new Error('missing supply count: ' + els.counts.innerHTML);
+  if (!els.hive.innerHTML.includes('&lt;decision&gt;')) throw new Error('unescaped context');
+  if (!els.hive.innerHTML.includes('two hour report')) throw new Error('missing meta report');
+  draftEl = { dataset: { decInput: '4' }, value: 'Overmind draft text', selectionStart: 3, selectionEnd: 3, focus() {}, setSelectionRange() {} };
+  await click('[data-rep-filter]', { repFilter: 'hourly' });
+  if (els.hive.innerHTML.includes('two hour report')) throw new Error('report filter failed');
+  if (!els.hive.innerHTML.includes('Overmind draft text')) throw new Error('draft not preserved across rerender');
+
+  // Delayed Discuss POST with intervening renderHive() must clear replaced textarea if unchanged, keep new edits,
+  // keep decision buttons disabled across renders, and reject concurrent submissions for the same decision
+  const origFetch = sandbox.fetch;
+  let finishPost = null, postCount = 0;
+  sandbox.fetch = (url, opts) => url === '/api/decision'
+    ? new Promise(r => { postCount++; finishPost = () => r({ ok: true, status: 200, json: async () => ({}) }); })
+    : origFetch(url, opts);
+  draftEl = { dataset: { decInput: '4' }, value: 'sent text', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  const pSub1 = sandbox.submitDecision(4, 'discussing', null);
+  sandbox.renderHive();
+  const btnsWhileBusy = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  if (btnsWhileBusy.length !== 4 || !btnsWhileBusy.every(b => b.includes(' disabled'))) {
+    throw new Error('decision buttons not kept disabled across rerender: ' + JSON.stringify(btnsWhileBusy));
+  }
+  await sandbox.submitDecision(4, 'approved', null);
+  if (postCount !== 1) throw new Error('concurrent decision submission was not blocked: ' + postCount);
+  draftEl = { dataset: { decInput: '4' }, value: els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1], selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  finishPost();
+  await pSub1;
+  const afterClear = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterClear !== '') throw new Error('stale submitted draft survived rerender: ' + JSON.stringify(afterClear));
+  const btnsAfter = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  if (btnsAfter.some(b => b.includes(' disabled'))) throw new Error('decision buttons remained disabled after completion');
+
+  draftEl = { dataset: { decInput: '4' }, value: 'first reply', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  const pSub2 = sandbox.submitDecision(4, 'discussing', null);
+  sandbox.renderHive();
+  draftEl = { dataset: { decInput: '4' }, value: 'typed while pending', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  finishPost();
+  await pSub2;
+  const afterKeep = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterKeep !== 'typed while pending') throw new Error('new draft clobbered by pending submit: ' + JSON.stringify(afterKeep));
+
+  // Closed decision drafts are pruned instead of lingering when reopened later
+  const savedDec = sample.open_decisions[0];
+  sample.open_decisions = [];
+  sandbox.renderHive();
+  draftEl = null;
+  sample.open_decisions = [savedDec];
+  sandbox.renderHive();
+  const reopenedVal = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (reopenedVal !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(reopenedVal));
+
+  // Out-of-order refreshes discard stale responses, while overlapping in-order refreshes still apply (no starvation)
+  const gate = () => { const fns = []; return { wait: (v) => new Promise(r => fns.push(() => r(v))), flush: () => fns.forEach(f => f()) }; };
+  const slow1 = gate(), slow2 = gate();
+  const staleSample = { ...sample, open_decisions: [], summary: { ...sample.summary, open_decisions: 0 } };
+  const freshSample = { ...sample, summary: { ...sample.summary, total_supply: 5 } };
+  sandbox.fetch = url => slow1.wait({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : freshSample });
+  const pSlow1 = sandbox.refresh();
+  sandbox.fetch = url => slow2.wait({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : sample });
+  const pSlow2 = sandbox.refresh();
+  slow1.flush();
+  await pSlow1;
+  if (!els.counts.innerHTML.includes('5/10')) throw new Error('overlapping in-order refresh starved: ' + els.counts.innerHTML);
+  slow2.flush();
+  await pSlow2;
+
+  const staleGate = gate();
+  sandbox.fetch = url => staleGate.wait({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : staleSample });
+  const pStale = sandbox.refresh();
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  draftEl = { dataset: { decInput: '4' }, value: 'unsent draft', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  staleGate.flush();
+  await pStale;
+  sandbox.renderHive();
+  const afterStale = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterStale !== 'unsent draft') throw new Error('stale refresh discarded draft: ' + JSON.stringify(afterStale));
+
+  // Draft pruning runs even while viewing Efforts, so close+reopen while away does not revive obsolete draft
+  draftEl = { dataset: { decInput: '4' }, value: 'obsolete while on efforts', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  await click('[data-view]', { view: 'efforts' });
+  sample.open_decisions = [];
+  await sandbox.refresh();
+  sample.open_decisions = [savedDec];
+  await sandbox.refresh();
+  await click('[data-view]', { view: 'hive' });
+  const afterEffortsReopen = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
+  if (afterEffortsReopen !== '') throw new Error('obsolete draft survived close/reopen while on Efforts: ' + JSON.stringify(afterEffortsReopen));
+
+  // Stalled post-Discuss refresh does not keep decision buttons locked; empty Discuss clears prior overmind_reply
+  savedDec.overmind_reply = 'Old reply';
+  sample.open_decisions = [{ ...savedDec }];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  if (!els.hive.innerHTML.includes('Old reply')) throw new Error('expected prior reply before clear');
+  draftEl = { dataset: { decInput: '4' }, value: '', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', overmind_reply: '' }) })
+    : new Promise(() => {});
+  await sandbox.submitDecision(4, 'discussing', null);
+  const btnsAfterStalledRefresh = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  if (btnsAfterStalledRefresh.length !== 4 || btnsAfterStalledRefresh.some(b => b.includes(' disabled'))) {
+    throw new Error('decision buttons stayed disabled when post-submit refresh stalled');
+  }
+  if (els.hive.innerHTML.includes('Old reply')) throw new Error('empty Discuss reply did not clear prior overmind_reply');
+
+  // Newer refresh whose /api/hive fails must not block an older successful /api/hive response
+  let finishOlderHive = null;
+  const closedSample = { ...sample, open_decisions: [], summary: { ...sample.summary, open_decisions: 0 } };
+  sandbox.fetch = url => url.includes('hive')
+    ? new Promise(r => { finishOlderHive = () => r({ ok: true, status: 200, json: async () => closedSample }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) });
+  const pOlder = sandbox.refresh();
+  sandbox.fetch = url => url.includes('hive')
+    ? Promise.resolve({ ok: false, status: 500, json: async () => ({}) })
+    : Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) });
+  await sandbox.refresh();
+  finishOlderHive();
+  await pOlder;
+  if (els.hive.innerHTML.includes('data-dec-act="approved"')) {
+    throw new Error('failed newer /api/hive blocked older successful /api/hive');
+  }
+
+  // Malformed /api/hive JSON must not discard a newer /api/board response
+  let finishOldBoard = null;
+  sandbox.fetch = url => url.includes('board')
+    ? new Promise(r => { finishOldBoard = () => r({ ok: true, status: 200, json: async () => ({ efforts: [], synced: 100 }) }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => sample });
+  const pOldBoard = sandbox.refresh();
+  sandbox.fetch = url => url.includes('board')
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [], synced: 200 }) })
+    : Promise.resolve({ ok: true, status: 200, json: async () => { throw new SyntaxError('bad hive json'); } });
+  await sandbox.refresh();
+  finishOldBoard();
+  await pOldBoard;
+  if (vm.runInContext('data.synced', sandbox) !== 200) throw new Error('malformed hive allowed old board overwrite');
+
+  // Overlapping stale poll started before approval must not revive decision; swarms[].open_decisions and title update immediately
+  sample.open_decisions = [{ ...savedDec, decided_at: 100 }];
+  sample.swarms[0].open_decisions = [{ ...savedDec, decided_at: 100 }];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  let finishPreApprovalPoll = null;
+  const stalePrePoll = JSON.parse(JSON.stringify(sample));
+  sandbox.fetch = url => url.includes('hive')
+    ? new Promise(r => { finishPreApprovalPoll = () => r({ ok: true, status: 200, json: async () => stalePrePoll }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) });
+  const pPrePoll = sandbox.refresh();
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', overmind_reply: '', decided_at: 101 }) })
+    : Promise.reject(new Error('transient refresh error'));
+  await sandbox.submitDecision(4, 'approved', null);
+  if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('approved decision remained clickable after refresh failure');
+  if (sandbox.HiveHost.getHiveData().swarms[0].open_decisions.length !== 0) throw new Error('swarms[].open_decisions not updated on approval');
+  if (sandbox.document.title.startsWith('(1)')) throw new Error('document.title still shows stale alert count: ' + sandbox.document.title);
+  finishPreApprovalPoll();
+  await pPrePoll;
+  if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('stale pre-approval poll revived approved decision');
+
+  // Delayed approval response older than a reopened decision must not erase the reopened decision's draft
+  let finishDelayedApprove = null;
+  const reopenedSample = { ...sample, open_decisions: [{ ...savedDec, status: 'open', decided_at: 102 }], swarms: [{ ...sample.swarms[0], open_decisions: [{ ...savedDec, status: 'open', decided_at: 102 }] }] };
+  sample.open_decisions = [{ ...savedDec, status: 'open', decided_at: 100 }];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  sandbox.fetch = url => url === '/api/decision'
+    ? new Promise(r => { finishDelayedApprove = () => r({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', decided_at: 101 }) }); })
+    : url.includes('board')
+      ? Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) })
+      : Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(reopenedSample)) });
+  const pDelayedApprove = sandbox.submitDecision(4, 'approved', null);
+  await sandbox.refresh();
+  draftEl = { dataset: { decInput: '4' }, value: 'note on reopened decision', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  finishDelayedApprove();
+  await pDelayedApprove;
+  await new Promise(r => setImmediate(r));
+  if (draftEl.value !== 'note on reopened decision' || !els.hive.innerHTML.includes('note on reopened decision')) {
+    throw new Error('stale approval erased reopened draft: ' + JSON.stringify(draftEl.value));
+  }
+  sample.open_decisions = [savedDec];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+
+  // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
+  await click('[data-view]', { view: 'efforts' });
+  if (els.hive.classes.has('on')) throw new Error('#hive still has .on after switching to efforts');
+  if (els.board.classes.has('off')) throw new Error('#board still has .off after switching to efforts');
+  if (els.body.classes.has('view-hive')) throw new Error('body still has .view-hive after switching to efforts');
+  await click('[data-view]', { view: 'hive' });
+
+  // Missing required module clears stale Efforts counts and displays explicit asset error with Reload
+  els.counts.innerHTML = '<span class="count">stale efforts</span>';
+  delete sandbox.window.HiveUI.topology;
+  sandbox.renderHive();
+  if (els.counts.innerHTML !== '') throw new Error('stale counts not cleared: ' + els.counts.innerHTML);
+  if (!els.hive.innerHTML.includes('hive_topology.js') || !els.hive.innerHTML.includes('data-act="reload"')) {
+    throw new Error('missing asset error UI: ' + els.hive.innerHTML);
+  }
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p3 = subprocess.run([node, "-e", render_script, str(HERE / "gj"), str(HERE / "ui")],
+                            capture_output=True, text=True, timeout=30)
+        self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
+        self.assertEqual(p3.stdout.strip(), "OK")
+        inline_css = gj.PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
+        self.assertIn(".hive:not(.on) { display:none }", inline_css)
+        self.assertIn(".hive { flex:1; min-height:0; overflow-y:auto }", inline_css)
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"
