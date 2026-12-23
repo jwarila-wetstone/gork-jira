@@ -2196,13 +2196,21 @@ const okJson = (obj) => ({ ok: true, json: () => Promise.resolve(obj) });
   pending[4].resolve({ ok: false, status: 404, statusText: 'Not Found', json: () => Promise.resolve({ error: 'task not found' }) });
   await pErr;
   if (!lastHtml.includes('task not found')) throw new Error('expected 404 error, got: ' + lastHtml);
+
+  // Truncated/invalid JSON on HTTP 200 renders parse error instead of (empty)
+  const pBadJson = insp.open(100, sandbox.window.HiveHost);
+  pending[5].resolve({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('Unexpected end of JSON input')) });
+  await pBadJson;
+  if (!lastHtml.includes('Unexpected end of JSON input')) throw new Error('expected parse error, got: ' + lastHtml);
+  console.log('OK');
 })().catch(e => { console.error(e); process.exit(1); });
 """
         p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_inspector.js")],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
 
-        # Race 3: starting summary() while a drone log fetch is pending must invalidate the inspector
+        # Race 3 & 4: summary() and Escape closeDrawer() while drone log fetch is pending must invalidate inspector
         sum_script = r"""
 const fs = require('fs'), vm = require('vm');
 const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
@@ -2226,22 +2234,33 @@ for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s
 }
 const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
 (async () => {
+  // Race 3: Escape closes drawer while drone log fetch is pending; delayed response must not reopen
+  const pEsc = click('[data-hive-act]', { hiveAct: 'log', id: '1' });
+  hooks.keydown({ key: 'Escape' });
+  pend[0].respond({ id: 1, title: 'esc log', log_path: '/t1', log: 'STALE_ESC', events: [], task: { id: 1, title: 'esc log', status: 'done', live: { pid_alive: false }, prs: [] } });
+  await pEsc;
+  if (vm.runInContext('drawerOpen', sandbox)) throw new Error('Escape race reopened drawer');
+  if (els.drawer.innerHTML.includes('STALE_ESC')) throw new Error('Escape race rendered stale log');
+
+  // Race 4: starting summary() while drone log fetch is pending must invalidate inspector
   const pLog = click('[data-hive-act]', { hiveAct: 'log', id: '2' });
   const pSum = click('[data-sum]', { sum: 'daily' });
-  pend[0].respond({ id: 2, title: 'stale log', log_path: '/t2', log: 'STALE', events: [], task: { id: 2, title: 'stale log', status: 'done', live: { pid_alive: false }, prs: [] } });
+  pend[1].respond({ id: 2, title: 'stale log', log_path: '/t2', log: 'STALE', events: [], task: { id: 2, title: 'stale log', status: 'done', live: { pid_alive: false }, prs: [] } });
   await pLog;
-  pend[1].respond({ text: 'Daily summary body', created_at: 1000 });
+  pend[2].respond({ text: 'Daily summary body', created_at: 1000 });
   await pSum;
   if (!els.drawer.innerHTML.includes('Daily summary body')) {
     throw new Error('stale drone log clobbered summary: ' + els.drawer.innerHTML);
   }
+  console.log('OK');
 })().catch(e => { console.error(e); process.exit(1); });
 """
         p2 = subprocess.run([node, "-e", sum_script, str(HERE / "gj"), str(HERE / "ui")],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+        self.assertEqual(p2.stdout.strip(), "OK")
 
-        # Startup & full extracted render coverage: counts, escaping, report filter, draft preservation
+        # Startup & full extracted render coverage: counts, escaping, report filter, draft preservation, missing-asset error
         render_script = r"""
 const fs = require('fs'), vm = require('vm');
 const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
@@ -2273,7 +2292,7 @@ const sandbox = {
     body: elem('body'),
     activeElement: null,
   },
-  location: { hash: '#hive' }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
+  location: { hash: '#hive', reload() {} }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
   fetch: async (url) => ({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : sample }),
 };
 sandbox.window = sandbox;
@@ -2282,7 +2301,8 @@ for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s
   vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
 }
 const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel === attr ? { dataset } : null } });
-setImmediate(async () => {
+(async () => {
+  await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
   if (!els.counts.innerHTML.includes('2/10')) throw new Error('missing supply count: ' + els.counts.innerHTML);
   if (!els.hive.innerHTML.includes('&lt;decision&gt;')) throw new Error('unescaped context');
@@ -2291,11 +2311,22 @@ setImmediate(async () => {
   await click('[data-rep-filter]', { repFilter: 'hourly' });
   if (els.hive.innerHTML.includes('two hour report')) throw new Error('report filter failed');
   if (!els.hive.innerHTML.includes('Overmind draft text')) throw new Error('draft not preserved across rerender');
-});
+
+  // Missing required module clears stale Efforts counts and displays explicit asset error with Reload
+  els.counts.innerHTML = '<span class="count">stale efforts</span>';
+  delete sandbox.window.HiveUI.topology;
+  sandbox.renderHive();
+  if (els.counts.innerHTML !== '') throw new Error('stale counts not cleared: ' + els.counts.innerHTML);
+  if (!els.hive.innerHTML.includes('hive_topology.js') || !els.hive.innerHTML.includes('data-act="reload"')) {
+    throw new Error('missing asset error UI: ' + els.hive.innerHTML);
+  }
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
 """
         p3 = subprocess.run([node, "-e", render_script, str(HERE / "gj"), str(HERE / "ui")],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
+        self.assertEqual(p3.stdout.strip(), "OK")
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"

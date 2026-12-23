@@ -18,8 +18,11 @@
     activeToken = token;
     try {
       const resp = await fetch('/api/drone/log?id=' + id, { cache: 'no-store' });
-      const r = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(r.error || resp.statusText || ('HTTP ' + resp.status));
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || resp.statusText || ('HTTP ' + resp.status));
+      }
+      const r = await resp.json();
       if (activeToken !== token) return;
       host.openDrawerHtml(
         `<div class="dhead"><span class="title">Task #${id} · ${esc(r.title || '')}</span><button class="x" data-act="close">×</button></div>`

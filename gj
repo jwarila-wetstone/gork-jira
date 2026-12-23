@@ -5193,20 +5193,30 @@ function renderHive() {
   const alerts = sm.open_decisions + sm.open_signals;
   const tabIco = HiveUI.icons && HiveUI.icons.caste ? HiveUI.icons.caste('hatchery', {size: 13, title: ''}) : '';
   $('hivetab').innerHTML = `${tabIco}Hive` + (alerts ? `<span class="bdg">${alerts}</span>` : '');
-  if (view === 'hive' && HiveUI.topology && HiveUI.topology.renderHeaderCounts) {
-    $('counts').innerHTML = HiveUI.topology.renderHeaderCounts(sm);
+  if (view === 'hive') {
+    $('counts').innerHTML = (HiveUI.topology && HiveUI.topology.renderHeaderCounts)
+      ? HiveUI.topology.renderHeaderCounts(sm)
+      : '';
   }
   if (view !== 'hive') return;
   const q = $('q').value.trim().toLowerCase();
-  if (HiveUI.panels && HiveUI.panels.renderHive) {
-    HiveUI.panels.renderHive(hiveData, q, window.HiveHost);
+  const missing = [];
+  if (!HiveUI.topology || !HiveUI.topology.renderHeaderCounts) missing.push('hive_topology.js');
+  if (!HiveUI.panels || !HiveUI.panels.renderHive) missing.push('hive_panels.js');
+  if (missing.length) {
+    $('hive').innerHTML = `<div class="panel"><div class="phead"><h3>Hive UI assets unavailable</h3></div>`
+      + `<div class="hint">Failed to load: <code>${esc(missing.join(', '))}</code>.</div>`
+      + `<div class="dacts" style="margin-top:8px"><button class="btn" data-act="reload">Reload</button></div></div>`;
+    return;
   }
+  HiveUI.panels.renderHive(hiveData, q, window.HiveHost);
 }
 
 function openDroneLog(id) {
   if (HiveUI.inspector && HiveUI.inspector.open) {
     return HiveUI.inspector.open(id, window.HiveHost);
   }
+  toast('Hive inspector asset failed to load — reload the page');
 }
 
 function openDrawerHtml(html, opts) {
@@ -5360,6 +5370,7 @@ document.addEventListener('click', async ev => {
   if (btn) {
     const act = btn.dataset.act;
     if (act === 'close') return closeDrawer();
+    if (act === 'reload') return location.reload();
     const id = openId, e = data.efforts.find(x => x.id === id);
     try {
       if (act === 'copy') { await navigator.clipboard.writeText(e.resume); toast('Copied'); return; }
