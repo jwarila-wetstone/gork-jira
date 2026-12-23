@@ -418,7 +418,8 @@
     const titleChars = Math.max(8, Math.floor((W - 10 - lx) / 6.3));
     const metaChars = Math.max(8, Math.floor((W - 10 - lx) / 5.1));
     const detail = unitDetail(t, st);
-    const meta = [casteLabel(h || t.harness), unitStatusText(t, st), detail].filter(Boolean).join(' · ');
+    const casteShort = casteLabel(h || t.harness).split(' · ')[0];
+    const meta = [casteShort, unitStatusText(t, st), detail].filter(Boolean).join(' · ');
     const aria = `Inspect task #${t.id}: ${t.title || 'untitled'} (${unitStatusText(t, st)})`;
     let g = `<g class="${esc(classes.join(' '))}" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" `
       + `aria-label="${esc(aria)}" cursor="pointer"${st === 'done' ? ' opacity=".72"' : ''}>`
