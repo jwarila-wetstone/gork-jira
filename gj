@@ -17,12 +17,15 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -278,6 +281,15 @@ def gemini_session(cwd, pid):
     brain = antigravity_dir() / "brain"
     files = sorted(brain.glob("*/.system_generated/logs/transcript.jsonl"),
                    key=lambda p: p.stat().st_mtime, reverse=True)
+    if cwd and files:
+        real_cwd = os.path.realpath(cwd)
+        for p in files[:20]:
+            try:
+                head = p.read_bytes()[:65536].decode("utf-8", "replace")
+            except OSError:
+                continue
+            if real_cwd in head or cwd in head:
+                return p.parents[2].name
     return files[0].parents[2].name if files else ""
 
 
@@ -452,6 +464,11 @@ def cmd_start(args):
         log_event(conn, eid, "start", "plan", args.title)
     for url in args.pr or []:
         add_pr(conn, eid, url)
+    task_env = os.environ.get("GJ_TASK_ID", "").strip()
+    if task_env.isdigit() and hive_tables_exist(conn):
+        conn.execute(
+            "UPDATE tasks SET effort_id = ?, updated_at = ? WHERE id = ? AND effort_id IS NULL",
+            (eid, now(), int(task_env)))
     conn.commit()
     title = args.title or existing["title"]
     print("gj: %s effort #%d [%s %s] %s" % (verb, eid, agent or "?", sid[:8] or "-", title))
@@ -918,6 +935,16 @@ def grok_turn(entries):
     return bool(done), clip(doing)
 
 
+def _gemini_call_args(c):
+    args = c.get("args") or c.get("arguments") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    return args if isinstance(args, dict) else {}
+
+
 def gemini_turn(entries):
     done, doing = None, ""
     for d in reversed(entries):
@@ -926,18 +953,23 @@ def gemini_turn(entries):
             continue
         calls = d.get("tool_calls") or []
         if done is None:
-            done = t == "PLANNER_RESPONSE" and not calls
+            if t == "PLANNER_RESPONSE":
+                if not calls:
+                    done = True
+                elif all(c.get("name") == "run_command"
+                         and MERGE_WATCH.fullmatch(_gemini_call_args(c).get("CommandLine") or "")
+                         for c in calls):
+                    done = True
+                else:
+                    done = False
+            else:
+                done = False
         if not doing and t == "PLANNER_RESPONSE":
             if calls:
                 c = calls[-1]
-                args = c.get("args") or c.get("arguments") or {}
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except ValueError:
-                        args = {}
+                args = _gemini_call_args(c)
                 detail = (args.get("toolSummary") or args.get("focus") or args.get("CommandLine")
-                          or args.get("Path") or "") if isinstance(args, dict) else ""
+                          or args.get("Path") or "")
                 name = c.get("name", "")
                 doing = "%s: %s" % (name, detail) if detail else name
             elif (d.get("content") or "").strip():
@@ -983,7 +1015,7 @@ def liveness(e):
 _shells = {}   # log path -> [bytes read, {task id: (launched, description)}, {tool_use id: description}]
 SHELL_LAUNCH = re.compile(r'"backgroundTaskId":"(\w+)"')
 SHELL_DONE = re.compile(r"<task-id>(\w+)</task-id>")
-MERGE_WATCH = re.compile(r"\s*(\S*/)?gj merge-wait\b[^;&|\n]*")   # alone, not chained to other work
+MERGE_WATCH = re.compile(r"\s*(\S*/)?gj (?:merge-wait|decision-wait|swarm-wait)\b[^;&|\n]*")   # alone, not chained to other work
 
 
 def background_shells(log):
@@ -2446,6 +2478,1214 @@ def cmd_sql(args):
         print(out)
 
 
+# ---------------------------------------------------------------- hive
+
+HIVE_SWARM_STATUSES = ("active", "paused", "done")
+HIVE_TASK_STATUSES = ("proposed", "queued", "claimed", "in_progress", "pr_open", "blocked", "done", "dropped")
+HIVE_ACTIVE_STATUSES = ("claimed", "in_progress")
+HIVE_HARNESSES = ("", "gemini", "codex", "claude")
+HIVE_SPAWN_HARNESSES = ("codex", "claude")
+HIVE_SIGNAL_KINDS = ("BLOCKED", "DESIGN", "ESCALATE", "META_REDIRECT", "QUEEN_FIX")
+HIVE_DECISION_STATUSES = ("open", "discussing", "approved", "rejected", "revised")
+HIVE_REPORT_KINDS = ("hourly", "meta_2h", "queen_patrol", "daily_sweep")
+HIVE_MAX_SUPPLY = 10
+
+HIVE_STRIP_ENV = (
+    "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID",
+    "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+    "GROK_SESSION_ID",
+    "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+)
+
+HIVE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS swarms (
+    id                INTEGER PRIMARY KEY,
+    name              TEXT NOT NULL UNIQUE,
+    goal              TEXT NOT NULL DEFAULT '',
+    repo_root         TEXT NOT NULL DEFAULT '',
+    overlord_session  TEXT NOT NULL DEFAULT '',
+    max_supply        INTEGER NOT NULL DEFAULT 10 CHECK(max_supply BETWEEN 1 AND 10),
+    status            TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'done')),
+    last_report_at    REAL NOT NULL DEFAULT 0,
+    last_meta_at      REAL NOT NULL DEFAULT 0,
+    created_at        REAL NOT NULL,
+    updated_at        REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    id                INTEGER PRIMARY KEY,
+    swarm_id          INTEGER NOT NULL REFERENCES swarms(id) ON DELETE CASCADE,
+    title             TEXT NOT NULL,
+    spec              TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'queued'
+                      CHECK(status IN ('proposed','queued','claimed','in_progress','pr_open','blocked','done','dropped')),
+    harness           TEXT NOT NULL DEFAULT ''
+                      CHECK(harness IN ('', 'gemini', 'codex', 'claude')),
+    model             TEXT NOT NULL DEFAULT '',
+    assignee          TEXT NOT NULL DEFAULT '',
+    session_id        TEXT NOT NULL DEFAULT '',
+    pid               INTEGER,
+    log_path          TEXT NOT NULL DEFAULT '',
+    worktree          TEXT NOT NULL DEFAULT '',
+    branch            TEXT NOT NULL DEFAULT '',
+    effort_id         INTEGER REFERENCES efforts(id) ON DELETE SET NULL,
+    priority          INTEGER NOT NULL DEFAULT 50,
+    result_summary    TEXT NOT NULL DEFAULT '',
+    blocker           TEXT NOT NULL DEFAULT '',
+    exit_code         INTEGER,
+    created_at        REAL NOT NULL,
+    started_at        REAL NOT NULL DEFAULT 0,
+    finished_at       REAL NOT NULL DEFAULT 0,
+    updated_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_swarm_status ON tasks(swarm_id, status);
+CREATE TABLE IF NOT EXISTS signals (
+    id                INTEGER PRIMARY KEY,
+    swarm_id          INTEGER NOT NULL REFERENCES swarms(id) ON DELETE CASCADE,
+    task_id           INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    from_agent        TEXT NOT NULL,
+    to_agent          TEXT NOT NULL,
+    kind              TEXT NOT NULL CHECK(kind IN ('BLOCKED','DESIGN','ESCALATE','META_REDIRECT','QUEEN_FIX')),
+    body              TEXT NOT NULL,
+    resolved_at       REAL,
+    resolution        TEXT NOT NULL DEFAULT '',
+    created_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_signals_open ON signals(swarm_id, resolved_at);
+CREATE TABLE IF NOT EXISTS decisions (
+    id                INTEGER PRIMARY KEY,
+    swarm_id          INTEGER NOT NULL REFERENCES swarms(id) ON DELETE CASCADE,
+    task_id           INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    title             TEXT NOT NULL,
+    context_md        TEXT NOT NULL,
+    options_md        TEXT NOT NULL DEFAULT '',
+    recommendation    TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'open'
+                      CHECK(status IN ('open','discussing','approved','rejected','revised')),
+    overmind_reply    TEXT NOT NULL DEFAULT '',
+    created_at        REAL NOT NULL,
+    decided_at        REAL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_open ON decisions(swarm_id, status);
+CREATE TABLE IF NOT EXISTS reports (
+    id                INTEGER PRIMARY KEY,
+    swarm_id          INTEGER REFERENCES swarms(id) ON DELETE SET NULL,
+    kind              TEXT NOT NULL CHECK(kind IN ('hourly','meta_2h','queen_patrol','daily_sweep')),
+    author            TEXT NOT NULL,
+    summary_md        TEXT NOT NULL,
+    metrics_json      TEXT NOT NULL DEFAULT '{}',
+    acknowledged_at   REAL,
+    created_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reports_recent ON reports(created_at DESC);
+"""
+
+
+def hive_tables_exist(conn):
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarms'").fetchone()
+    return row is not None
+
+
+def ensure_hive_schema(conn):
+    conn.executescript(HIVE_SCHEMA)
+    conn.commit()
+
+
+def drones_dir():
+    d = DB_PATH.parent / "drones"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        p = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    try:
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _parse_drone_stream_line(raw):
+    """Extract (session_id, doing, final_text) from one JSONL line of claude or codex output."""
+    sid, doing, final = "", "", ""
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return sid, clip(raw, 160), final
+    if not isinstance(d, dict):
+        return sid, doing, final
+    typ = d.get("type") or ""
+    if typ == "thread.started" and d.get("thread_id"):
+        sid = str(d["thread_id"])
+    elif d.get("session_id"):
+        sid = str(d["session_id"])
+    if typ == "result" and isinstance(d.get("result"), str):
+        final = d["result"].strip()
+        doing = clip(final, 160)
+    elif typ == "assistant":
+        msg = d.get("message") or {}
+        for b in reversed(msg.get("content") or []):
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "tool_use":
+                inp = b.get("input") or {}
+                detail = (inp.get("description") or inp.get("file_path") or inp.get("command")
+                          or inp.get("pattern") or "")
+                doing = clip("%s: %s" % (b.get("name", ""), detail) if detail else b.get("name", ""))
+                break
+            if b.get("type") == "text" and (b.get("text") or "").strip():
+                doing = clip(b["text"])
+                break
+    elif typ in ("item.completed", "item.started"):
+        item = d.get("item") or {}
+        itype = item.get("type") or ""
+        if itype == "agent_message" and (item.get("text") or "").strip():
+            final = item["text"].strip()
+            doing = clip(final, 160)
+        elif itype == "command_execution":
+            doing = clip("shell: %s" % (item.get("command") or ""))
+        elif itype == "mcp_tool_call":
+            doing = clip("mcp %s/%s" % (item.get("server") or "", item.get("tool") or ""))
+        elif itype == "file_change":
+            changes = item.get("changes") or []
+            paths = ", ".join(c.get("path", "") for c in changes[:3] if isinstance(c, dict))
+            doing = clip("edit: %s" % paths) if paths else "edit"
+    return sid, doing, final
+
+
+def last_drone_doing(log_path):
+    if not log_path:
+        return ""
+    p = Path(log_path)
+    if not p.exists():
+        return ""
+    try:
+        lines = tail_lines(p, 65536)
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        line = line.strip()
+        if not line or line.startswith("--- "):
+            continue
+        _, doing, _ = _parse_drone_stream_line(line)
+        if doing:
+            return doing
+    return ""
+
+
+def tail_drone_log(log_path, max_bytes=32768):
+    if not log_path:
+        return ""
+    p = Path(log_path)
+    if not p.exists():
+        return ""
+    try:
+        with open(p, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def reap_dead_drones(conn, swarm_id=None):
+    if not hive_tables_exist(conn):
+        return 0
+    q = ("SELECT * FROM tasks WHERE status IN ('claimed', 'in_progress') "
+         "AND harness IN ('codex', 'claude') AND pid IS NOT NULL")
+    params = []
+    if swarm_id is not None:
+        q += " AND swarm_id = ?"
+        params.append(swarm_id)
+    rows = conn.execute(q, params).fetchall()
+    reaped = 0
+    for r in rows:
+        if pid_alive(r["pid"]):
+            continue
+        t = now()
+        msg = "drone process exited unexpectedly (pid %s not running)" % r["pid"]
+        conn.execute(
+            "UPDATE tasks SET pid = NULL, status = 'blocked', blocker = CASE WHEN blocker = '' THEN ? ELSE blocker END, "
+            "finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END, updated_at = ? WHERE id = ?",
+            (msg, t, t, r["id"]))
+        existing = conn.execute(
+            "SELECT 1 FROM signals WHERE task_id = ? AND kind = 'BLOCKED' AND resolved_at IS NULL LIMIT 1",
+            (r["id"],)).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT INTO signals(swarm_id, task_id, from_agent, to_agent, kind, body, created_at) "
+                "VALUES (?, ?, ?, 'overlord', 'BLOCKED', ?, ?)",
+                (r["swarm_id"], r["id"], r["assignee"] or r["harness"], msg, t))
+        reaped += 1
+    if reaped:
+        conn.commit()
+    return reaped
+
+
+def active_supply(conn, swarm_id, exclude_task_id=None):
+    reap_dead_drones(conn, swarm_id)
+    if exclude_task_id is not None:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE swarm_id = ? AND status IN ('claimed', 'in_progress') AND id != ?",
+            (swarm_id, exclude_task_id)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE swarm_id = ? AND status IN ('claimed', 'in_progress')",
+            (swarm_id,)).fetchone()
+    return int(row[0])
+
+
+def hive_get_swarm(conn, swarm_ref):
+    if swarm_ref is None or str(swarm_ref).strip() == "":
+        raise ValueError("swarm name or id is required")
+    ref = str(swarm_ref).strip()
+    if ref.isdigit():
+        row = conn.execute("SELECT * FROM swarms WHERE id = ?", (int(ref),)).fetchone()
+        if row:
+            return dict(row)
+    row = conn.execute("SELECT * FROM swarms WHERE name = ?", (ref,)).fetchone()
+    if not row:
+        raise ValueError("no swarm named %r" % ref)
+    return dict(row)
+
+
+def hive_swarm_create(conn, name, goal="", repo_root="", overlord_session="", max_supply=HIVE_MAX_SUPPLY,
+                      status="active"):
+    ensure_hive_schema(conn)
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("swarm name is required")
+    max_supply = int(max_supply)
+    if not (1 <= max_supply <= HIVE_MAX_SUPPLY):
+        raise ValueError("max_supply must be between 1 and %d" % HIVE_MAX_SUPPLY)
+    if status not in HIVE_SWARM_STATUSES:
+        raise ValueError("status must be one of: %s" % ", ".join(HIVE_SWARM_STATUSES))
+    repo_root = os.path.realpath(repo_root) if repo_root else ""
+    t = now()
+    existing = conn.execute("SELECT * FROM swarms WHERE name = ?", (name,)).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE swarms SET goal = ?, repo_root = ?, overlord_session = ?, max_supply = ?, "
+            "status = ?, updated_at = ? WHERE id = ?",
+            (goal if goal != "" else existing["goal"],
+             repo_root if repo_root != "" else existing["repo_root"],
+             overlord_session if overlord_session != "" else existing["overlord_session"],
+             max_supply, status, t, existing["id"]))
+        sid = existing["id"]
+    else:
+        sid = conn.execute(
+            "INSERT INTO swarms(name, goal, repo_root, overlord_session, max_supply, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (name, goal or "", repo_root, overlord_session or "", max_supply, status, t, t)).lastrowid
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM swarms WHERE id = ?", (sid,)).fetchone())
+
+
+def hive_task_create(conn, swarm_ref, title, spec="", harness="", model="", assignee="",
+                     priority=50, status="queued", worktree="", branch="", session_id=""):
+    ensure_hive_schema(conn)
+    sw = hive_get_swarm(conn, swarm_ref)
+    title = (title or "").strip()
+    if not title:
+        raise ValueError("task title is required")
+    harness = (harness or "").strip()
+    if harness not in HIVE_HARNESSES:
+        raise ValueError("harness must be one of: %s" % ", ".join(h or "(empty)" for h in HIVE_HARNESSES))
+    if status not in HIVE_TASK_STATUSES:
+        raise ValueError("status must be one of: %s" % ", ".join(HIVE_TASK_STATUSES))
+    if status in HIVE_ACTIVE_STATUSES:
+        cur = active_supply(conn, sw["id"])
+        if cur >= sw["max_supply"]:
+            raise ValueError("swarm %r at supply cap (%d/%d)" % (sw["name"], cur, sw["max_supply"]))
+    t = now()
+    started = t if status in HIVE_ACTIVE_STATUSES else 0
+    tid = conn.execute(
+        "INSERT INTO tasks(swarm_id, title, spec, status, harness, model, assignee, session_id, "
+        "worktree, branch, priority, created_at, started_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (sw["id"], title, spec or "", status, harness, model or "", assignee or "", session_id or "",
+         worktree or "", branch or "", int(priority), t, started, t)).lastrowid
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+
+
+def hive_task_update(conn, task_id, **fields):
+    ensure_hive_schema(conn)
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+    if not row:
+        raise ValueError("no task #%s" % task_id)
+    allowed = {
+        "title", "spec", "status", "harness", "model", "assignee", "session_id",
+        "worktree", "branch", "effort_id", "priority", "result_summary", "blocker",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+    if "status" in updates:
+        if updates["status"] not in HIVE_TASK_STATUSES:
+            raise ValueError("status must be one of: %s" % ", ".join(HIVE_TASK_STATUSES))
+        if updates["status"] in HIVE_ACTIVE_STATUSES and row["status"] not in HIVE_ACTIVE_STATUSES:
+            sw = conn.execute("SELECT * FROM swarms WHERE id = ?", (row["swarm_id"],)).fetchone()
+            cur = active_supply(conn, sw["id"], exclude_task_id=row["id"])
+            if cur >= sw["max_supply"]:
+                raise ValueError("swarm %r at supply cap (%d/%d)" % (sw["name"], cur, sw["max_supply"]))
+            if not row["started_at"]:
+                updates["started_at"] = now()
+        if updates["status"] in ("done", "dropped") and not row["finished_at"]:
+            updates["finished_at"] = now()
+    if "harness" in updates and updates["harness"] not in HIVE_HARNESSES:
+        raise ValueError("harness must be one of: %s" % ", ".join(h or "(empty)" for h in HIVE_HARNESSES))
+    if not updates:
+        return dict(row)
+    updates["updated_at"] = now()
+    sets = ", ".join("%s = ?" % k for k in updates)
+    conn.execute("UPDATE tasks SET %s WHERE id = ?" % sets, (*updates.values(), int(task_id)))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+
+
+def hive_signal_post(conn, swarm_ref, from_agent, to_agent, kind, body, task_id=None):
+    ensure_hive_schema(conn)
+    sw = hive_get_swarm(conn, swarm_ref)
+    kind = (kind or "").strip().upper()
+    if kind not in HIVE_SIGNAL_KINDS:
+        raise ValueError("signal kind must be one of: %s (acks and chatter are disallowed)"
+                         % ", ".join(HIVE_SIGNAL_KINDS))
+    if not (body or "").strip():
+        raise ValueError("signal body is required")
+    t = now()
+    sid = conn.execute(
+        "INSERT INTO signals(swarm_id, task_id, from_agent, to_agent, kind, body, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (sw["id"], int(task_id) if task_id else None, (from_agent or "unknown").strip(),
+         (to_agent or "overlord").strip(), kind, body.strip(), t)).lastrowid
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM signals WHERE id = ?", (sid,)).fetchone())
+
+
+def hive_signal_resolve(conn, signal_id, resolution=""):
+    ensure_hive_schema(conn)
+    row = conn.execute("SELECT * FROM signals WHERE id = ?", (int(signal_id),)).fetchone()
+    if not row:
+        raise ValueError("no signal #%s" % signal_id)
+    conn.execute("UPDATE signals SET resolved_at = ?, resolution = ? WHERE id = ?",
+                 (now(), (resolution or "").strip(), int(signal_id)))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM signals WHERE id = ?", (int(signal_id),)).fetchone())
+
+
+def hive_decision_open(conn, swarm_ref, title, context_md, options_md="", recommendation="", task_id=None):
+    ensure_hive_schema(conn)
+    sw = hive_get_swarm(conn, swarm_ref)
+    title = (title or "").strip()
+    if not title or not (context_md or "").strip():
+        raise ValueError("decision title and context_md are required")
+    t = now()
+    did = conn.execute(
+        "INSERT INTO decisions(swarm_id, task_id, title, context_md, options_md, recommendation, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'open', ?)",
+        (sw["id"], int(task_id) if task_id else None, title, context_md.strip(),
+         (options_md or "").strip(), (recommendation or "").strip(), t)).lastrowid
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone())
+
+
+def hive_decision_reply(conn, decision_id, status, reply=""):
+    ensure_hive_schema(conn)
+    row = conn.execute("SELECT * FROM decisions WHERE id = ?", (int(decision_id),)).fetchone()
+    if not row:
+        raise ValueError("no decision #%s" % decision_id)
+    if status not in HIVE_DECISION_STATUSES:
+        raise ValueError("decision status must be one of: %s" % ", ".join(HIVE_DECISION_STATUSES))
+    conn.execute(
+        "UPDATE decisions SET status = ?, overmind_reply = ?, decided_at = ? WHERE id = ?",
+        (status, (reply or "").strip(), now(), int(decision_id)))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM decisions WHERE id = ?", (int(decision_id),)).fetchone())
+
+
+def hive_report_post(conn, kind, author, summary_md, swarm_ref=None, metrics=None):
+    ensure_hive_schema(conn)
+    if kind not in HIVE_REPORT_KINDS:
+        raise ValueError("report kind must be one of: %s" % ", ".join(HIVE_REPORT_KINDS))
+    if not (summary_md or "").strip():
+        raise ValueError("summary_md is required")
+    sw = hive_get_swarm(conn, swarm_ref) if swarm_ref else None
+    t = now()
+    mjson = metrics if isinstance(metrics, str) else json.dumps(metrics or {})
+    rid = conn.execute(
+        "INSERT INTO reports(swarm_id, kind, author, summary_md, metrics_json, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (sw["id"] if sw else None, kind, (author or "overlord").strip(), summary_md.strip(), mjson, t)).lastrowid
+    if sw and kind == "hourly":
+        conn.execute("UPDATE swarms SET last_report_at = ?, updated_at = ? WHERE id = ?", (t, t, sw["id"]))
+    elif sw and kind == "meta_2h":
+        conn.execute("UPDATE swarms SET last_meta_at = ?, updated_at = ? WHERE id = ?", (t, t, sw["id"]))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM reports WHERE id = ?", (rid,)).fetchone())
+
+
+def hive_report_ack(conn, report_id):
+    ensure_hive_schema(conn)
+    row = conn.execute("SELECT * FROM reports WHERE id = ?", (int(report_id),)).fetchone()
+    if not row:
+        raise ValueError("no report #%s" % report_id)
+    conn.execute("UPDATE reports SET acknowledged_at = ? WHERE id = ?", (now(), int(report_id)))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM reports WHERE id = ?", (int(report_id),)).fetchone())
+
+
+def _drone_env(task_id, swarm_name):
+    env = {k: v for k, v in os.environ.items() if k not in HIVE_STRIP_ENV}
+    extra = [str(HOME / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    cur = env.get("PATH", "")
+    parts = [p for p in cur.split(os.pathsep) if p]
+    for e in extra:
+        if e not in parts:
+            parts.insert(0, e)
+    env["PATH"] = os.pathsep.join(parts)
+    env["GJ_DB"] = str(DB_PATH)
+    env["GJ_TASK_ID"] = str(task_id)
+    env["GJ_SWARM"] = swarm_name
+    return env
+
+
+def _bin_version_key(path):
+    out = run([path, "--version"], timeout=5) or ""
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def find_harness_bin(harness):
+    if harness == "gemini":
+        raise ValueError(
+            "gj does not spawn gemini drones; launch gemini drones/zerglings via Antigravity's native "
+            "invoke_subagent tool and track them with task_create/task_update"
+        )
+    if harness not in HIVE_SPAWN_HARNESSES:
+        raise ValueError("harness must be one of: %s" % ", ".join(HIVE_SPAWN_HARNESSES))
+    override = os.environ.get("GJ_%s_BIN" % harness.upper(), "").strip()
+    if override:
+        return override
+    cands = [
+        shutil.which(harness),
+        str(HOME / ".local/bin" / harness),
+        "/opt/homebrew/bin/" + harness,
+        "/usr/local/bin/" + harness,
+    ]
+    if harness == "codex":
+        cands.append("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
+    found, seen = [], set()
+    for cand in cands:
+        if cand and os.path.exists(cand) and os.access(cand, os.X_OK):
+            real = os.path.realpath(cand)
+            if real not in seen:
+                seen.add(real)
+                found.append(cand)
+    if not found:
+        raise ValueError("%s binary not found on PATH or ~/.local/bin" % harness)
+    if len(found) == 1:
+        return found[0]
+    return max(found, key=_bin_version_key)
+
+
+def ensure_worktree(repo_root, slug, branch="", worktree="", base_ref=""):
+    if not repo_root:
+        raise ValueError("repo_root is required (set it on the swarm or pass repo_root)")
+    repo_real = os.path.realpath(repo_root)
+    if not os.path.isdir(repo_real):
+        raise ValueError("repo_root does not exist: %s" % repo_root)
+    if run(["git", "rev-parse", "--git-dir"], cwd=repo_real) is None:
+        raise ValueError("repo_root is not a git repository: %s" % repo_real)
+    clean_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", (slug or "").strip()).strip("-")
+    if not clean_slug:
+        clean_slug = "drone-%d" % int(now())
+    branch = (branch or ("hive/" + clean_slug)).strip()
+    if not worktree:
+        worktree = str(Path(repo_real).parent / (Path(repo_real).name + "-worktrees") / clean_slug)
+    wt_real = os.path.realpath(worktree)
+    if wt_real == repo_real:
+        raise ValueError("refusing to run drone in primary checkout %s; use a dedicated worktree" % repo_real)
+    if os.path.isdir(wt_real):
+        if run(["git", "rev-parse", "--is-inside-work-tree"], cwd=wt_real) != "true":
+            raise ValueError("existing worktree path is not a git worktree: %s" % wt_real)
+        cur_branch = run(["git", "branch", "--show-current"], cwd=wt_real) or branch
+        return wt_real, cur_branch
+    Path(worktree).parent.mkdir(parents=True, exist_ok=True)
+    if not base_ref:
+        for cand in ("origin/master", "origin/main", "HEAD"):
+            if run(["git", "rev-parse", "--verify", cand], cwd=repo_real) is not None:
+                base_ref = cand
+                break
+    has_branch = run(["git", "show-ref", "--verify", "refs/heads/" + branch], cwd=repo_real) is not None
+    if has_branch:
+        cmd = ["git", "worktree", "add", worktree, branch]
+    else:
+        cmd = ["git", "worktree", "add", "-b", branch, worktree, base_ref]
+    p = subprocess.run(cmd, cwd=repo_real, capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise ValueError("git worktree add failed: %s" % clip(p.stderr or p.stdout, 300))
+    return os.path.realpath(worktree), branch
+
+
+def _repo_git_dir(repo_root, worktree):
+    common = run(["git", "rev-parse", "--git-common-dir"], cwd=worktree)
+    if common:
+        return os.path.realpath(os.path.join(worktree, common))
+    if repo_root:
+        cand = Path(repo_root) / ".git"
+        if cand.exists():
+            return str(cand.resolve())
+    return ""
+
+
+def build_drone_cmd(harness, bin_path, worktree, session_id, last_msg_path, model="", resume=False,
+                    repo_git_dir=""):
+    if harness == "claude":
+        perm_mode = os.environ.get("GJ_CLAUDE_PERMISSION_MODE", "acceptEdits")
+        cmd = [
+            bin_path, "-p",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--permission-mode", perm_mode,
+            "--permission-prompts", "none",
+            "--allowedTools", "Bash,Edit,Write,Read,Glob,Grep,Agent,mcp__gj__*",
+            "--disallowedTools", "Bash(gh pr merge*),Bash(git push --force*),Bash(git push -f*)",
+        ]
+        if repo_git_dir:
+            cmd += ["--add-dir", repo_git_dir]
+        if resume:
+            cmd += ["--resume", session_id]
+        else:
+            cmd += ["--session-id", session_id]
+        if model:
+            cmd += ["--model", model]
+        return cmd
+
+    if harness == "codex":
+        if resume:
+            cmd = [bin_path, "exec", "resume", "--json", "-o", str(last_msg_path)]
+            if model:
+                cmd += ["-m", model]
+            cmd += [session_id, "-"]
+            return cmd
+        sandbox = os.environ.get("GJ_CODEX_SANDBOX", "").strip()
+        cmd = [
+            bin_path, "exec", "--json",
+            "-C", worktree,
+        ]
+        if sandbox:
+            cmd += ["-s", sandbox]
+        else:
+            cmd += ["--approve-for-me"]
+        cmd += ["-o", str(last_msg_path)]
+        if repo_git_dir:
+            cmd += ["--add-dir", repo_git_dir]
+        if model:
+            cmd += ["-m", model]
+        cmd += ["-"]
+        return cmd
+
+    raise ValueError("unsupported spawn harness: %s" % harness)
+
+
+def drone_brief(swarm, task, spec):
+    return (
+        "Hive Task #%d | Swarm: %s | Role: %s (%s) | Hatchery: %s (branch %s)\n"
+        "Protocol (non-negotiable):\n"
+        "- No acks, no receipt messages, no progress chatter. State changes in gj.db are your status.\n"
+        "- Work strictly inside %s. Never edit the primary checkout.\n"
+        "- Never run `gh pr merge`. Drive PRs through verify, review, ci, codex, final, and stop at `gj stage human`.\n"
+        "- Update your task via gj MCP `task_update` (`task_id=%d`) when opening a PR (`pr_open`) or finishing (`done`) "
+        "with a concise `result_summary`.\n"
+        "- Call gj MCP `signal_post` ONLY if completely blocked after 2 genuine attempts (`kind='BLOCKED'`) or if you hit "
+        "a design/schema/API change needing Overmind approval (`kind='DESIGN'`).\n\n"
+        "Assignment:\n%s\n"
+    ) % (
+        task["id"], swarm["name"], task["assignee"] or "drone", task["harness"],
+        task["worktree"], task["branch"], task["worktree"], task["id"], spec.strip(),
+    )
+
+
+def _launch_supervisor(task_id, launch_data, env):
+    ddir = drones_dir()
+    launch_path = ddir / ("task-%d.launch.json" % task_id)
+    _write_atomic(launch_path, json.dumps(launch_data, indent=2) + "\n")
+    r = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "_supervise", str(task_id), "--daemonize"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=15,
+    )
+    if r.returncode != 0 or not r.stdout.strip().isdigit():
+        raise ValueError("failed to launch drone supervisor: %s" % clip(r.stderr or r.stdout, 300))
+    return int(r.stdout.strip())
+
+
+def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="", branch="",
+                     worktree="", repo_root="", task_id=None, base_ref=""):
+    ensure_hive_schema(conn)
+    harness = (harness or "").strip().lower()
+    bin_path = find_harness_bin(harness)   # rejects gemini + unknown harnesses before mutating state
+    sw = hive_get_swarm(conn, swarm_ref)
+    if not (spec or "").strip():
+        raise ValueError("spec (drone brief) is required")
+    cur = active_supply(conn, sw["id"], exclude_task_id=task_id)
+    if cur >= sw["max_supply"]:
+        raise ValueError("swarm %r at supply cap (%d/%d)" % (sw["name"], cur, sw["max_supply"]))
+    repo = repo_root or sw["repo_root"]
+    slug = assignee or re.sub(r"[^a-z0-9]+", "-", (title or "drone").lower()).strip("-")[:36]
+    wt, br = ensure_worktree(repo, "%s-%s" % (sw["name"], slug), branch=branch, worktree=worktree, base_ref=base_ref)
+    repo_git_dir = _repo_git_dir(repo, wt)
+
+    t = now()
+    sid = str(uuid.uuid4()) if harness == "claude" else ""
+    if task_id:
+        existing = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+        if not existing:
+            raise ValueError("no task #%s" % task_id)
+        if pid_alive(existing["pid"]):
+            raise ValueError("task #%s already has a running drone (pid %s)" % (task_id, existing["pid"]))
+        tid = int(task_id)
+        conn.execute(
+            "UPDATE tasks SET title = ?, spec = ?, status = 'in_progress', harness = ?, model = ?, "
+            "assignee = ?, session_id = ?, worktree = ?, branch = ?, blocker = '', exit_code = NULL, "
+            "started_at = ?, finished_at = 0, updated_at = ? WHERE id = ?",
+            (title or existing["title"], spec, harness, model or "", assignee or existing["assignee"] or slug,
+             sid, wt, br, t, t, tid))
+    else:
+        tid = conn.execute(
+            "INSERT INTO tasks(swarm_id, title, spec, status, harness, model, assignee, session_id, "
+            "worktree, branch, created_at, started_at, updated_at) "
+            "VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sw["id"], title or slug, spec, harness, model or "", assignee or slug, sid, wt, br, t, t, t)).lastrowid
+    ddir = drones_dir()
+    log_path = str(ddir / ("task-%d.jsonl" % tid))
+    last_msg_path = str(ddir / ("task-%d.last.txt" % tid))
+    conn.execute("UPDATE tasks SET log_path = ? WHERE id = ?", (log_path, tid))
+    conn.commit()
+    task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+
+    cmd = build_drone_cmd(harness, bin_path, wt, sid, last_msg_path, model=model or "",
+                          resume=False, repo_git_dir=repo_git_dir)
+    env = _drone_env(tid, sw["name"])
+    launch = {
+        "task_id": tid, "swarm_id": sw["id"], "swarm_name": sw["name"], "harness": harness,
+        "cmd": cmd, "cwd": wt, "prompt": drone_brief(sw, task, spec),
+        "log_path": log_path, "last_msg_path": last_msg_path, "resume": False,
+    }
+    try:
+        pid = _launch_supervisor(tid, launch, env)
+    except Exception as ex:
+        conn.execute("UPDATE tasks SET status = 'blocked', blocker = ?, updated_at = ? WHERE id = ?",
+                     (str(ex), now(), tid))
+        conn.commit()
+        raise
+    conn.execute("UPDATE tasks SET pid = ?, updated_at = ? WHERE id = ?", (pid, now(), tid))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+
+
+def hive_resume_drone(conn, task_id, prompt, model=""):
+    ensure_hive_schema(conn)
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+    if not row:
+        raise ValueError("no task #%s" % task_id)
+    task = dict(row)
+    harness = task["harness"]
+    bin_path = find_harness_bin(harness)
+    if not task["session_id"]:
+        raise ValueError("task #%s has no recorded session_id to resume" % task_id)
+    if pid_alive(task["pid"]):
+        raise ValueError("task #%s drone is still running (pid %s)" % (task_id, task["pid"]))
+    if not (prompt or "").strip():
+        raise ValueError("prompt is required")
+    sw = dict(conn.execute("SELECT * FROM swarms WHERE id = ?", (task["swarm_id"],)).fetchone())
+    cur = active_supply(conn, sw["id"], exclude_task_id=task["id"])
+    if cur >= sw["max_supply"]:
+        raise ValueError("swarm %r at supply cap (%d/%d)" % (sw["name"], cur, sw["max_supply"]))
+    wt = task["worktree"]
+    if not wt or not os.path.isdir(wt):
+        raise ValueError("task #%s worktree does not exist: %s" % (task_id, wt))
+    repo_git_dir = _repo_git_dir(sw["repo_root"], wt)
+    ddir = drones_dir()
+    log_path = task["log_path"] or str(ddir / ("task-%d.jsonl" % task["id"]))
+    last_msg_path = str(ddir / ("task-%d.last.txt" % task["id"]))
+    use_model = model or task["model"] or ""
+    cmd = build_drone_cmd(harness, bin_path, wt, task["session_id"], last_msg_path,
+                          model=use_model, resume=True, repo_git_dir=repo_git_dir)
+    env = _drone_env(task["id"], sw["name"])
+    launch = {
+        "task_id": task["id"], "swarm_id": sw["id"], "swarm_name": sw["name"], "harness": harness,
+        "cmd": cmd, "cwd": wt, "prompt": prompt.strip() + "\n",
+        "log_path": log_path, "last_msg_path": last_msg_path, "resume": True,
+    }
+    t = now()
+    conn.execute(
+        "UPDATE tasks SET status = 'in_progress', model = ?, blocker = '', exit_code = NULL, "
+        "finished_at = 0, log_path = ?, updated_at = ? WHERE id = ?",
+        (use_model, log_path, t, task["id"]))
+    conn.commit()
+    try:
+        pid = _launch_supervisor(task["id"], launch, env)
+    except Exception as ex:
+        conn.execute("UPDATE tasks SET status = 'blocked', blocker = ?, updated_at = ? WHERE id = ?",
+                     (str(ex), now(), task["id"]))
+        conn.commit()
+        raise
+    conn.execute("UPDATE tasks SET pid = ?, updated_at = ? WHERE id = ?", (pid, now(), task["id"]))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task["id"],)).fetchone())
+
+
+def hive_kill_drone(conn, task_id, reason="killed by overlord"):
+    ensure_hive_schema(conn)
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+    if not row:
+        raise ValueError("no task #%s" % task_id)
+    pid = row["pid"]
+    if pid and pid_alive(pid):
+        try:
+            os.killpg(int(pid), signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = now() + 3.0
+        while now() < deadline and pid_alive(pid):
+            time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.killpg(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
+    t = now()
+    conn.execute(
+        "UPDATE tasks SET pid = NULL, status = 'dropped', blocker = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+        (reason or "killed", t, t, int(task_id)))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+
+
+def supervise_drone(task_id):
+    launch_path = drones_dir() / ("task-%d.launch.json" % int(task_id))
+    spec = json.loads(launch_path.read_text())
+    log_path = Path(spec["log_path"])
+    last_msg_path = Path(spec["last_msg_path"])
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if last_msg_path.exists():
+        try:
+            last_msg_path.unlink()
+        except OSError:
+            pass
+
+    child = None
+    terminated = False
+
+    def _on_term(signum, frame):
+        nonlocal terminated
+        terminated = True
+        if child and child.poll() is None:
+            try:
+                child.terminate()
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    rc = 1
+    captured_sid = ""
+    final_text = ""
+    init_c = db()
+    init_row = init_c.execute("SELECT result_summary FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+    initial_summary = init_row["result_summary"] if init_row else ""
+    init_c.close()
+    try:
+        with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+            lf.write("\n--- %s %s (pid %d) ---\n" % (
+                "resume" if spec.get("resume") else "spawn",
+                datetime.now().isoformat(timespec="seconds"), os.getpid()))
+            lf.flush()
+            child = subprocess.Popen(
+                spec["cmd"], cwd=spec["cwd"], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+            )
+            try:
+                child.stdin.write(spec["prompt"])
+                child.stdin.close()
+            except OSError:
+                pass
+            for line in child.stdout:
+                lf.write(line)
+                lf.flush()
+                sid, _, final = _parse_drone_stream_line(line)
+                if sid and sid != captured_sid:
+                    captured_sid = sid
+                    c = db()
+                    c.execute("UPDATE tasks SET session_id = ?, updated_at = ? WHERE id = ?",
+                              (captured_sid, now(), int(task_id)))
+                    c.commit()
+                    c.close()
+                if final:
+                    final_text = final
+            rc = child.wait()
+    except Exception as ex:
+        with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+            lf.write("\n--- supervisor error: %s ---\n" % ex)
+        final_text = "supervisor error: %s" % ex
+
+    if not final_text and last_msg_path.exists():
+        try:
+            final_text = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+
+    conn = db()
+    try:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+        if row:
+            t = now()
+            cur_status = row["status"]
+            summary = row["result_summary"]
+            blocker = row["blocker"]
+            new_status = cur_status
+            if terminated:
+                if cur_status in HIVE_ACTIVE_STATUSES:
+                    new_status = "dropped"
+                    blocker = blocker or "terminated by signal"
+                conn.execute(
+                    "UPDATE tasks SET pid = NULL, exit_code = COALESCE(exit_code, ?), status = ?, "
+                    "blocker = ?, finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END, "
+                    "updated_at = ? WHERE id = ?",
+                    (rc, new_status, blocker, t, t, int(task_id)))
+                conn.commit()
+                return
+            elif cur_status in HIVE_ACTIVE_STATUSES:
+                if rc == 0:
+                    has_open_pr = False
+                    if row["effort_id"]:
+                        has_open_pr = conn.execute(
+                            "SELECT 1 FROM prs WHERE effort_id = ? AND state IN ('OPEN', '') LIMIT 1",
+                            (row["effort_id"],)).fetchone() is not None
+                    new_status = "pr_open" if has_open_pr else "done"
+                    if final_text and (not summary or summary == initial_summary):
+                        summary = clip(final_text, 1200)
+                else:
+                    new_status = "blocked"
+                    tail = clip(tail_drone_log(str(log_path), 2048), 600)
+                    blocker = blocker or ("drone exited %d: %s" % (rc, tail or final_text or "see log"))
+                    conn.execute(
+                        "INSERT INTO signals(swarm_id, task_id, from_agent, to_agent, kind, body, created_at) "
+                        "VALUES (?, ?, ?, 'overlord', 'BLOCKED', ?, ?)",
+                        (row["swarm_id"], row["id"], row["assignee"] or row["harness"], blocker, t))
+            conn.execute(
+                "UPDATE tasks SET pid = NULL, exit_code = ?, status = ?, result_summary = ?, "
+                "blocker = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                (rc, new_status, summary, blocker, t, t, int(task_id)))
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def task_liveness(task):
+    alive = pid_alive(task.get("pid"))
+    live = {"seen": 0, "state": "", "doing": "", "pid_alive": alive}
+    if task.get("harness") and task.get("session_id"):
+        live.update(liveness({"agent": task["harness"], "session_id": task["session_id"],
+                              "cwd": task.get("worktree") or ""}))
+    if alive:
+        live["state"] = "working"
+        if not live["doing"]:
+            live["doing"] = last_drone_doing(task.get("log_path")) or "starting…"
+        if not live["seen"]:
+            lp = Path(task["log_path"]) if task.get("log_path") else None
+            live["seen"] = lp.stat().st_mtime if lp and lp.exists() else (task.get("started_at") or now())
+    return live
+
+
+def hive_status_data(conn, swarm_ref=None):
+    if not hive_tables_exist(conn):
+        return {
+            "now": now(), "initialized": False,
+            "summary": {"total_supply": 0, "max_supply": 0, "open_decisions": 0,
+                        "open_signals": 0, "unread_reports": 0, "merge_gate_prs": 0},
+            "swarms": [], "open_decisions": [], "open_signals": [], "reports": [], "ci_failures": [],
+        }
+    reap_dead_drones(conn)
+    if swarm_ref:
+        swarms = [hive_get_swarm(conn, swarm_ref)]
+    else:
+        swarms = [dict(r) for r in conn.execute(
+            "SELECT * FROM swarms ORDER BY status = 'active' DESC, updated_at DESC")]
+    swarm_ids = [s["id"] for s in swarms]
+
+    prs_by_effort = {}
+    for p in conn.execute("SELECT * FROM prs ORDER BY number"):
+        prs_by_effort.setdefault(p["effort_id"], []).append(dict(p))
+
+    tasks_by_swarm = {}
+    if swarm_ids:
+        ph = ",".join("?" * len(swarm_ids))
+        for r in conn.execute(
+                "SELECT * FROM tasks WHERE swarm_id IN (%s) ORDER BY priority ASC, id DESC" % ph, swarm_ids):
+            t = dict(r)
+            t["live"] = task_liveness(t)
+            t["prs"] = prs_by_effort.get(t["effort_id"], []) if t.get("effort_id") else []
+            t["resume"] = resume_cmd({"agent": t["harness"], "session_id": t["session_id"],
+                                      "cwd": t["worktree"]}) if t["harness"] and t["session_id"] else ""
+            tasks_by_swarm.setdefault(t["swarm_id"], []).append(t)
+
+    sigs_by_swarm, all_open_sigs = {}, []
+    if swarm_ids:
+        ph = ",".join("?" * len(swarm_ids))
+        for r in conn.execute(
+                "SELECT s.*, w.name AS swarm_name FROM signals s JOIN swarms w ON w.id = s.swarm_id "
+                "WHERE s.swarm_id IN (%s) AND s.resolved_at IS NULL ORDER BY s.created_at DESC" % ph, swarm_ids):
+            d = dict(r)
+            sigs_by_swarm.setdefault(d["swarm_id"], []).append(d)
+            all_open_sigs.append(d)
+
+    decs_by_swarm, all_open_decs = {}, []
+    if swarm_ids:
+        ph = ",".join("?" * len(swarm_ids))
+        for r in conn.execute(
+                "SELECT d.*, w.name AS swarm_name FROM decisions d JOIN swarms w ON w.id = d.swarm_id "
+                "WHERE d.swarm_id IN (%s) AND d.status IN ('open', 'discussing') ORDER BY d.created_at ASC" % ph,
+                swarm_ids):
+            d = dict(r)
+            decs_by_swarm.setdefault(d["swarm_id"], []).append(d)
+            all_open_decs.append(d)
+
+    if swarm_ref and swarm_ids:
+        rep_rows = conn.execute(
+            "SELECT r.*, COALESCE(w.name, '') AS swarm_name FROM reports r "
+            "LEFT JOIN swarms w ON w.id = r.swarm_id "
+            "WHERE r.swarm_id = ? ORDER BY r.created_at DESC LIMIT 30", (swarm_ids[0],)).fetchall()
+    else:
+        rep_rows = conn.execute(
+            "SELECT r.*, COALESCE(w.name, '') AS swarm_name FROM reports r "
+            "LEFT JOIN swarms w ON w.id = r.swarm_id "
+            "ORDER BY r.created_at DESC LIMIT 40").fetchall()
+    reports = [dict(r) for r in rep_rows]
+
+    total_supply = 0
+    total_max = 0
+    for s in swarms:
+        stasks = tasks_by_swarm.get(s["id"], [])
+        active = sum(1 for t in stasks if t["status"] in HIVE_ACTIVE_STATUSES)
+        s["active_supply"] = active
+        if s["status"] == "active":
+            total_supply += active
+            total_max += s["max_supply"]
+        s["tasks"] = stasks
+        s["open_signals"] = sigs_by_swarm.get(s["id"], [])
+        s["open_decisions"] = decs_by_swarm.get(s["id"], [])
+        s["overlord_live"] = (liveness({"agent": "gemini", "session_id": s["overlord_session"], "cwd": s["repo_root"]})
+                              if s["overlord_session"] else {"seen": 0, "state": "", "doing": ""})
+        s["overlord_resume"] = "conversation://%s" % s["overlord_session"] if s["overlord_session"] else ""
+        s["latest_hourly"] = next((r for r in reports if r["swarm_id"] == s["id"] and r["kind"] == "hourly"), None)
+        s["latest_meta"] = next((r for r in reports if r["swarm_id"] == s["id"] and r["kind"] == "meta_2h"), None)
+
+    merge_gate = conn.execute(
+        "SELECT COUNT(DISTINCT p.url) FROM prs p JOIN efforts e ON e.id = p.effort_id "
+        "WHERE p.state = 'OPEN' AND p.draft = 0 AND p.checks != 'fail' "
+        "AND (e.stage = 'human' OR (p.review = 'APPROVED' AND p.auto_merge = ''))"
+    ).fetchone()[0]
+
+    ci_failures = []
+    try:
+        ci_failures = [dict(r) for r in conn.execute(
+            "SELECT json_each.value AS check_name, COUNT(*) AS failures, "
+            "COUNT(DISTINCT events.effort_id) AS efforts, MAX(events.at) AS latest "
+            "FROM events, json_each(json_extract(events.data, '$.checks')) "
+            "WHERE events.kind = 'ci' AND events.value = 'failed' AND json_valid(events.data) "
+            "GROUP BY check_name ORDER BY failures DESC LIMIT 8")]
+    except sqlite3.Error:
+        pass
+
+    return {
+        "now": now(), "initialized": True,
+        "summary": {
+            "total_supply": total_supply,
+            "max_supply": total_max,
+            "open_decisions": len(all_open_decs),
+            "open_signals": len(all_open_sigs),
+            "unread_reports": sum(1 for r in reports if not r["acknowledged_at"]),
+            "merge_gate_prs": int(merge_gate),
+        },
+        "swarms": swarms,
+        "open_decisions": all_open_decs,
+        "open_signals": all_open_sigs,
+        "reports": reports,
+        "ci_failures": ci_failures,
+    }
+
+
+def cmd_decision_wait(args):
+    conn = db()
+    ensure_hive_schema(conn)
+    did = int(args.decision_id)
+    row = conn.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone()
+    if not row:
+        sys.exit("gj: no decision #%d" % did)
+    init_status = row["status"]
+    init_decided = row["decided_at"] or 0
+    deadline = now() + args.timeout * 60
+    print("gj: waiting for Overmind on decision #%d (%s)" % (did, row["title"]), flush=True)
+    while True:
+        row = conn.execute("SELECT * FROM decisions WHERE id = ?", (did,)).fetchone()
+        if not row:
+            sys.exit("gj: decision #%d was deleted" % did)
+        moved = (row["status"] != "open") if init_status == "open" else (
+            (row["decided_at"] or 0) > init_decided or row["status"] not in ("open", "discussing")
+        )
+        if moved:
+            print("Decision #%d (%s) -> %s" % (did, row["title"], row["status"]))
+            if row["overmind_reply"]:
+                print("\nOvermind reply:\n%s" % row["overmind_reply"])
+            return
+        if now() > deadline:
+            print("gj: decision #%d still open after %d min." % (did, args.timeout))
+            sys.exit(2)
+        time.sleep(args.interval)
+
+
+def cmd_swarm_wait(args):
+    conn = db()
+    ensure_hive_schema(conn)
+    sw = hive_get_swarm(conn, args.swarm)
+    since = float(args.since) if args.since is not None else now()
+    deadline = now() + args.timeout * 60
+    print("gj: watching swarm %r since %.0f (up to %d min)" % (sw["name"], since, args.timeout), flush=True)
+    while True:
+        reap_dead_drones(conn, sw["id"])
+        tasks = [dict(r) for r in conn.execute(
+            "SELECT * FROM tasks WHERE swarm_id = ? AND updated_at > ? "
+            "AND (status IN ('done', 'pr_open', 'blocked', 'dropped') OR finished_at > ?) "
+            "ORDER BY updated_at ASC", (sw["id"], since, since))]
+        sigs = [dict(r) for r in conn.execute(
+            "SELECT * FROM signals WHERE swarm_id = ? AND resolved_at IS NULL AND created_at > ? "
+            "AND to_agent IN ('overlord', 'overmind') ORDER BY created_at ASC", (sw["id"], since))]
+        decs = [dict(r) for r in conn.execute(
+            "SELECT * FROM decisions WHERE swarm_id = ? AND decided_at IS NOT NULL AND decided_at > ? "
+            "ORDER BY decided_at ASC", (sw["id"], since))]
+        if tasks or sigs or decs:
+            cur = active_supply(conn, sw["id"])
+            print("Swarm %s (%d/%d supply) — events since %.0f:" % (sw["name"], cur, sw["max_supply"], since))
+            for t in tasks:
+                detail = t["blocker"] if t["status"] == "blocked" else t["result_summary"]
+                print("- task #%d [%s] %s (%s/%s)%s" % (
+                    t["id"], t["status"], t["title"], t["harness"] or "-", t["assignee"] or "-",
+                    (": " + clip(detail, 240)) if detail else ""))
+            for s in sigs:
+                print("- signal #%d [%s] from %s -> %s: %s" % (
+                    s["id"], s["kind"], s["from_agent"], s["to_agent"], clip(s["body"], 300)))
+            for d in decs:
+                print("- decision #%d [%s] %s%s" % (
+                    d["id"], d["status"], d["title"],
+                    (": " + clip(d["overmind_reply"], 300)) if d["overmind_reply"] else ""))
+            return
+        if now() > deadline:
+            print("gj: no new events in swarm %r after %d min." % (sw["name"], args.timeout))
+            sys.exit(2)
+        time.sleep(args.interval)
+
+
+def cmd_hive(args):
+    conn = db()
+    data = hive_status_data(conn, swarm_ref=args.swarm)
+    if args.json:
+        print(json.dumps(data, indent=2, default=str))
+        return
+    if not data["swarms"]:
+        print("gj: no swarms registered. Create one with gj MCP `swarm_create`.")
+        return
+    sm = data["summary"]
+    print("Hive supply: %d/%d  decisions: %d  signals: %d  unread reports: %d  merge gate: %d" % (
+        sm["total_supply"], sm["max_supply"], sm["open_decisions"], sm["open_signals"],
+        sm["unread_reports"], sm["merge_gate_prs"]))
+    for s in data["swarms"]:
+        print("\n[%s] %s (%d/%d supply)  repo: %s" % (
+            s["status"], s["name"], s["active_supply"], s["max_supply"], s["repo_root"] or "-"))
+        if s["goal"]:
+            print("  goal: %s" % clip(s["goal"], 140))
+        for t in s["tasks"]:
+            live = t["live"]
+            print("  #%-4d %-11s %-6s %-14s %s%s" % (
+                t["id"], t["status"], t["harness"] or "-", clip(t["assignee"] or "-", 14),
+                clip(t["title"], 60),
+                ("  · " + clip(live["doing"], 60)) if live.get("state") == "working" and live.get("doing") else ""))
+        for sig in s["open_signals"]:
+            print("  ! signal #%d [%s] %s->%s: %s" % (
+                sig["id"], sig["kind"], sig["from_agent"], sig["to_agent"], clip(sig["body"], 100)))
+        for dec in s["open_decisions"]:
+            print("  ? decision #%d [%s]: %s" % (dec["id"], dec["status"], dec["title"]))
+
+
+def cmd_spawn(args):
+    conn = db()
+    spec = sys.stdin.read() if args.spec == "-" else args.spec
+    try:
+        task = hive_spawn_drone(
+            conn, args.swarm, args.title, spec, args.harness,
+            assignee=args.assignee or "", model=args.model or "",
+            branch=args.branch or "", worktree=args.worktree or "",
+            repo_root=args.repo_root or "", task_id=args.task_id, base_ref=args.base_ref or "",
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    print(json.dumps(task, indent=2, default=str))
+
+
+def cmd_resume_drone(args):
+    conn = db()
+    prompt = sys.stdin.read() if args.prompt == "-" else args.prompt
+    try:
+        task = hive_resume_drone(conn, args.task_id, prompt, model=args.model or "")
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    print(json.dumps(task, indent=2, default=str))
+
+
+def cmd_kill_drone(args):
+    conn = db()
+    try:
+        task = hive_kill_drone(conn, args.task_id, reason=args.reason or "killed by overlord")
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    print("gj: killed drone task #%d (%s)" % (task["id"], task["title"]))
+
+
+def cmd_decide(args):
+    conn = db()
+    try:
+        dec = hive_decision_reply(conn, args.decision_id, args.status, reply=args.reply or "")
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    print("gj: decision #%d -> %s" % (dec["id"], dec["status"]))
+
+
+def cmd_supervise(args):
+    if args.daemonize:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_supervise", str(args.task_id)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True,
+        )
+        sys.stdout.write("%d\n" % proc.pid)
+        sys.stdout.flush()
+        os._exit(0)
+    supervise_drone(args.task_id)
+
+
 # ---------------------------------------------------------------- mcp server
 
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -2458,7 +3698,10 @@ MCP_INSTRUCTIONS = (
     "durable checkpoints, decisions, incident root causes, lessons, and eval results for future sessions. "
     "Core gj tables (efforts, prs, events, usage, said, summaries, scans) are read-only; "
     "you have full DDL/DML/FTS5/views/triggers freedom on custom tables. "
-    "When linking rows to efforts(id), use plain effort_id INTEGER or ON DELETE SET NULL / ON DELETE CASCADE."
+    "When linking rows to efforts(id), use plain effort_id INTEGER or ON DELETE SET NULL / ON DELETE CASCADE. "
+    "For Zerg Swarm coordination, use the Hive tools (hive_status, swarm_create, task_create, task_update, "
+    "spawn_drone [codex/claude only; never gemini], resume_drone, kill_drone, signal_post, signal_resolve, "
+    "decision_open, report_post)."
 )
 MCP_TOOLS = [
     {
@@ -2567,13 +3810,368 @@ MCP_TOOLS = [
             "openWorldHint": False,
         },
     },
+    {
+        "name": "hive_status",
+        "description": (
+            "Read-only snapshot of the Hive: Swarms, supply usage (active/max 10), tasks with live Drone "
+            "liveness, open signals, Evolution Chamber design decisions, and recent reports."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm": {
+                    "type": "string",
+                    "description": "Optional Swarm name or id to scope the snapshot (omit for all Swarms).",
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "swarm_create",
+        "description": "Create or update a Swarm (1 Overlord + up to 10 Drones).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Unique Swarm slug/name."},
+                "goal": {"type": "string", "description": "Swarm objective."},
+                "repo_root": {"type": "string", "description": "Primary git repository path for Hatchery worktrees."},
+                "overlord_session": {"type": "string", "description": "Overlord conversation/session ID."},
+                "max_supply": {"type": "integer", "description": "Max concurrent Drones (1-10, default 10)."},
+                "status": {"type": "string", "enum": list(HIVE_SWARM_STATUSES)},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "task_create",
+        "description": (
+            "Create a task in a Swarm's Spawning Pool. Use harness='gemini' for native Antigravity subagent "
+            "Drones (tracked against the same 10-supply cap), or 'codex'/'claude' for gj-spawned Drones."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm": {"type": "string", "description": "Swarm name or id."},
+                "title": {"type": "string", "description": "Short imperative task title."},
+                "spec": {"type": "string", "description": "Task specification and verification criteria."},
+                "harness": {"type": "string", "enum": list(HIVE_HARNESSES)},
+                "model": {"type": "string", "description": "Optional model override."},
+                "assignee": {"type": "string", "description": "Drone/Zergling name."},
+                "status": {"type": "string", "enum": list(HIVE_TASK_STATUSES)},
+                "priority": {"type": "integer", "description": "Lower runs first (default 50)."},
+                "worktree": {"type": "string", "description": "Hatchery worktree path."},
+                "branch": {"type": "string", "description": "Git branch name."},
+                "session_id": {"type": "string", "description": "Agent session/conversation ID."},
+            },
+            "required": ["swarm", "title"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "task_update",
+        "description": "Update a Hive task's status, assignee, session_id, effort_id, result_summary, or blocker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "Task ID."},
+                "title": {"type": "string"},
+                "spec": {"type": "string"},
+                "status": {"type": "string", "enum": list(HIVE_TASK_STATUSES)},
+                "harness": {"type": "string", "enum": list(HIVE_HARNESSES)},
+                "model": {"type": "string"},
+                "assignee": {"type": "string"},
+                "session_id": {"type": "string"},
+                "worktree": {"type": "string"},
+                "branch": {"type": "string"},
+                "effort_id": {"type": "integer"},
+                "priority": {"type": "integer"},
+                "result_summary": {"type": "string"},
+                "blocker": {"type": "string"},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "spawn_drone",
+        "description": (
+            "Hatch a headless codex or claude Drone in a dedicated git worktree and track it in gj.db. "
+            "Never spawns gemini (use Antigravity's native invoke_subagent for gemini drones)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm": {"type": "string", "description": "Swarm name or id."},
+                "title": {"type": "string", "description": "Short task title."},
+                "spec": {"type": "string", "description": "Self-contained assignment, scope, and verification steps."},
+                "harness": {"type": "string", "enum": list(HIVE_SPAWN_HARNESSES)},
+                "assignee": {"type": "string", "description": "Short Drone name (e.g. 'drone-auth')."},
+                "model": {"type": "string", "description": "Optional codex/claude model override."},
+                "branch": {"type": "string", "description": "Optional git branch name (default: hive/<slug>)."},
+                "worktree": {"type": "string", "description": "Optional worktree path (never the primary repo root)."},
+                "repo_root": {"type": "string", "description": "Primary git repo path (defaults to swarm.repo_root)."},
+                "base_ref": {"type": "string", "description": "Base git ref for new worktree (default: origin/master)."},
+                "task_id": {"type": "integer", "description": "Optional existing queued task ID to attach and launch."},
+            },
+            "required": ["swarm", "title", "spec", "harness"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "resume_drone",
+        "description": "Send a follow-up prompt to a finished or stopped codex/claude Drone session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "Task ID of the Drone to resume."},
+                "prompt": {"type": "string", "description": "Follow-up instructions."},
+                "model": {"type": "string", "description": "Optional model override."},
+            },
+            "required": ["task_id", "prompt"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "kill_drone",
+        "description": "Terminate a running codex/claude Drone process group and mark its task dropped.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "Task ID of the Drone to kill."},
+                "reason": {"type": "string", "description": "Why the Drone was terminated."},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "signal_post",
+        "description": (
+            "Post an out-of-band Hive signal. Strictly for BLOCKED, DESIGN, ESCALATE, META_REDIRECT, "
+            "or QUEEN_FIX — never acks or routine status chatter."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm": {"type": "string", "description": "Swarm name or id."},
+                "from_agent": {"type": "string", "description": "Sender name (e.g. drone name, overlord, queen)."},
+                "to_agent": {"type": "string", "description": "Recipient ('overlord', 'queen', 'overmind', or drone name)."},
+                "kind": {"type": "string", "enum": list(HIVE_SIGNAL_KINDS)},
+                "body": {"type": "string", "description": "Concrete blocker/ask, attempted fixes, or directive."},
+                "task_id": {"type": "integer", "description": "Optional related task ID."},
+            },
+            "required": ["swarm", "from_agent", "to_agent", "kind", "body"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "signal_resolve",
+        "description": "Resolve an open Hive signal once handled.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "signal_id": {"type": "integer", "description": "Signal ID to resolve."},
+                "resolution": {"type": "string", "description": "Short note on how it was resolved."},
+            },
+            "required": ["signal_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "decision_open",
+        "description": (
+            "Open an Evolution Chamber design RFC for Overmind (human) discourse before implementing a "
+            "schema, API/contract, dependency, or architectural change."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm": {"type": "string", "description": "Swarm name or id."},
+                "title": {"type": "string", "description": "Short title of the design decision."},
+                "context_md": {"type": "string", "description": "Markdown context explaining why the change is needed."},
+                "options_md": {"type": "string", "description": "Markdown comparison of 2-3 concrete options and tradeoffs."},
+                "recommendation": {"type": "string", "description": "Overlord's recommended option and why."},
+                "task_id": {"type": "integer", "description": "Optional blocked task ID waiting on this decision."},
+            },
+            "required": ["swarm", "title", "context_md"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "report_post",
+        "description": (
+            "Publish an hourly Overlord report ('hourly'), 2-hour meta-analysis ('meta_2h'), "
+            "Queen patrol ('queen_patrol'), or Defiler sweep ('daily_sweep') to the Hive dashboard."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": list(HIVE_REPORT_KINDS)},
+                "author": {"type": "string", "description": "Author name (e.g. 'overlord:<swarm>', 'queen', 'defiler')."},
+                "summary_md": {"type": "string", "description": "Concise Markdown report."},
+                "swarm": {"type": "string", "description": "Swarm name or id (required for hourly/meta_2h)."},
+                "metrics_json": {"type": "string", "description": "Optional JSON object of structured metrics."},
+            },
+            "required": ["kind", "author", "summary_md"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
 ]
 MCP_TOOL_NAMES = frozenset(t["name"] for t in MCP_TOOLS)
+HIVE_MCP_TOOLS = frozenset({
+    "hive_status", "swarm_create", "task_create", "task_update",
+    "spawn_drone", "resume_drone", "kill_drone",
+    "signal_post", "signal_resolve", "decision_open", "report_post",
+})
+
+
+def _mcp_hive_call(name, args):
+    conn = None
+    try:
+        conn = db()
+        if name == "hive_status":
+            res = hive_status_data(conn, swarm_ref=args.get("swarm"))
+        elif name == "swarm_create":
+            res = hive_swarm_create(
+                conn, args.get("name"), goal=args.get("goal", ""),
+                repo_root=args.get("repo_root", ""),
+                overlord_session=args.get("overlord_session", ""),
+                max_supply=args.get("max_supply", HIVE_MAX_SUPPLY),
+                status=args.get("status", "active"),
+            )
+        elif name == "task_create":
+            res = hive_task_create(
+                conn, args.get("swarm"), args.get("title"),
+                spec=args.get("spec", ""), harness=args.get("harness", ""),
+                model=args.get("model", ""), assignee=args.get("assignee", ""),
+                priority=args.get("priority", 50), status=args.get("status", "queued"),
+                worktree=args.get("worktree", ""), branch=args.get("branch", ""),
+                session_id=args.get("session_id", ""),
+            )
+        elif name == "task_update":
+            if args.get("task_id") is None:
+                raise ValueError("task_id is required")
+            res = hive_task_update(conn, args["task_id"], **args)
+        elif name == "spawn_drone":
+            res = hive_spawn_drone(
+                conn, args.get("swarm"), args.get("title"), args.get("spec"),
+                args.get("harness"), assignee=args.get("assignee", ""),
+                model=args.get("model", ""), branch=args.get("branch", ""),
+                worktree=args.get("worktree", ""), repo_root=args.get("repo_root", ""),
+                task_id=args.get("task_id"), base_ref=args.get("base_ref", ""),
+            )
+        elif name == "resume_drone":
+            if args.get("task_id") is None:
+                raise ValueError("task_id is required")
+            res = hive_resume_drone(conn, args["task_id"], args.get("prompt", ""),
+                                    model=args.get("model", ""))
+        elif name == "kill_drone":
+            if args.get("task_id") is None:
+                raise ValueError("task_id is required")
+            res = hive_kill_drone(conn, args["task_id"], reason=args.get("reason", "killed by overlord"))
+        elif name == "signal_post":
+            res = hive_signal_post(
+                conn, args.get("swarm"), args.get("from_agent"), args.get("to_agent"),
+                args.get("kind"), args.get("body"), task_id=args.get("task_id"),
+            )
+        elif name == "signal_resolve":
+            if args.get("signal_id") is None:
+                raise ValueError("signal_id is required")
+            res = hive_signal_resolve(conn, args["signal_id"], resolution=args.get("resolution", ""))
+        elif name == "decision_open":
+            res = hive_decision_open(
+                conn, args.get("swarm"), args.get("title"), args.get("context_md"),
+                options_md=args.get("options_md", ""), recommendation=args.get("recommendation", ""),
+                task_id=args.get("task_id"),
+            )
+        elif name == "report_post":
+            res = hive_report_post(
+                conn, args.get("kind"), args.get("author"), args.get("summary_md"),
+                swarm_ref=args.get("swarm"), metrics=args.get("metrics_json") or "{}",
+            )
+        else:
+            return "unknown hive tool: %s" % name, True
+        return json.dumps(res, indent=2, default=str), False
+    except (ValueError, TypeError, OSError, sqlite3.Error) as ex:
+        return str(ex), True
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def mcp_call_tool(name, arguments):
     """Execute an MCP tool call; return (text, is_error)."""
     args = arguments or {}
+    if name in HIVE_MCP_TOOLS:
+        return _mcp_hive_call(name, args)
     if name == "schema":
         fmt = args.get("format") or "text"
         if fmt not in ("text", "json"):
@@ -2731,6 +4329,10 @@ header { flex:none; display:flex; align-items:center; gap:4px 14px; padding:7px 
 .brand { font-weight:700; font-size:14px; display:flex; align-items:center; gap:6px }
 .brand i { width:7px; height:7px; border-radius:50%; background:var(--work) }
 .brand.off i { background:var(--bad) }
+.tabs { display:flex; gap:3px; background:var(--soft); padding:2px; border-radius:7px }
+.tab { border:0; background:transparent; border-radius:5px; padding:2px 9px; font-size:12px; font-weight:550; color:var(--mut); cursor:pointer; display:flex; align-items:center; gap:5px }
+.tab.on { background:var(--panel); color:var(--fg); box-shadow:0 1px 2px rgba(0,0,0,.06) }
+.tab .bdg { font-size:10px; padding:0 5px; border-radius:99px; background:var(--you); color:#fff; font-weight:650 }
 .counts { display:flex; gap:12px; flex-wrap:wrap }
 .count { display:flex; align-items:baseline; gap:4px; color:var(--mut); font-size:12px; white-space:nowrap }
 .count b { font-size:15px; font-weight:650; font-variant-numeric:tabular-nums }
@@ -2844,10 +4446,50 @@ pre { white-space:pre-wrap; background:var(--soft); padding:8px 10px; border-rad
   border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none; z-index:30; font-size:12px }
 .toast.on { opacity:1 }
 
+/* ---- hive view ---- */
+.hive { flex:1; min-height:0; overflow-y:auto; padding:12px; display:none; gap:12px; grid-template-columns:minmax(0,2fr) minmax(300px,1fr); align-content:start }
+.hive.on { display:grid }
+.board.off { display:none }
+.hcol { display:flex; flex-direction:column; gap:12px; min-width:0 }
+.panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:11px 13px }
+.panel.evo { border-left:3px solid var(--you) }
+.phead { display:flex; align-items:center; gap:8px; margin-bottom:8px; flex-wrap:wrap }
+.phead h3 { margin:0; font-size:12px; font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--mut) }
+.swarm-head { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap }
+.swarm-name { font-size:15px; font-weight:700 }
+.supply { font-family:var(--mono); font-size:11.5px; padding:1px 7px; border-radius:99px; background:var(--worksoft); color:var(--work); font-weight:600 }
+.supply.full { background:var(--badsoft); color:var(--bad) }
+.goal { font-size:12.5px; color:var(--mut); margin:4px 0 8px }
+.dgrid { display:flex; flex-direction:column; gap:5px; margin-top:6px }
+.drone { border:1px solid var(--line); border-radius:7px; padding:7px 9px; background:var(--bg); display:flex; flex-direction:column; gap:4px }
+.drone.working { border-left:3px solid var(--work) }
+.drone.blocked { border-left:3px solid var(--bad) }
+.drone.pr_open { border-left:3px solid var(--rev) }
+.drone.done { opacity:.75 }
+.drone.dropped { opacity:.5 }
+.drow { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
+.dtitle { font-weight:600; flex:1; min-width:120px }
+.dsub { font-size:11.5px; color:var(--mut); display:flex; align-items:center; gap:6px }
+.dacts { display:flex; gap:5px; align-items:center; flex-wrap:wrap; margin-top:2px }
+.btn.sm { padding:1px 7px; font-size:11px }
+.btn.ok { border-color:var(--work); color:var(--work) }
+.btn.bad { border-color:var(--bad); color:var(--bad) }
+.sig { border-left:3px solid var(--you); background:var(--yousoft); padding:6px 9px; border-radius:6px; margin-top:6px; font-size:12px }
+.sig.BLOCKED, .sig.ESCALATE { border-left-color:var(--bad); background:var(--badsoft) }
+.dec { border:1px solid var(--line); border-radius:8px; padding:9px 11px; margin-top:8px; background:var(--bg) }
+.dec:first-of-type { margin-top:0 }
+.dec textarea { width:100%; min-height:56px; margin:7px 0; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--fg); font:inherit; resize:vertical }
+.rep { border-bottom:1px solid var(--line); padding:8px 0 }
+.rep:last-child { border-bottom:0; padding-bottom:0 }
+.rephead { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px; font-size:11.5px }
+.rep.unread { border-left:3px solid var(--rev); padding-left:8px }
+.chip.warn { background:var(--yousoft); color:var(--you) }
+
 /* narrow window: stack the columns and let the page scroll */
 @media (max-width:720px) {
   body { overflow:auto; height:auto; display:block }
   .board { display:block !important }
+  .hive.on { display:flex; flex-direction:column }
   .lane { margin-bottom:14px }
   .scroll { overflow:visible }
   #q { width:100px }
@@ -2855,6 +4497,10 @@ pre { white-space:pre-wrap; background:var(--soft); padding:8px 10px; border-rad
 </style></head><body>
 <header>
   <span class="brand" id="live" title="connecting…"><i></i>gj</span>
+  <span class="tabs" id="tabs">
+    <button class="tab on" data-view="efforts">Efforts</button>
+    <button class="tab" data-view="hive" id="hivetab">Hive</button>
+  </span>
   <span class="counts" id="counts"></span>
   <span class="grow"></span>
   <span class="tools">
@@ -2866,6 +4512,7 @@ pre { white-space:pre-wrap; background:var(--soft); padding:8px 10px; border-rad
   </span>
 </header>
 <main class="board" id="board"></main>
+<main class="hive" id="hive"></main>
 <div class="shade" id="shade"></div>
 <aside id="drawer" aria-hidden="true"></aside>
 <div class="toast" id="toast"></div>
@@ -2893,7 +4540,8 @@ function path(e) {
   const i = STAGES.indexOf(e.stage);
   return `<div class="path">${STAGES.map((s, j) => `<span class="${j < i ? 'd' : j === i ? 'c' : ''}">${j < i ? '✓ ' : ''}${STAGE_NAMES[s]}</span>`).join('')}</div>`;
 }
-let data = null, lastOk = 0, openId = null;
+let data = null, hiveData = null, lastOk = 0, openId = null, view = location.hash === '#hive' ? 'hive' : 'efforts', repFilter = 'all';
+const decDrafts = {};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -2962,9 +4610,11 @@ function render() {
   by.shipped.sort((a, b) => b.updated_at - a.updated_at);
   const done = by.shipped.filter(e => e.status === 'done').length;
 
-  $('counts').innerHTML = [['working', by.working.length, 'working'], ['you', by.you.length, 'need you'],
-    ['review', by.review.length, 'in review'], ['idle', by.idle.length, 'quiet'], ['shipped', done, 'shipped']]
-    .map(([k, n, l]) => `<span class="count ${k} ${n ? '' : 'zero'}"><b>${n}</b>${l}</span>`).join('');
+  if (view === 'efforts') {
+    $('counts').innerHTML = [['working', by.working.length, 'working'], ['you', by.you.length, 'need you'],
+      ['review', by.review.length, 'in review'], ['idle', by.idle.length, 'quiet'], ['shipped', done, 'shipped']]
+      .map(([k, n, l]) => `<span class="count ${k} ${n ? '' : 'zero'}"><b>${n}</b>${l}</span>`).join('');
+  }
 
   // empty columns shrink so busy ones get the room
   const cols = LANES.map(([k]) => by[k].length ? 'minmax(0,1fr)' : 'minmax(0,.45fr)');
@@ -2979,10 +4629,173 @@ function render() {
     </div></section>`;
   document.querySelectorAll('.scroll').forEach((s, i) => { s.scrollTop = scrolls[i] || 0; });
 
-  document.title = (by.you.length ? `(${by.you.length}) ` : '') + 'gj' + (by.working.length ? ` · ${by.working.length} working` : '');
+  const hUrg = hiveData ? (hiveData.summary.open_decisions + hiveData.summary.open_signals) : 0;
+  const totUrg = by.you.length + hUrg;
+  document.title = (totUrg ? `(${totUrg}) ` : '') + (view === 'hive' ? 'gj · Hive' : 'gj') + (by.working.length ? ` · ${by.working.length} working` : '');
   $('synced').textContent = data.synced ? ago(data.synced) : 'never';
   $('synced').title = 'GitHub last synced';
   if (openId !== null) drawer();
+  renderHive();
+}
+
+function setView(v) {
+  view = v === 'hive' ? 'hive' : 'efforts';
+  history.replaceState(null, '', view === 'hive' ? '#hive' : '#');
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  $('board').classList.toggle('off', view === 'hive');
+  $('hive').classList.toggle('on', view === 'hive');
+  if (data) render(); else renderHive();
+}
+
+function freshnessChip(ts, label, warnMins) {
+  if (!ts) return `<span class="chip warn">${esc(label)}: never</span>`;
+  const mins = Math.max(0, (Date.now() / 1000 - ts) / 60);
+  const cls = mins > warnMins ? 'warn' : 'ok';
+  return `<span class="chip ${cls}">${esc(label)}: ${ago(ts)} ago</span>`;
+}
+
+function renderHive() {
+  if (!hiveData) return;
+  const sm = hiveData.summary;
+  const alerts = sm.open_decisions + sm.open_signals;
+  $('hivetab').innerHTML = 'Hive' + (alerts ? `<span class="bdg">${alerts}</span>` : '');
+  if (view === 'hive') {
+    $('counts').innerHTML = [
+      ['working', `${sm.total_supply}/${sm.max_supply || 10}`, 'supply'],
+      ['you', sm.open_decisions, 'evolution'],
+      ['you', sm.open_signals, 'signals'],
+      ['review', sm.merge_gate_prs, 'merge gate'],
+      ['idle', sm.unread_reports, 'unread reports'],
+    ].map(([k, n, l]) => `<span class="count ${k} ${(n === 0 || n === '0/10') ? 'zero' : ''}"><b>${esc(n)}</b>${l}</span>`).join('');
+  }
+  if (view !== 'hive') return;
+
+  // Preserve textarea drafts and focus before re-rendering
+  const activeEl = document.activeElement;
+  const focusDec = activeEl && activeEl.dataset && activeEl.dataset.decInput ? activeEl.dataset.decInput : null;
+  const selStart = focusDec ? activeEl.selectionStart : 0;
+  const selEnd = focusDec ? activeEl.selectionEnd : 0;
+  document.querySelectorAll('[data-dec-input]').forEach(el => { decDrafts[el.dataset.decInput] = el.value; });
+
+  const q = $('q').value.trim().toLowerCase();
+  const h = $('hive');
+  const scrollTop = h.scrollTop;
+
+  const evoHtml = hiveData.open_decisions.length ? `<section class="panel evo">
+    <div class="phead"><h3>Evolution Chamber · Design Discourse</h3><span class="chip warn">${hiveData.open_decisions.length} open</span></div>
+    ${hiveData.open_decisions.map(d => `<div class="dec">
+      <div class="drow"><span class="dtitle">#${d.id} ${esc(d.title)}</span><span class="chip">${esc(d.swarm_name)}</span><span class="chip warn">${esc(d.status)}</span><span class="age">${ago(d.created_at)}</span></div>
+      <div class="md" style="margin-top:6px">${md(d.context_md)}</div>
+      ${d.options_md ? `<div class="md" style="margin-top:6px"><h3>Options</h3>${md(d.options_md)}</div>` : ''}
+      ${d.recommendation ? `<div class="txt" style="margin-top:6px"><b>Recommendation:</b> ${esc(d.recommendation)}</div>` : ''}
+      ${d.overmind_reply ? `<div class="txt" style="margin-top:6px;color:var(--rev)"><b>Overmind:</b> ${esc(d.overmind_reply)}</div>` : ''}
+      <textarea data-dec-input="${d.id}" placeholder="Overmind feedback, conditions, or direction…">${esc(decDrafts[d.id] ?? '')}</textarea>
+      <div class="dacts">
+        <button class="btn sm ok" data-dec-act="approved" data-id="${d.id}">Approve</button>
+        <button class="btn sm" data-dec-act="discussing" data-id="${d.id}">Discuss</button>
+        <button class="btn sm" data-dec-act="revised" data-id="${d.id}">Revise</button>
+        <button class="btn sm bad" data-dec-act="rejected" data-id="${d.id}">Reject</button>
+      </div>
+    </div>`).join('')}
+  </section>` : '';
+
+  const swarms = hiveData.swarms.filter(s => !q || JSON.stringify(s).toLowerCase().includes(q));
+  const swarmsHtml = swarms.length ? swarms.map(s => {
+    const full = s.active_supply >= s.max_supply;
+    const ol = s.overlord_live || {};
+    const drones = s.tasks.map(t => {
+      const lv = t.live || {};
+      const cls = lv.state === 'working' ? 'working' : t.status;
+      const doing = lv.state === 'working' ? (lv.doing || 'Working…') : (t.blocker || t.result_summary || '');
+      return `<div class="drone ${esc(cls)}">
+        <div class="drow">
+          <i class="ag ${esc(t.harness)}" title="${esc(t.harness || 'unassigned')}"></i>
+          <span class="dtitle">#${t.id} ${esc(t.title)}</span>
+          <span class="chip">${esc(t.harness || 'any')}${t.assignee ? ' · ' + esc(t.assignee) : ''}</span>
+          <span class="chip ${t.status === 'blocked' ? 'bad' : t.status === 'done' ? 'ok' : t.status === 'pr_open' ? 'merged' : ''}">${esc(t.status)}</span>
+          <span class="age">${ago(t.updated_at)}</span>
+        </div>
+        ${doing ? `<div class="dsub">${lv.state === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>${esc(doing)}</span></div>` : ''}
+        <div class="dacts">
+          ${t.branch ? `<span class="where">${esc(t.branch)}</span>` : ''}
+          ${(t.prs || []).map(prChip).join('')}
+          ${t.log_path ? `<button class="btn sm" data-hive-act="log" data-id="${t.id}">Log</button>` : ''}
+          ${t.resume ? `<button class="btn sm" data-hive-act="copy" data-v="${esc(t.resume)}">Copy resume</button>` : ''}
+          ${t.status === 'proposed' ? `<button class="btn sm ok" data-hive-act="promote" data-id="${t.id}">Queue</button>` : ''}
+          ${lv.pid_alive ? `<button class="btn sm bad" data-hive-act="kill" data-id="${t.id}">Kill</button>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    const sigs = s.open_signals.map(sig => `<div class="sig ${esc(sig.kind)}">
+      <div class="drow"><b>[${esc(sig.kind)}]</b><span>${esc(sig.from_agent)} → ${esc(sig.to_agent)}</span><span class="age">${ago(sig.created_at)}</span>
+      <button class="btn sm" style="margin-left:auto" data-hive-act="resolve" data-id="${sig.id}">Resolve</button></div>
+      <div style="margin-top:3px">${esc(sig.body)}</div>
+    </div>`).join('');
+    return `<section class="panel">
+      <div class="swarm-head">
+        <i class="ag gemini" title="Overlord (Neon)"></i>
+        <span class="swarm-name">${esc(s.name)}</span>
+        <span class="supply ${full ? 'full' : ''}">${s.active_supply}/${s.max_supply} supply</span>
+        <span class="chip">${esc(s.status)}</span>
+        ${freshnessChip(s.last_report_at, '1h report', 70)}
+        ${freshnessChip(s.last_meta_at, '2h meta', 130)}
+        ${s.overlord_resume ? `<button class="btn sm" style="margin-left:auto" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">Overlord link</button>` : ''}
+      </div>
+      ${s.goal ? `<div class="goal">${esc(s.goal)}</div>` : ''}
+      ${ol.doing ? `<div class="dsub" style="margin-bottom:6px">${ol.state === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>Overlord: ${esc(ol.doing)}</span></div>` : ''}
+      ${sigs}
+      <div class="dgrid">${drones || '<div class="hint">Spawning Pool empty</div>'}</div>
+    </section>`;
+  }).join('') : `<section class="panel"><div class="hint">No Swarms yet. Start an Overlord session and call <code>swarm_create</code> via <code>gj</code> MCP.</div></section>`;
+
+  const reps = hiveData.reports.filter(r => repFilter === 'all' || r.kind === repFilter)
+    .filter(r => !q || (r.summary_md + ' ' + r.author + ' ' + r.swarm_name + ' ' + r.kind).toLowerCase().includes(q));
+  const repsHtml = `<section class="panel">
+    <div class="phead"><h3>Reports</h3>
+      <span style="display:flex;gap:4px;margin-left:auto">
+        ${[['all','All'],['hourly','1h'],['meta_2h','2h'],['queen_patrol','Queen'],['daily_sweep','Defiler']].map(
+          ([k, l]) => `<button class="btn sm ${repFilter === k ? 'ok' : ''}" data-rep-filter="${k}">${l}</button>`
+        ).join('')}
+      </span>
+    </div>
+    ${reps.length ? reps.map(r => `<div class="rep ${r.acknowledged_at ? '' : 'unread'}">
+      <div class="rephead">
+        <span class="chip ${r.kind === 'meta_2h' ? 'merged' : r.kind === 'queen_patrol' ? 'warn' : ''}">${esc(r.kind)}</span>
+        <b>${esc(r.author)}</b>${r.swarm_name ? `<span class="chip">${esc(r.swarm_name)}</span>` : ''}
+        <span class="age">${ago(r.created_at)}</span>
+        ${r.acknowledged_at ? '' : `<button class="btn sm" style="margin-left:auto" data-hive-act="ack" data-id="${r.id}">Ack</button>`}
+      </div>
+      <div class="md">${md(r.summary_md)}</div>
+    </div>`).join('') : '<div class="hint">No reports yet</div>'}
+  </section>`;
+
+  const ciHtml = hiveData.ci_failures.length ? `<section class="panel">
+    <div class="phead"><h3>Queen Telemetry · Recurring CI Failures</h3></div>
+    ${hiveData.ci_failures.map(c => `<div class="row" style="cursor:default"><span class="t">${esc(c.check_name)}</span>
+      <span class="chip bad">${c.failures}× (${c.efforts} efforts)</span><span class="age">${ago(c.latest)}</span></div>`).join('')}
+  </section>` : '';
+
+  h.innerHTML = `<div class="hcol">${evoHtml}${swarmsHtml}</div><div class="hcol">${repsHtml}${ciHtml}</div>`;
+  h.scrollTop = scrollTop;
+  if (focusDec) {
+    const el = h.querySelector(`[data-dec-input="${focusDec}"]`);
+    if (el) { el.focus(); el.setSelectionRange(selStart, selEnd); }
+  }
+}
+
+async function openDroneLog(id) {
+  openId = null; sumKind = null;
+  $('drawer').innerHTML = `<div class="dhead"><span class="title">Drone task #${id} log</span><button class="x" data-act="close">×</button></div>
+    <div class="dbody"><div class="wait"><span class="pulse"></span>Loading log…</div></div>`;
+  $('drawer').classList.add('on'); $('shade').classList.add('on'); $('drawer').setAttribute('aria-hidden', 'false');
+  try {
+    const r = await (await fetch('/api/drone/log?id=' + id, {cache: 'no-store'})).json();
+    $('drawer').innerHTML = `<div class="dhead"><span class="title">Task #${id} · ${esc(r.title || '')}</span><button class="x" data-act="close">×</button></div>
+      <div class="dbody"><h4>${esc(r.log_path || '')}</h4><pre style="max-height:none">${esc(r.log || '(empty)')}</pre></div>`;
+  } catch (e) {
+    $('drawer').innerHTML = `<div class="dhead"><span class="title">Task #${id}</span><button class="x" data-act="close">×</button></div>
+      <div class="dbody"><div class="txt why">${esc(e.message)}</div></div>`;
+  }
 }
 
 function drawer() {
@@ -3066,9 +4879,15 @@ function tick() {
 }
 async function refresh() {
   try {
-    const r = await fetch('/api/board', {cache: 'no-store'});
-    if (!r.ok) throw new Error(r.status);
-    data = await r.json(); lastOk = Date.now(); render();
+    const [rb, rh] = await Promise.all([
+      fetch('/api/board', {cache: 'no-store'}),
+      fetch('/api/hive', {cache: 'no-store'}),
+    ]);
+    if (!rb.ok) throw new Error(rb.status);
+    data = await rb.json();
+    if (rh.ok) hiveData = await rh.json();
+    lastOk = Date.now();
+    render();
   } catch (e) {}
   tick();
 }
@@ -3079,6 +4898,33 @@ async function post(path, body) {
 }
 
 document.addEventListener('click', async ev => {
+  const tb = ev.target.closest('[data-view]');
+  if (tb) return setView(tb.dataset.view);
+  const rf = ev.target.closest('[data-rep-filter]');
+  if (rf) { repFilter = rf.dataset.repFilter; return renderHive(); }
+  const da = ev.target.closest('[data-dec-act]');
+  if (da) {
+    const id = +da.dataset.id, status = da.dataset.decAct;
+    const inp = document.querySelector(`[data-dec-input="${id}"]`);
+    const reply = inp ? inp.value : '';
+    try { await post('/api/decision', {id, status, reply}); delete decDrafts[id]; toast(`Decision #${id} → ${status}`); refresh(); }
+    catch (err) { toast(err.message); }
+    return;
+  }
+  const ha = ev.target.closest('[data-hive-act]');
+  if (ha) {
+    const act = ha.dataset.hiveAct, id = +ha.dataset.id;
+    try {
+      if (act === 'copy') { await navigator.clipboard.writeText(ha.dataset.v); toast('Copied'); return; }
+      if (act === 'log') return openDroneLog(id);
+      if (act === 'ack') await post('/api/report/ack', {id});
+      if (act === 'promote') await post('/api/task/promote', {id});
+      if (act === 'resolve') { const r = prompt('Resolution note (optional)', ''); if (r === null) return; await post('/api/signal/resolve', {id, resolution: r}); }
+      if (act === 'kill') { if (!confirm(`Kill Drone task #${id}?`)) return; await post('/api/drone/kill', {id, reason: 'killed from Hive UI'}); }
+      toast('Saved'); refresh();
+    } catch (err) { toast(err.message); }
+    return;
+  }
   const sb = ev.target.closest('[data-sum]');
   if (sb) return summary(sb.dataset.sum, !!sb.dataset.run);
   const btn = ev.target.closest('[data-act]');
@@ -3117,6 +4963,7 @@ document.addEventListener('keydown', e => {
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 setInterval(tick, 1000);
+setView(view);
 refresh();
 </script>
 </body></html>
@@ -3148,6 +4995,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, json.dumps(dict(row or {}, model=SUMMARY_MODEL)))
         elif u.path == "/api/efforts":
             self.send(200, json.dumps(load(conn, "closed" in q), default=str))
+        elif u.path == "/api/hive":
+            sw = (q.get("swarm") or [""])[0] or None
+            try:
+                self.send(200, json.dumps(hive_status_data(conn, swarm_ref=sw), default=str))
+            except ValueError as ex:
+                self.send(404, json.dumps({"error": str(ex)}))
+        elif u.path == "/api/drone/log":
+            tid = (q.get("id") or [""])[0]
+            if not tid.isdigit() or not hive_tables_exist(conn):
+                return self.send(404, '{"error":"task not found"}')
+            row = conn.execute("SELECT id, title, log_path FROM tasks WHERE id = ?", (int(tid),)).fetchone()
+            if not row:
+                return self.send(404, '{"error":"task not found"}')
+            self.send(200, json.dumps({"id": row["id"], "title": row["title"], "log_path": row["log_path"],
+                                       "log": tail_drone_log(row["log_path"], 65536)}))
         else:
             self.send(404, '{"error":"not found"}')
 
@@ -3168,6 +5030,22 @@ class Handler(BaseHTTPRequestHandler):
                 except RuntimeError as ex:
                     return self.send(502, json.dumps({"error": str(ex)}))
                 return self.send(200, json.dumps(dict(row, model=SUMMARY_MODEL)))
+            if self.path == "/api/decision":
+                row = hive_decision_reply(conn, int(body["id"]), str(body.get("status", "")),
+                                          reply=str(body.get("reply", "")))
+                return self.send(200, json.dumps(row, default=str))
+            if self.path == "/api/signal/resolve":
+                row = hive_signal_resolve(conn, int(body["id"]), resolution=str(body.get("resolution", "")))
+                return self.send(200, json.dumps(row, default=str))
+            if self.path == "/api/report/ack":
+                row = hive_report_ack(conn, int(body["id"]))
+                return self.send(200, json.dumps(row, default=str))
+            if self.path == "/api/task/promote":
+                row = hive_task_update(conn, int(body["id"]), status="queued")
+                return self.send(200, json.dumps(row, default=str))
+            if self.path == "/api/drone/kill":
+                row = hive_kill_drone(conn, int(body["id"]), reason=str(body.get("reason", "killed from dashboard")))
+                return self.send(200, json.dumps(row, default=str))
             eid = int(body["id"])
             if self.path == "/api/status" and body.get("status") in STATUSES:
                 touch(conn, eid, status=body["status"])
@@ -3193,6 +5071,36 @@ def add_pr_checked(conn, eid, url):
     return add_pr(conn, eid, url)
 
 
+def _notify_macos(title, body):
+    if sys.platform != "darwin":
+        return
+    t = json.dumps(clip(title, 80))
+    b = json.dumps(clip(body, 160))
+    run(["osascript", "-e", "display notification %s with title %s" % (b, t)], timeout=5)
+
+
+def hive_notify_once(conn, seen_dec, seen_sig, notify=_notify_macos):
+    """Alert the Overmind only on new open design decisions or escalations (never routine reports)."""
+    if not hive_tables_exist(conn):
+        return 0
+    sent = 0
+    for r in conn.execute(
+            "SELECT d.id, d.title, w.name FROM decisions d JOIN swarms w ON w.id = d.swarm_id "
+            "WHERE d.status = 'open' ORDER BY d.id"):
+        if r["id"] not in seen_dec:
+            seen_dec.add(r["id"])
+            notify("Evolution Chamber · %s" % r["name"], "#%d: %s" % (r["id"], r["title"]))
+            sent += 1
+    for r in conn.execute(
+            "SELECT s.id, s.kind, s.from_agent, s.body, w.name FROM signals s JOIN swarms w ON w.id = s.swarm_id "
+            "WHERE s.resolved_at IS NULL AND (s.to_agent = 'overmind' OR s.kind = 'ESCALATE') ORDER BY s.id"):
+        if r["id"] not in seen_sig:
+            seen_sig.add(r["id"])
+            notify("Hive %s · %s" % (r["kind"], r["name"]), "%s: %s" % (r["from_agent"], r["body"]))
+            sent += 1
+    return sent
+
+
 def cmd_serve(args):
     conn = db()
     if not args.no_sync:
@@ -3207,6 +5115,24 @@ def cmd_serve(args):
                 c.close()
                 time.sleep(args.interval * 60)
         threading.Thread(target=loop, daemon=True).start()
+
+        seen_dec, seen_sig = set(), set()
+        if hive_tables_exist(conn):
+            seen_dec.update(r[0] for r in conn.execute("SELECT id FROM decisions WHERE status = 'open'"))
+            seen_sig.update(r[0] for r in conn.execute(
+                "SELECT id FROM signals WHERE resolved_at IS NULL AND (to_agent = 'overmind' OR kind = 'ESCALATE')"))
+
+        def notify_loop():
+            while True:
+                time.sleep(30)
+                c = db()
+                try:
+                    hive_notify_once(c, seen_dec, seen_sig)
+                except Exception:
+                    pass
+                finally:
+                    c.close()
+        threading.Thread(target=notify_loop, daemon=True).start()
     conn.close()
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     url = "http://127.0.0.1:%d/" % args.port
@@ -3331,6 +5257,21 @@ hand off durable state:
   `--format json|jsonl|table|csv|tsv` (default `json`), and `--path` to print the DB path. Note that
   `gj` CLI commands touch `~/.local/share/gj/gj.db` outside the workspace, so sandboxed shells may
   require escalation.
+
+### Hive multi-agent coordination (Zerg roles)
+
+When operating inside a Swarm (Overlord, Drone/Zergling, Queen, or Defiler), load the matching skill
+(`overlord`, `drone`, `queen`, or `defiler`) and coordinate via `gj` MCP Hive tools (`hive_status`,
+`swarm_create`, `task_create`, `task_update`, `spawn_drone`, `resume_drone`, `kill_drone`,
+`signal_post`, `signal_resolve`, `decision_open`, `report_post`):
+
+- **No acks / no chatter:** task state transitions in `gj.db` replace status messages; post signals
+  only on `BLOCKED`, `DESIGN`, `ESCALATE`, `META_REDIRECT`, or `QUEEN_FIX`.
+- **Spawning pools:** `spawn_drone` launches `codex` or `claude` Drones in isolated worktrees (hard
+  10-supply cap per Swarm) and never spawns `gemini` (Gemini Overlords use Antigravity's native
+  subagents and track them with `task_create`/`task_update`).
+- **Human gates:** open an Evolution Chamber decision (`decision_open` + `gj decision-wait`) for
+  design/schema/API changes; never run `gh pr merge`.
 
 `gj` detects the agent and session on its own. If a `gj` command fails, mention it once and keep working.
 """ + MARK_END + "\n"
@@ -3462,6 +5403,50 @@ def codex_rules(uninstall):
     print("gj: installed codex rule %s" % CODEX_RULES)
 
 
+HIVE_SKILL_AGENTS = ("claude", "codex", "gemini")
+HIVE_SKILLS = ("overlord", "drone", "queen", "defiler")
+
+
+def skills_source_dir():
+    return Path(__file__).resolve().parent / "skills"
+
+
+def install_skills(agent, uninstall, src_dir=None):
+    """Symlink (or remove) gj's Zerg role skills into the agent's global skills directory."""
+    if agent not in HIVE_SKILL_AGENTS or agent not in TARGETS:
+        return
+    src_root = Path(src_dir) if src_dir is not None else skills_source_dir()
+    if not uninstall and not src_root.is_dir():
+        return
+    dest_root = TARGETS[agent].parent / "skills"
+    for name in HIVE_SKILLS:
+        src = (src_root / name).resolve()
+        dst = dest_root / name
+        if uninstall:
+            if dst.is_symlink():
+                try:
+                    target = dst.resolve()
+                except OSError:
+                    target = None
+                if target == src or str(os.readlink(dst)).endswith("/skills/" + name):
+                    dst.unlink()
+                    print("gj: removed skill %s from %s" % (name, dst))
+            continue
+        if not (src / "SKILL.md").is_file():
+            continue
+        dest_root.mkdir(parents=True, exist_ok=True)
+        if dst.is_symlink():
+            if dst.resolve() == src:
+                continue
+            print("gj: %s already links elsewhere; skipping" % dst)
+            continue
+        if dst.exists():
+            print("gj: %s exists and is not managed by gj; skipping" % dst)
+            continue
+        dst.symlink_to(src)
+        print("gj: installed skill %s -> %s" % (name, dst))
+
+
 def cmd_install(args):
     for agent in args.agents or AGENTS:
         if agent not in TARGETS:
@@ -3483,6 +5468,7 @@ def cmd_install(args):
             path.write_text(text)
             print("gj: installed in %s" % path)
         install_mcp(agent, args.uninstall)
+        install_skills(agent, args.uninstall)
         if agent == "codex":
             codex_sandbox(args.uninstall)
             codex_rules(args.uninstall)
@@ -3629,6 +5615,60 @@ def main(argv=None):
     p.add_argument("--interval", type=int, default=120, help=argparse.SUPPRESS)
     p.add_argument("--id", type=int)
     p.set_defaults(fn=cmd_merge_wait)
+
+    p = sub.add_parser("hive", help="show Hive Swarms, supply, Drones, open signals, and decisions")
+    p.add_argument("swarm", nargs="?", help="filter to one Swarm name or id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_hive)
+
+    p = sub.add_parser("spawn", help="hatch a codex or claude Drone in a dedicated worktree")
+    p.add_argument("--swarm", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--spec", required=True, help="assignment brief, or '-' to read stdin")
+    p.add_argument("--harness", required=True, choices=HIVE_SPAWN_HARNESSES)
+    p.add_argument("--assignee")
+    p.add_argument("--model")
+    p.add_argument("--branch")
+    p.add_argument("--worktree")
+    p.add_argument("--repo-root")
+    p.add_argument("--base-ref")
+    p.add_argument("--task-id", type=int)
+    p.set_defaults(fn=cmd_spawn)
+
+    p = sub.add_parser("resume-drone", help="send a follow-up prompt to a finished codex/claude Drone")
+    p.add_argument("task_id", type=int)
+    p.add_argument("prompt", help="follow-up prompt, or '-' for stdin")
+    p.add_argument("--model")
+    p.set_defaults(fn=cmd_resume_drone)
+
+    p = sub.add_parser("kill-drone", help="terminate a running codex/claude Drone process group")
+    p.add_argument("task_id", type=int)
+    p.add_argument("--reason")
+    p.set_defaults(fn=cmd_kill_drone)
+
+    p = sub.add_parser("decide", help="Overmind reply to an Evolution Chamber design decision")
+    p.add_argument("decision_id", type=int)
+    p.add_argument("status", choices=HIVE_DECISION_STATUSES)
+    p.add_argument("--reply", default="")
+    p.set_defaults(fn=cmd_decide)
+
+    p = sub.add_parser("decision-wait", help="wait for Overmind reply on an Evolution Chamber decision")
+    p.add_argument("decision_id", type=int)
+    p.add_argument("--timeout", type=int, default=24 * 60, help="minutes (default 24h)")
+    p.add_argument("--interval", type=int, default=5, help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_decision_wait)
+
+    p = sub.add_parser("swarm-wait", help="wait for Drone completion, signal, or decision reply in a Swarm")
+    p.add_argument("swarm", help="Swarm name or id")
+    p.add_argument("--since", type=float, help="unix timestamp watermark (default: now)")
+    p.add_argument("--timeout", type=int, default=120, help="minutes (default 120)")
+    p.add_argument("--interval", type=int, default=5, help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_swarm_wait)
+
+    p = sub.add_parser("_supervise", help=argparse.SUPPRESS)
+    p.add_argument("task_id", type=int)
+    p.add_argument("--daemonize", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_supervise)
 
     p = sub.add_parser("summary", help="Claude's daily (once a day) or weekly summary")
     p.add_argument("kind", choices=sorted(SUMMARY_PROMPTS))

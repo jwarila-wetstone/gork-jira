@@ -1483,18 +1483,19 @@ class Mcp(unittest.TestCase):
         self.assertEqual(gj.mcp_handle({"jsonrpc": "2.0", "id": 0, "method": "ping"}),
                          {"jsonrpc": "2.0", "id": 0, "result": {}})
 
-        # tools/list exposes schema, query, sql with flat schemas (no oneOf or untyped arrays)
+        # tools/list exposes SQL + Hive tools with flat schemas (no oneOf or untyped arrays)
         tl = gj.mcp_handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         tools = {t["name"]: t for t in tl["result"]["tools"]}
-        self.assertEqual(set(tools), {"schema", "query", "sql"})
+        self.assertEqual(set(tools), {"schema", "query", "sql"} | gj.HIVE_MCP_TOOLS)
         self.assertTrue(tools["schema"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools["query"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["hive_status"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["sql"]["annotations"]["readOnlyHint"])
         for t in tools.values():
             raw = json.dumps(t["inputSchema"])
             self.assertNotIn("oneOf", raw)
             for prop in t["inputSchema"]["properties"].values():
-                self.assertIn(prop["type"], ("string", "boolean"))
+                self.assertIn(prop["type"], ("string", "boolean", "integer"))
 
         # error codes
         self.assertEqual(gj.mcp_handle({"jsonrpc": "2.0", "id": 4, "method": "no/such"})["error"]["code"], -32601)
@@ -1714,12 +1715,371 @@ class Mcp(unittest.TestCase):
         resps = [json.loads(line) for line in p.stdout.splitlines()]
         self.assertEqual([r["id"] for r in resps], [1, 2, 3, 4, 5, 6])
         self.assertEqual(resps[0]["result"]["protocolVersion"], "2025-03-26")
-        self.assertEqual(len(resps[1]["result"]["tools"]), 3)
+        self.assertEqual(len(resps[1]["result"]["tools"]), 3 + len(gj.HIVE_MCP_TOOLS))
         self.assertFalse(resps[2]["result"]["isError"])
         self.assertEqual(json.loads(resps[3]["result"]["content"][0]["text"]), [{"k": "a", "v": "hello"}])
         self.assertIn("-- table mem (1 row)", resps[4]["result"]["content"][0]["text"])
         self.assertTrue(resps[5]["result"]["isError"])
         self.assertIn("core gj tables", resps[5]["result"]["content"][0]["text"])
+
+
+class Hive(unittest.TestCase):
+    def setUp(self):
+        self.prev_db = gj.DB_PATH
+        self.tmp = Path(tempfile.mkdtemp())
+        gj.DB_PATH = self.tmp / "hive.db"
+        self.repo = self.tmp / "demo-repo"
+        self.repo.mkdir()
+        self._git(self.repo, "init", "-b", "master")
+        self._git(self.repo, "config", "user.email", "test@example.com")
+        self._git(self.repo, "config", "user.name", "Test")
+        (self.repo / "README.md").write_text("hello\n")
+        self._git(self.repo, "add", "README.md")
+        self._git(self.repo, "commit", "-m", "init")
+
+    def tearDown(self):
+        gj.DB_PATH = self.prev_db
+
+    def _git(self, cwd, *args):
+        import subprocess
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True)
+        return r.stdout.strip()
+
+    def _write_fake_bin(self, name, body):
+        p = self.tmp / name
+        p.write_text("#!/usr/bin/env python3\n" + body)
+        p.chmod(0o755)
+        return str(p)
+
+    def test_swarm_supply_cap_no_acks_and_no_gemini_spawn(self):
+        conn = gj.db()
+        try:
+            with self.assertRaises(ValueError):
+                gj.hive_swarm_create(conn, "too-big", max_supply=11)
+            sw = gj.hive_swarm_create(conn, "brood1", goal="ship hive", repo_root=str(self.repo), max_supply=2)
+            self.assertEqual(sw["max_supply"], 2)
+
+            # Gemini task tracked via task_create counts against supply cap
+            t1 = gj.hive_task_create(conn, "brood1", "research", harness="gemini", status="in_progress",
+                                     assignee="zergling-1")
+            t2 = gj.hive_task_create(conn, "brood1", "build", harness="codex", status="claimed", assignee="drone-1")
+            self.assertEqual(gj.active_supply(conn, sw["id"]), 2)
+            with self.assertRaises(ValueError) as ctx:
+                gj.hive_task_create(conn, "brood1", "overflow", harness="claude", status="in_progress")
+            self.assertIn("supply cap", str(ctx.exception))
+
+            # Finishing one frees supply
+            gj.hive_task_update(conn, t1["id"], status="done", result_summary="found root cause")
+            self.assertEqual(gj.active_supply(conn, sw["id"]), 1)
+
+            # gj strictly refuses spawning gemini
+            with self.assertRaises(ValueError) as gctx:
+                gj.hive_spawn_drone(conn, "brood1", "no-gem", "do work", "gemini")
+            self.assertIn("does not spawn gemini", str(gctx.exception))
+
+            # No acks allowed on signal bus
+            with self.assertRaises(ValueError):
+                gj.hive_signal_post(conn, "brood1", "drone-1", "overlord", "ACK", "got it")
+            sig = gj.hive_signal_post(conn, "brood1", "drone-1", "overlord", "BLOCKED", "missing fixture",
+                                      task_id=t2["id"])
+            res = gj.hive_signal_resolve(conn, sig["id"], "added fixture")
+            self.assertIsNotNone(res["resolved_at"])
+
+            # Reports update swarm timestamps
+            gj.hive_report_post(conn, "hourly", "overlord:brood1", "## Status\n- good", swarm_ref="brood1")
+            gj.hive_report_post(conn, "meta_2h", "overlord:brood1", "## Meta\n- on track", swarm_ref="brood1")
+            refreshed = gj.hive_get_swarm(conn, "brood1")
+            self.assertGreater(refreshed["last_report_at"], 0)
+            self.assertGreater(refreshed["last_meta_at"], 0)
+        finally:
+            conn.close()
+
+    def test_worktree_refuses_primary_checkout(self):
+        with self.assertRaises(ValueError) as ctx:
+            gj.ensure_worktree(str(self.repo), "bad", worktree=str(self.repo))
+        self.assertIn("primary checkout", str(ctx.exception))
+        wt, br = gj.ensure_worktree(str(self.repo), "slice-a")
+        self.assertNotEqual(os.path.realpath(wt), os.path.realpath(str(self.repo)))
+        self.assertEqual(br, "hive/slice-a")
+        self.assertTrue(Path(wt).is_dir())
+
+    def test_spawn_resume_fail_and_kill_drones(self):
+        fake_codex = self._write_fake_bin("fake_codex", """
+import json, os, sys
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+assert "ANTIGRAVITY_CONVERSATION_ID" not in os.environ, "leaked antigravity env"
+assert "CLAUDECODE" not in os.environ, "leaked claudecode env"
+assert os.environ.get("GJ_TASK_ID"), "missing GJ_TASK_ID"
+assert not (("-s" in args or "--sandbox" in args) and "--approve-for-me" in args), "conflicting codex flags"
+is_resume = "resume" in args
+if "FAIL_NOW" in prompt:
+    print(json.dumps({"type": "thread.started", "thread_id": "codex-fail-1"}), flush=True)
+    print("fatal: simulated failure", flush=True)
+    sys.exit(2)
+if "SLEEP_NOW" in prompt:
+    import time
+    print(json.dumps({"type": "thread.started", "thread_id": "codex-sleep-1"}), flush=True)
+    time.sleep(30)
+    sys.exit(0)
+sid = "codex-sess-1" if not is_resume else args[args.index("-o") + 2]
+out_path = args[args.index("-o") + 1]
+print(json.dumps({"type": "thread.started", "thread_id": sid}), flush=True)
+msg = ("resumed ok: " + prompt.strip()) if is_resume else "codex built slice"
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": msg}}), flush=True)
+open(out_path, "w").write(msg)
+""")
+        fake_claude = self._write_fake_bin("fake_claude", """
+import json, os, sys
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+assert "CLAUDECODE" not in os.environ
+assert "--disallowedTools" in args
+dis = args[args.index("--disallowedTools") + 1]
+assert "gh pr merge" in dis
+sid = args[args.index("--session-id") + 1] if "--session-id" in args else args[args.index("--resume") + 1]
+print(json.dumps({"type": "result", "session_id": sid, "result": "claude finished: " + sid[:8]}), flush=True)
+""")
+        prev_env = {k: os.environ.get(k) for k in ("GJ_CODEX_BIN", "GJ_CLAUDE_BIN",
+                                                   "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE")}
+        os.environ["GJ_CODEX_BIN"] = fake_codex
+        os.environ["GJ_CLAUDE_BIN"] = fake_claude
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "parent-overlord-conv"
+        os.environ["CLAUDECODE"] = "1"
+        conn = gj.db()
+        try:
+            gj.hive_swarm_create(conn, "alpha", goal="dogfood", repo_root=str(self.repo), max_supply=5)
+
+            # 1. Spawn codex Drone -> completes cleanly, captures thread_id & summary
+            t_cx = gj.hive_spawn_drone(conn, "alpha", "codex slice", "implement X", "codex", assignee="cx1")
+            self.assertEqual(t_cx["harness"], "codex")
+            self._wait_task_done(conn, t_cx["id"])
+            row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (t_cx["id"],)).fetchone())
+            self.assertEqual(row["status"], "done")
+            self.assertEqual(row["session_id"], "codex-sess-1")
+            self.assertEqual(row["exit_code"], 0)
+            self.assertIn("codex built slice", row["result_summary"])
+
+            # 2. Resume codex Drone -> sends follow-up to same session and updates result_summary
+            gj.hive_resume_drone(conn, t_cx["id"], "add edge case test")
+            self._wait_task_done(conn, t_cx["id"])
+            row2 = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (t_cx["id"],)).fetchone())
+            self.assertEqual(row2["status"], "done")
+            self.assertEqual(row2["session_id"], "codex-sess-1")
+            self.assertIn("resumed ok: add edge case test", row2["result_summary"])
+
+            # 3. Spawn claude Drone -> pre-assigned UUID, merge disallowed, env stripped
+            t_cl = gj.hive_spawn_drone(conn, "alpha", "claude slice", "review Y", "claude", assignee="cl1")
+            self.assertTrue(len(t_cl["session_id"]) > 10)
+            self._wait_task_done(conn, t_cl["id"])
+            row_cl = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (t_cl["id"],)).fetchone())
+            self.assertEqual(row_cl["status"], "done")
+            self.assertIn("claude finished", row_cl["result_summary"])
+
+            # 4. Failing Drone -> marked blocked + posts BLOCKED signal to overlord
+            t_bad = gj.hive_spawn_drone(conn, "alpha", "bad slice", "FAIL_NOW", "codex", assignee="bad1")
+            self._wait_task_done(conn, t_bad["id"])
+            row_bad = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (t_bad["id"],)).fetchone())
+            self.assertEqual(row_bad["status"], "blocked")
+            self.assertEqual(row_bad["exit_code"], 2)
+            sig = conn.execute("SELECT * FROM signals WHERE task_id = ? AND kind = 'BLOCKED'",
+                               (t_bad["id"],)).fetchone()
+            self.assertIsNotNone(sig)
+
+            # 5. Running Drone -> killed cleanly via hive_kill_drone
+            t_slp = gj.hive_spawn_drone(conn, "alpha", "sleep slice", "SLEEP_NOW", "codex", assignee="slp1")
+            time.sleep(0.4)
+            killed = gj.hive_kill_drone(conn, t_slp["id"], reason="spinning")
+            self.assertEqual(killed["status"], "dropped")
+            self.assertIsNone(killed["pid"])
+            self.assertFalse(gj.pid_alive(t_slp["pid"]))
+        finally:
+            conn.close()
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def _wait_task_done(self, conn, task_id, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r = conn.execute("SELECT status, pid FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if r and r["status"] not in ("claimed", "in_progress") and not r["pid"]:
+                return
+            time.sleep(0.05)
+        self.fail("task #%d did not finish within %.1fs" % (task_id, timeout))
+
+    def test_decision_wait_swarm_wait_and_notifications(self):
+        import contextlib
+        import io
+        import threading
+
+        conn = gj.db()
+        gj.hive_swarm_create(conn, "beta", goal="test waits", repo_root=str(self.repo))
+        dec = gj.hive_decision_open(conn, "beta", "Use WAL", "Need concurrency",
+                                    options_md="- A\n- B", recommendation="A")
+        # Interrupt-only notifications: fires for open decision & overmind signal, NOT routine hourly report
+        gj.hive_report_post(conn, "hourly", "overlord:beta", "routine green", swarm_ref="beta")
+        gj.hive_signal_post(conn, "beta", "drone-1", "overlord", "BLOCKED", "overlord handles this")
+        gj.hive_signal_post(conn, "beta", "overlord:beta", "overmind", "ESCALATE", "need human call")
+        sent = []
+        seen_d, seen_s = set(), set()
+        n = gj.hive_notify_once(conn, seen_d, seen_s, notify=lambda t, b: sent.append((t, b)))
+        self.assertEqual(n, 2)
+        self.assertEqual(gj.hive_notify_once(conn, seen_d, seen_s, notify=lambda t, b: sent.append((t, b))), 0)
+        conn.close()
+
+        # decision-wait wakes immediately when Overmind replies
+        def reply_soon():
+            time.sleep(0.15)
+            c = gj.db()
+            gj.hive_decision_reply(c, dec["id"], "approved", reply="Ship option A")
+            c.close()
+
+        th = threading.Thread(target=reply_soon)
+        th.start()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gj.cmd_decision_wait(type("A", (), {"decision_id": dec["id"], "timeout": 1, "interval": 0.05})())
+        th.join()
+        self.assertIn("approved", out.getvalue())
+        self.assertIn("Ship option A", out.getvalue())
+
+        # swarm-wait wakes on new signal
+        mark = time.time()
+        def post_sig_soon():
+            time.sleep(0.15)
+            c = gj.db()
+            gj.hive_signal_post(c, "beta", "drone-2", "overlord", "DESIGN", "new API shape")
+            c.close()
+
+        th2 = threading.Thread(target=post_sig_soon)
+        th2.start()
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            gj.cmd_swarm_wait(type("A", (), {"swarm": "beta", "since": mark, "timeout": 1, "interval": 0.05})())
+        th2.join()
+        self.assertIn("DESIGN", out2.getvalue())
+        self.assertIn("new API shape", out2.getvalue())
+
+    def test_hive_http_endpoints_and_mcp_tools(self):
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+
+        call = lambda name, arguments=None: gj.mcp_handle(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": name, "arguments": arguments or {}}})["result"]
+
+        self.assertFalse(call("swarm_create", {"name": "gamma", "goal": "ui test", "repo_root": str(self.repo)})["isError"])
+        t = json.loads(call("task_create", {"swarm": "gamma", "title": "sweep dead code",
+                                            "status": "proposed"})["content"][0]["text"])
+        d = json.loads(call("decision_open", {"swarm": "gamma", "title": "Schema v2",
+                                              "context_md": "Add column"})["content"][0]["text"])
+        s = json.loads(call("signal_post", {"swarm": "gamma", "from_agent": "d1", "to_agent": "overlord",
+                                            "kind": "BLOCKED", "body": "stuck"})["content"][0]["text"])
+        rep = json.loads(call("report_post", {"kind": "hourly", "author": "overlord:gamma",
+                                              "swarm": "gamma", "summary_md": "all good"})["content"][0]["text"])
+        # gemini spawn rejected via MCP
+        bad = call("spawn_drone", {"swarm": "gamma", "title": "x", "spec": "y", "harness": "gemini"})
+        self.assertTrue(bad["isError"])
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def get_json(path):
+                with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path)) as r:
+                    return json.loads(r.read().decode())
+
+            def post_json(path, payload):
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d%s" % (port, path),
+                    data=json.dumps(payload).encode(),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req) as r:
+                    return json.loads(r.read().decode())
+
+            h = get_json("/api/hive")
+            self.assertEqual(h["summary"]["open_decisions"], 1)
+            self.assertEqual(h["summary"]["open_signals"], 1)
+            self.assertEqual(h["summary"]["unread_reports"], 1)
+
+            post_json("/api/decision", {"id": d["id"], "status": "approved", "reply": "LGTM"})
+            post_json("/api/signal/resolve", {"id": s["id"], "resolution": "fixed"})
+            post_json("/api/report/ack", {"id": rep["id"]})
+            post_json("/api/task/promote", {"id": t["id"]})
+
+            h2 = get_json("/api/hive")
+            self.assertEqual(h2["summary"]["open_decisions"], 0)
+            self.assertEqual(h2["summary"]["open_signals"], 0)
+            self.assertEqual(h2["summary"]["unread_reports"], 0)
+            self.assertEqual(h2["swarms"][0]["tasks"][0]["status"], "queued")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
+        brain = self.tmp / "ag" / "brain"
+        c1 = brain / "conv-alpha" / ".system_generated/logs"
+        c2 = brain / "conv-beta" / ".system_generated/logs"
+        c1.mkdir(parents=True)
+        c2.mkdir(parents=True)
+        (c1 / "transcript.jsonl").write_text(json.dumps({"type": "USER_INPUT", "content": "cwd /tmp/wt-alpha"}) + "\n")
+        time.sleep(0.02)
+        (c2 / "transcript.jsonl").write_text(json.dumps({"type": "USER_INPUT", "content": "cwd /tmp/wt-beta"}) + "\n")
+        prev_ag = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+        prev_cid = os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(self.tmp / "ag")
+        try:
+            self.assertEqual(gj.gemini_session("/tmp/wt-alpha", 0), "conv-alpha")
+            self.assertEqual(gj.gemini_session("/tmp/wt-beta", 0), "conv-beta")
+        finally:
+            if prev_ag is None:
+                os.environ.pop("ANTIGRAVITY_APP_DATA_DIR", None)
+            else:
+                os.environ["ANTIGRAVITY_APP_DATA_DIR"] = prev_ag
+            if prev_cid is not None:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = prev_cid
+
+        done, _ = gj.gemini_turn([{"type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "run_command", "args": {"CommandLine": "gj decision-wait 4"}}
+        ]}])
+        self.assertTrue(done)
+        done2, _ = gj.gemini_turn([{"type": "PLANNER_RESPONSE", "tool_calls": [
+            {"name": "run_command", "args": {"CommandLine": "gj swarm-wait alpha"}}
+        ]}])
+        self.assertTrue(done2)
+
+    def test_install_skills_and_uninstall(self):
+        d = self.tmp / "home"
+        for sub in (".claude", ".codex", ".gemini/config"):
+            (d / sub).mkdir(parents=True)
+        prev_targets = dict(gj.TARGETS)
+        gj.TARGETS.update({
+            "claude": d / ".claude/CLAUDE.md",
+            "codex": d / ".codex/AGENTS.md",
+            "gemini": d / ".gemini/config/GEMINI.md",
+        })
+        try:
+            for agent in ("claude", "codex", "gemini"):
+                gj.install_skills(agent, False)
+                for sk in gj.HIVE_SKILLS:
+                    dst = gj.TARGETS[agent].parent / "skills" / sk
+                    self.assertTrue(dst.is_symlink(), dst)
+                    self.assertTrue((dst / "SKILL.md").is_file())
+                # idempotent second pass
+                gj.install_skills(agent, False)
+                # uninstall cleans up managed symlinks
+                gj.install_skills(agent, True)
+                for sk in gj.HIVE_SKILLS:
+                    dst = gj.TARGETS[agent].parent / "skills" / sk
+                    self.assertFalse(dst.exists() or dst.is_symlink())
+        finally:
+            gj.TARGETS.clear()
+            gj.TARGETS.update(prev_targets)
 
 
 if __name__ == "__main__":
