@@ -2357,32 +2357,27 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
   if (reopenedVal !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(reopenedVal));
 
   // Out-of-order refreshes discard stale responses, while overlapping in-order refreshes still apply (no starvation)
-  let finishSlow1 = null, finishSlow2 = null;
+  const gate = () => { const fns = []; return { wait: (v) => new Promise(r => fns.push(() => r(v))), flush: () => fns.forEach(f => f()) }; };
+  const slow1 = gate(), slow2 = gate();
   const staleSample = { ...sample, open_decisions: [], summary: { ...sample.summary, open_decisions: 0 } };
   const freshSample = { ...sample, summary: { ...sample.summary, total_supply: 5 } };
-  sandbox.fetch = url => url.includes('board')
-    ? new Promise(r => { finishSlow1 = () => r({ ok: true, status: 200, json: async () => ({ efforts: [] }) }); })
-    : Promise.resolve({ ok: true, status: 200, json: async () => freshSample });
+  sandbox.fetch = url => slow1.wait({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : freshSample });
   const pSlow1 = sandbox.refresh();
-  sandbox.fetch = url => url.includes('board')
-    ? new Promise(r => { finishSlow2 = () => r({ ok: true, status: 200, json: async () => ({ efforts: [] }) }); })
-    : Promise.resolve({ ok: true, status: 200, json: async () => sample });
+  sandbox.fetch = url => slow2.wait({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : sample });
   const pSlow2 = sandbox.refresh();
-  finishSlow1();
+  slow1.flush();
   await pSlow1;
   if (!els.counts.innerHTML.includes('5/10')) throw new Error('overlapping in-order refresh starved: ' + els.counts.innerHTML);
-  finishSlow2();
+  slow2.flush();
   await pSlow2;
 
-  let finishStale = null;
-  sandbox.fetch = url => url.includes('board')
-    ? new Promise(r => { finishStale = () => r({ ok: true, status: 200, json: async () => ({ efforts: [] }) }); })
-    : Promise.resolve({ ok: true, status: 200, json: async () => staleSample });
+  const staleGate = gate();
+  sandbox.fetch = url => staleGate.wait({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : staleSample });
   const pStale = sandbox.refresh();
   sandbox.fetch = origFetch;
   await sandbox.refresh();
   draftEl = { dataset: { decInput: '4' }, value: 'unsent draft', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
-  finishStale();
+  staleGate.flush();
   await pStale;
   sandbox.renderHive();
   const afterStale = els.hive.innerHTML.match(/<textarea[^>]*>([^<]*)/)[1];
@@ -2433,15 +2428,62 @@ const click = (attr, dataset) => hooks.click({ target: { closest: sel => sel ===
     throw new Error('failed newer /api/hive blocked older successful /api/hive');
   }
 
-  // Terminal decision POST removes decision immediately so stale polls cannot re-enable buttons
-  sample.open_decisions = [{ ...savedDec }];
+  // Malformed /api/hive JSON must not discard a newer /api/board response
+  let finishOldBoard = null;
+  sandbox.fetch = url => url.includes('board')
+    ? new Promise(r => { finishOldBoard = () => r({ ok: true, status: 200, json: async () => ({ efforts: [], synced: 100 }) }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => sample });
+  const pOldBoard = sandbox.refresh();
+  sandbox.fetch = url => url.includes('board')
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [], synced: 200 }) })
+    : Promise.resolve({ ok: true, status: 200, json: async () => { throw new SyntaxError('bad hive json'); } });
+  await sandbox.refresh();
+  finishOldBoard();
+  await pOldBoard;
+  if (vm.runInContext('data.synced', sandbox) !== 200) throw new Error('malformed hive allowed old board overwrite');
+
+  // Overlapping stale poll started before approval must not revive decision; swarms[].open_decisions and title update immediately
+  sample.open_decisions = [{ ...savedDec, decided_at: 100 }];
+  sample.swarms[0].open_decisions = [{ ...savedDec, decided_at: 100 }];
   sandbox.fetch = origFetch;
   await sandbox.refresh();
-  sandbox.fetch = (url, opts) => url === '/api/decision'
-    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', overmind_reply: '' }) })
+  let finishPreApprovalPoll = null;
+  const stalePrePoll = JSON.parse(JSON.stringify(sample));
+  sandbox.fetch = url => url.includes('hive')
+    ? new Promise(r => { finishPreApprovalPoll = () => r({ ok: true, status: 200, json: async () => stalePrePoll }); })
+    : Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) });
+  const pPrePoll = sandbox.refresh();
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', overmind_reply: '', decided_at: 101 }) })
     : Promise.reject(new Error('transient refresh error'));
   await sandbox.submitDecision(4, 'approved', null);
   if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('approved decision remained clickable after refresh failure');
+  if (sandbox.HiveHost.getHiveData().swarms[0].open_decisions.length !== 0) throw new Error('swarms[].open_decisions not updated on approval');
+  if (sandbox.document.title.startsWith('(1)')) throw new Error('document.title still shows stale alert count: ' + sandbox.document.title);
+  finishPreApprovalPoll();
+  await pPrePoll;
+  if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('stale pre-approval poll revived approved decision');
+
+  // Delayed approval response older than a reopened decision must not erase the reopened decision's draft
+  let finishDelayedApprove = null;
+  const reopenedSample = { ...sample, open_decisions: [{ ...savedDec, status: 'open', decided_at: 102 }], swarms: [{ ...sample.swarms[0], open_decisions: [{ ...savedDec, status: 'open', decided_at: 102 }] }] };
+  sample.open_decisions = [{ ...savedDec, status: 'open', decided_at: 100 }];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  sandbox.fetch = url => url === '/api/decision'
+    ? new Promise(r => { finishDelayedApprove = () => r({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', decided_at: 101 }) }); })
+    : url.includes('board')
+      ? Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) })
+      : Promise.resolve({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(reopenedSample)) });
+  const pDelayedApprove = sandbox.submitDecision(4, 'approved', null);
+  await sandbox.refresh();
+  draftEl = { dataset: { decInput: '4' }, value: 'note on reopened decision', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  finishDelayedApprove();
+  await pDelayedApprove;
+  await new Promise(r => setImmediate(r));
+  if (draftEl.value !== 'note on reopened decision' || !els.hive.innerHTML.includes('note on reopened decision')) {
+    throw new Error('stale approval erased reopened draft: ' + JSON.stringify(draftEl.value));
+  }
   sample.open_decisions = [savedDec];
   sandbox.fetch = origFetch;
   await sandbox.refresh();
