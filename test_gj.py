@@ -2055,9 +2055,40 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
             self.assertEqual(h2["summary"]["open_signals"], 0)
             self.assertEqual(h2["summary"]["unread_reports"], 0)
             self.assertEqual(h2["swarms"][0]["tasks"][0]["status"], "queued")
+
+            with urllib.request.urlopen("http://127.0.0.1:%d/" % port) as r:
+                html = r.read().decode()
+            for asset in ("hive.css", "hive_icons.js", "hive_topology.js", "hive_panels.js", "hive_inspector.js"):
+                self.assertIn("/static/hive/" + asset, html)
+            with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/hive.css" % port) as r:
+                self.assertIn("text/css", r.headers["Content-Type"])
+                self.assertEqual(r.headers["Cache-Control"], "no-cache")
+                self.assertIn(".hive", r.read().decode())
+            with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/hive_panels.js" % port) as r:
+                self.assertIn("application/javascript", r.headers["Content-Type"])
+                self.assertIn("HiveUI.panels", r.read().decode())
+            for bad_path in ("/static/hive/../gj", "/static/hive/%2e%2e/gj", "/static/hive/missing.js",
+                             "/static/hive/test_gj.py"):
+                with self.assertRaises(urllib.error.HTTPError) as hctx:
+                    urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, bad_path))
+                self.assertEqual(hctx.exception.code, 404)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_load_ui_asset_validation(self):
+        for name, expected_ct in (
+            ("hive.css", "text/css"),
+            ("hive_icons.js", "application/javascript"),
+            ("hive_topology.js", "application/javascript"),
+            ("hive_panels.js", "application/javascript"),
+            ("hive_inspector.js", "application/javascript"),
+        ):
+            body, ctype = gj.load_ui_asset(name)
+            self.assertIsNotNone(body, name)
+            self.assertEqual(ctype, expected_ct)
+        for bad in ("", "..", "../gj", "sub/hive.js", "hive.py", "missing.js", "hive.css\x00.js"):
+            self.assertEqual(gj.load_ui_asset(bad), (None, None), bad)
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"

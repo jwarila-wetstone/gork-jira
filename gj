@@ -5019,55 +5019,19 @@ pre { white-space:pre-wrap; background:var(--soft); padding:8px 10px; border-rad
   border-radius:8px; opacity:0; transition:opacity .2s; pointer-events:none; z-index:30; font-size:12px }
 .toast.on { opacity:1 }
 
-/* ---- hive view ---- */
-.hive { flex:1; min-height:0; overflow-y:auto; padding:12px; display:none; gap:12px; grid-template-columns:minmax(0,2fr) minmax(300px,1fr); align-content:start }
-.hive.on { display:grid }
 .board.off { display:none }
-.hcol { display:flex; flex-direction:column; gap:12px; min-width:0 }
-.panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:11px 13px }
-.panel.evo { border-left:3px solid var(--you) }
-.phead { display:flex; align-items:center; gap:8px; margin-bottom:8px; flex-wrap:wrap }
-.phead h3 { margin:0; font-size:12px; font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--mut) }
-.swarm-head { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap }
-.swarm-name { font-size:15px; font-weight:700 }
-.supply { font-family:var(--mono); font-size:11.5px; padding:1px 7px; border-radius:99px; background:var(--worksoft); color:var(--work); font-weight:600 }
-.supply.full { background:var(--badsoft); color:var(--bad) }
-.goal { font-size:12.5px; color:var(--mut); margin:4px 0 8px }
-.dgrid { display:flex; flex-direction:column; gap:5px; margin-top:6px }
-.drone { border:1px solid var(--line); border-radius:7px; padding:7px 9px; background:var(--bg); display:flex; flex-direction:column; gap:4px }
-.drone.working { border-left:3px solid var(--work) }
-.drone.blocked { border-left:3px solid var(--bad) }
-.drone.pr_open { border-left:3px solid var(--rev) }
-.drone.done { opacity:.75 }
-.drone.dropped { opacity:.5 }
-.drow { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
-.dtitle { font-weight:600; flex:1; min-width:120px }
-.dsub { font-size:11.5px; color:var(--mut); display:flex; align-items:center; gap:6px }
-.dacts { display:flex; gap:5px; align-items:center; flex-wrap:wrap; margin-top:2px }
-.btn.sm { padding:1px 7px; font-size:11px }
-.btn.ok { border-color:var(--work); color:var(--work) }
-.btn.bad { border-color:var(--bad); color:var(--bad) }
-.sig { border-left:3px solid var(--you); background:var(--yousoft); padding:6px 9px; border-radius:6px; margin-top:6px; font-size:12px }
-.sig.BLOCKED, .sig.ESCALATE { border-left-color:var(--bad); background:var(--badsoft) }
-.dec { border:1px solid var(--line); border-radius:8px; padding:9px 11px; margin-top:8px; background:var(--bg) }
-.dec:first-of-type { margin-top:0 }
-.dec textarea { width:100%; min-height:56px; margin:7px 0; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--fg); font:inherit; resize:vertical }
-.rep { border-bottom:1px solid var(--line); padding:8px 0 }
-.rep:last-child { border-bottom:0; padding-bottom:0 }
-.rephead { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px; font-size:11.5px }
-.rep.unread { border-left:3px solid var(--rev); padding-left:8px }
-.chip.warn { background:var(--yousoft); color:var(--you) }
 
 /* narrow window: stack the columns and let the page scroll */
 @media (max-width:720px) {
   body { overflow:auto; height:auto; display:block }
   .board:not(.off) { display:block !important }
-  .hive.on { display:flex; flex-direction:column }
   .lane { margin-bottom:14px }
   .scroll { overflow:visible }
   #q { width:100px }
 }
-</style></head><body>
+</style>
+<link rel="stylesheet" href="/static/hive/hive.css">
+</head><body>
 <header>
   <span class="brand" id="live" title="connecting…"><i></i>gj</span>
   <span class="tabs" id="tabs">
@@ -5113,8 +5077,8 @@ function path(e) {
   const i = STAGES.indexOf(e.stage);
   return `<div class="path">${STAGES.map((s, j) => `<span class="${j < i ? 'd' : j === i ? 'c' : ''}">${j < i ? '✓ ' : ''}${STAGE_NAMES[s]}</span>`).join('')}</div>`;
 }
-let data = null, hiveData = null, lastOk = 0, openId = null, view = location.hash === '#hive' ? 'hive' : 'efforts', repFilter = 'all';
-const decDrafts = {};
+let data = null, hiveData = null, lastOk = 0, openId = null, drawerOpen = false, drawerCleanup = null, view = location.hash === '#hive' ? 'hive' : 'efforts', repFilter = 'all';
+window.HiveUI = window.HiveUI || {};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -5214,166 +5178,52 @@ function render() {
 function setView(v) {
   view = v === 'hive' ? 'hive' : 'efforts';
   history.replaceState(null, '', view === 'hive' ? '#hive' : '#');
+  document.body.classList.toggle('view-hive', view === 'hive');
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   $('board').classList.toggle('off', view === 'hive');
   $('hive').classList.toggle('on', view === 'hive');
+  if (view !== 'hive' && drawerOpen && openId === null && !sumKind) closeDrawer();
   if (data) render(); else renderHive();
-}
-
-function freshnessChip(ts, label, warnMins) {
-  if (!ts) return `<span class="chip warn">${esc(label)}: never</span>`;
-  const mins = Math.max(0, (Date.now() / 1000 - ts) / 60);
-  const cls = mins > warnMins ? 'warn' : 'ok';
-  return `<span class="chip ${cls}">${esc(label)}: ${ago(ts)} ago</span>`;
 }
 
 function renderHive() {
   if (!hiveData) return;
   const sm = hiveData.summary;
   const alerts = sm.open_decisions + sm.open_signals;
-  $('hivetab').innerHTML = 'Hive' + (alerts ? `<span class="bdg">${alerts}</span>` : '');
-  if (view === 'hive') {
-    $('counts').innerHTML = [
-      ['working', `${sm.total_supply}/${sm.max_supply || 10}`, 'supply'],
-      ['you', sm.open_decisions, 'evolution'],
-      ['you', sm.open_signals, 'signals'],
-      ['review', sm.merge_gate_prs, 'merge gate'],
-      ['idle', sm.unread_reports, 'unread reports'],
-    ].map(([k, n, l]) => `<span class="count ${k} ${(n === 0 || n === '0/10') ? 'zero' : ''}"><b>${esc(n)}</b>${l}</span>`).join('');
+  const tabIco = HiveUI.icons && HiveUI.icons.caste ? HiveUI.icons.caste('hatchery', {size: 13, title: ''}) : '';
+  $('hivetab').innerHTML = `${tabIco}Hive` + (alerts ? `<span class="bdg">${alerts}</span>` : '');
+  if (view === 'hive' && HiveUI.topology && HiveUI.topology.renderHeaderCounts) {
+    $('counts').innerHTML = HiveUI.topology.renderHeaderCounts(sm);
   }
   if (view !== 'hive') return;
-
-  // Preserve textarea drafts and focus before re-rendering
-  const activeEl = document.activeElement;
-  const focusDec = activeEl && activeEl.dataset && activeEl.dataset.decInput ? activeEl.dataset.decInput : null;
-  const selStart = focusDec ? activeEl.selectionStart : 0;
-  const selEnd = focusDec ? activeEl.selectionEnd : 0;
-  document.querySelectorAll('[data-dec-input]').forEach(el => { decDrafts[el.dataset.decInput] = el.value; });
-
   const q = $('q').value.trim().toLowerCase();
-  const h = $('hive');
-  const scrollTop = h.scrollTop;
-
-  const evoHtml = hiveData.open_decisions.length ? `<section class="panel evo">
-    <div class="phead"><h3>Evolution Chamber · Design Discourse</h3><span class="chip warn">${hiveData.open_decisions.length} open</span></div>
-    ${hiveData.open_decisions.map(d => `<div class="dec">
-      <div class="drow"><span class="dtitle">#${d.id} ${esc(d.title)}</span><span class="chip">${esc(d.swarm_name)}</span><span class="chip warn">${esc(d.status)}</span><span class="age">${ago(d.created_at)}</span></div>
-      <div class="md" style="margin-top:6px">${md(d.context_md)}</div>
-      ${d.options_md ? `<div class="md" style="margin-top:6px"><h3>Options</h3>${md(d.options_md)}</div>` : ''}
-      ${d.recommendation ? `<div class="md" style="margin-top:6px"><b>Recommendation:</b> ${md(d.recommendation)}</div>` : ''}
-      ${d.overmind_reply ? `<div class="md" style="margin-top:6px;padding:6px 9px;border-left:2px solid var(--rev);background:var(--revsoft);border-radius:4px"><b>Overmind:</b> ${md(d.overmind_reply)}</div>` : ''}
-      <textarea data-dec-input="${d.id}" placeholder="Overmind feedback, conditions, or direction… (⌘/Ctrl+Enter to send as Discuss)">${esc(decDrafts[d.id] ?? '')}</textarea>
-      <div class="dacts">
-        <button class="btn sm ok" data-dec-act="approved" data-id="${d.id}">Approve</button>
-        <button class="btn sm" data-dec-act="discussing" data-id="${d.id}">Discuss</button>
-        <button class="btn sm" data-dec-act="revised" data-id="${d.id}">Revise</button>
-        <button class="btn sm bad" data-dec-act="rejected" data-id="${d.id}">Reject</button>
-      </div>
-    </div>`).join('')}
-  </section>` : '';
-
-  const swarms = hiveData.swarms.filter(s => !q || JSON.stringify(s).toLowerCase().includes(q));
-  const swarmsHtml = swarms.length ? swarms.map(s => {
-    const full = s.active_supply >= s.max_supply;
-    const ol = s.overlord_live || {};
-    const drones = s.tasks.map(t => {
-      const lv = t.live || {};
-      const cls = lv.state === 'working' ? 'working' : t.status;
-      const doing = lv.state === 'working' ? (lv.doing || 'Working…') : (t.blocker || t.result_summary || '');
-      return `<div class="drone ${esc(cls)}">
-        <div class="drow">
-          <i class="ag ${esc(t.harness)}" title="${esc(t.harness || 'unassigned')}"></i>
-          <span class="dtitle">#${t.id} ${esc(t.title)}</span>
-          <span class="chip">${esc(t.harness || 'any')}${t.assignee ? ' · ' + esc(t.assignee) : ''}</span>
-          <span class="chip ${t.status === 'blocked' ? 'bad' : t.status === 'done' ? 'ok' : t.status === 'pr_open' ? 'merged' : ''}">${esc(t.status)}</span>
-          <span class="age">${ago(t.updated_at)}</span>
-        </div>
-        ${doing ? `<div class="dsub">${lv.state === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>${esc(doing)}</span></div>` : ''}
-        <div class="dacts">
-          ${t.branch ? `<span class="where">${esc(t.branch)}</span>` : ''}
-          ${(t.prs || []).map(prChip).join('')}
-          ${t.log_path ? `<button class="btn sm" data-hive-act="log" data-id="${t.id}">Log</button>` : ''}
-          ${t.resume ? `<button class="btn sm" data-hive-act="copy" data-v="${esc(t.resume)}">Copy resume</button>` : ''}
-          ${t.status === 'proposed' ? `<button class="btn sm ok" data-hive-act="promote" data-id="${t.id}">Queue</button>` : ''}
-          ${lv.pid_alive ? `<button class="btn sm bad" data-hive-act="kill" data-id="${t.id}">Kill</button>` : ''}
-        </div>
-      </div>`;
-    }).join('');
-    const sigs = s.open_signals.map(sig => `<div class="sig ${esc(sig.kind)}">
-      <div class="drow"><b>[${esc(sig.kind)}]</b><span>${esc(sig.from_agent)} → ${esc(sig.to_agent)}</span><span class="age">${ago(sig.created_at)}</span>
-      <button class="btn sm" style="margin-left:auto" data-hive-act="resolve" data-id="${sig.id}">Resolve</button></div>
-      <div style="margin-top:3px">${esc(sig.body)}</div>
-    </div>`).join('');
-    return `<section class="panel">
-      <div class="swarm-head">
-        <i class="ag gemini" title="Overlord (Neon)"></i>
-        <span class="swarm-name">${esc(s.name)}</span>
-        <span class="supply ${full ? 'full' : ''}">${s.active_supply}/${s.max_supply} supply</span>
-        <span class="chip">${esc(s.status)}</span>
-        ${freshnessChip(s.last_report_at, '1h report', 70)}
-        ${freshnessChip(s.last_meta_at, '2h meta', 130)}
-        ${s.overlord_resume ? `<button class="btn sm" style="margin-left:auto" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">Overlord link</button>` : ''}
-      </div>
-      ${s.goal ? `<div class="goal">${esc(s.goal)}</div>` : ''}
-      ${ol.doing ? `<div class="dsub" style="margin-bottom:6px">${ol.state === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>Overlord: ${esc(ol.doing)}</span></div>` : ''}
-      ${sigs}
-      <div class="dgrid">${drones || '<div class="hint">Spawning Pool empty</div>'}</div>
-    </section>`;
-  }).join('') : `<section class="panel"><div class="hint">No Swarms yet. Start an Overlord session and call <code>swarm_create</code> via <code>gj</code> MCP.</div></section>`;
-
-  const reps = hiveData.reports.filter(r => repFilter === 'all' || r.kind === repFilter)
-    .filter(r => !q || (r.summary_md + ' ' + r.author + ' ' + r.swarm_name + ' ' + r.kind).toLowerCase().includes(q));
-  const repsHtml = `<section class="panel">
-    <div class="phead"><h3>Reports</h3>
-      <span style="display:flex;gap:4px;margin-left:auto">
-        ${[['all','All'],['hourly','1h'],['meta_2h','2h'],['queen_patrol','Queen'],['daily_sweep','Defiler']].map(
-          ([k, l]) => `<button class="btn sm ${repFilter === k ? 'ok' : ''}" data-rep-filter="${k}">${l}</button>`
-        ).join('')}
-      </span>
-    </div>
-    ${reps.length ? reps.map(r => `<div class="rep ${r.acknowledged_at ? '' : 'unread'}">
-      <div class="rephead">
-        <span class="chip ${r.kind === 'meta_2h' ? 'merged' : r.kind === 'queen_patrol' ? 'warn' : ''}">${esc(r.kind)}</span>
-        <b>${esc(r.author)}</b>${r.swarm_name ? `<span class="chip">${esc(r.swarm_name)}</span>` : ''}
-        <span class="age">${ago(r.created_at)}</span>
-        ${r.acknowledged_at ? '' : `<button class="btn sm" style="margin-left:auto" data-hive-act="ack" data-id="${r.id}">Ack</button>`}
-      </div>
-      <div class="md">${md(r.summary_md)}</div>
-    </div>`).join('') : '<div class="hint">No reports yet</div>'}
-  </section>`;
-
-  const ciHtml = hiveData.ci_failures.length ? `<section class="panel">
-    <div class="phead"><h3>Queen Telemetry · Recurring CI Failures</h3></div>
-    ${hiveData.ci_failures.map(c => `<div class="row" style="cursor:default"><span class="t">${esc(c.check_name)}</span>
-      <span class="chip bad">${c.failures}× (${c.efforts} efforts)</span><span class="age">${ago(c.latest)}</span></div>`).join('')}
-  </section>` : '';
-
-  h.innerHTML = `<div class="hcol">${evoHtml}${swarmsHtml}</div><div class="hcol">${repsHtml}${ciHtml}</div>`;
-  h.scrollTop = scrollTop;
-  if (focusDec) {
-    const el = h.querySelector(`[data-dec-input="${focusDec}"]`);
-    if (el) { el.focus(); el.setSelectionRange(selStart, selEnd); }
+  if (HiveUI.panels && HiveUI.panels.renderHive) {
+    HiveUI.panels.renderHive(hiveData, q, window.HiveHost);
   }
 }
 
-async function openDroneLog(id) {
-  openId = null; sumKind = null;
-  $('drawer').innerHTML = `<div class="dhead"><span class="title">Drone task #${id} log</span><button class="x" data-act="close">×</button></div>
-    <div class="dbody"><div class="wait"><span class="pulse"></span>Loading log…</div></div>`;
-  $('drawer').classList.add('on'); $('shade').classList.add('on'); $('drawer').setAttribute('aria-hidden', 'false');
-  try {
-    const r = await (await fetch('/api/drone/log?id=' + id, {cache: 'no-store'})).json();
-    $('drawer').innerHTML = `<div class="dhead"><span class="title">Task #${id} · ${esc(r.title || '')}</span><button class="x" data-act="close">×</button></div>
-      <div class="dbody"><h4>${esc(r.log_path || '')}</h4><pre style="max-height:none">${esc(r.log || '(empty)')}</pre></div>`;
-  } catch (e) {
-    $('drawer').innerHTML = `<div class="dhead"><span class="title">Task #${id}</span><button class="x" data-act="close">×</button></div>
-      <div class="dbody"><div class="txt why">${esc(e.message)}</div></div>`;
+function openDroneLog(id) {
+  if (HiveUI.inspector && HiveUI.inspector.open) {
+    return HiveUI.inspector.open(id, window.HiveHost);
   }
+}
+
+function openDrawerHtml(html, opts) {
+  const o = opts || {};
+  if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
+  openId = null; sumKind = null; drawerOpen = true;
+  $('drawer').classList.toggle('wide', !!o.wide);
+  $('drawer').innerHTML = html;
+  $('drawer').classList.add('on'); $('shade').classList.add('on'); $('drawer').setAttribute('aria-hidden', 'false');
+  drawerCleanup = typeof o.onClose === 'function' ? o.onClose : null;
 }
 
 function drawer() {
   const e = data && data.efforts.find(x => x.id === openId);
   if (!e) return closeDrawer();
+  if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
+  drawerOpen = true;
+  $('drawer').classList.remove('wide');
   const prs = e.prs.map(p => `<div class="prrow"><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.repo)}#${p.number}</a> ${prChip(p)} ${esc(p.title)}</div>`).join('');
   const live = e.live || {};
   const keep = $('drawer').querySelector('.dbody');
@@ -5397,7 +5247,9 @@ function drawer() {
 }
 function openDrawer(id) { sumKind = null; openId = id; $('drawer').innerHTML = ''; render(); }
 function closeDrawer() {
-  openId = null; sumKind = null; $('drawer').classList.remove('on'); $('shade').classList.remove('on'); $('drawer').setAttribute('aria-hidden', 'true');
+  if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
+  openId = null; sumKind = null; drawerOpen = false;
+  $('drawer').classList.remove('on', 'wide'); $('shade').classList.remove('on'); $('drawer').setAttribute('aria-hidden', 'true');
   document.querySelectorAll('.sel').forEach(x => x.classList.remove('sel'));
 }
 
@@ -5420,6 +5272,9 @@ function md(t) {
 }
 function sumView(kind, row, busy, err) {
   if (sumKind !== kind) return;
+  if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
+  drawerOpen = true;
+  $('drawer').classList.remove('wide');
   const when = row && row.created_at ? new Date(row.created_at * 1000) : null;
   const model = row && row.model ? row.model.replace('claude-', '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/^./, c => c.toUpperCase()) : '';
   $('drawer').innerHTML = `<div class="dhead"><span class="title">${SUM_TITLES[kind]}${row && row.span ? ' · ' + esc(row.span) : ''}</span><button class="x" data-act="close" title="Close (Esc)">×</button></div>
@@ -5473,6 +5328,9 @@ async function post(path, body) {
 document.addEventListener('click', async ev => {
   const tb = ev.target.closest('[data-view]');
   if (tb) return setView(tb.dataset.view);
+  if (view === 'hive' && HiveUI.panels && HiveUI.panels.handleClick && HiveUI.panels.handleClick(ev, window.HiveHost)) {
+    return;
+  }
   const rf = ev.target.closest('[data-rep-filter]');
   if (rf) { repFilter = rf.dataset.repFilter; return renderHive(); }
   const da = ev.target.closest('[data-dec-act]');
@@ -5485,7 +5343,7 @@ document.addEventListener('click', async ev => {
     const act = ha.dataset.hiveAct, id = +ha.dataset.id;
     try {
       if (act === 'copy') { await navigator.clipboard.writeText(ha.dataset.v); toast('Copied'); return; }
-      if (act === 'log') return openDroneLog(id);
+      if (act === 'log' || act === 'inspect') return openDroneLog(id);
       if (act === 'ack') await post('/api/report/ack', {id});
       if (act === 'promote') await post('/api/task/promote', {id});
       if (act === 'resolve') { const r = prompt('Resolution note (optional)', ''); if (r === null) return; await post('/api/signal/resolve', {id, resolution: r}); }
@@ -5512,7 +5370,7 @@ document.addEventListener('click', async ev => {
   }
   if (ev.target.closest('a')) return;
   const item = ev.target.closest('.card, .row');
-  if (item) { const id = +item.dataset.id; id === openId ? closeDrawer() : openDrawer(id); return; }
+  if (item && item.dataset.id && item.closest('#board')) { const id = +item.dataset.id; id === openId ? closeDrawer() : openDrawer(id); return; }
   if (ev.target === $('shade')) closeDrawer();
 });
 $('syncbtn').addEventListener('click', async () => {
@@ -5528,7 +5386,7 @@ async function submitDecision(id, status, btn) {
   try {
     await post('/api/decision', {id, status, reply});
     if (inp) inp.value = '';
-    delete decDrafts[id];
+    if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id);
     toast(`Decision #${id} → ${status}`);
     await refresh();
   } catch (err) {
@@ -5547,39 +5405,82 @@ document.addEventListener('keydown', e => {
   const editable = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable);
   if (e.key === '/' && !editable) { e.preventDefault(); $('q').focus(); }
   if (e.key === 'Escape') {
-    if (openId !== null || sumKind) closeDrawer();
+    if (openId !== null || sumKind || drawerOpen) closeDrawer();
     else { $('q').value = ''; $('q').blur(); render(); }
   }
 });
+window.HiveHost = {
+  $, esc, ago, toast, prChip, md, post, refresh,
+  getHiveData: () => hiveData,
+  getQuery: () => ($('q').value || '').trim().toLowerCase(),
+  getRepFilter: () => repFilter,
+  setRepFilter: f => { repFilter = f; renderHive(); },
+  openDrawerHtml,
+  closeDrawer,
+};
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 setInterval(tick, 1000);
-setView(view);
-refresh();
 </script>
+<script src="/static/hive/hive_icons.js"></script>
+<script src="/static/hive/hive_topology.js"></script>
+<script src="/static/hive/hive_panels.js"></script>
+<script src="/static/hive/hive_inspector.js"></script>
+<script>setView(view); refresh();</script>
 </body></html>
 """
+
+
+STATIC_CONTENT_TYPES = {
+    ".css": "text/css",
+    ".js": "application/javascript",
+    ".svg": "image/svg+xml",
+}
+
+
+def ui_assets_dir():
+    return Path(__file__).resolve().parent / "ui"
+
+
+def load_ui_asset(rel_name):
+    if not rel_name or "\x00" in rel_name or "/" in rel_name or "\\" in rel_name or rel_name in (".", ".."):
+        return None, None
+    ctype = STATIC_CONTENT_TYPES.get(Path(rel_name).suffix.lower())
+    if not ctype:
+        return None, None
+    root = ui_assets_dir().resolve()
+    target = (root / rel_name).resolve()
+    if target.parent != root or not target.is_file():
+        return None, None
+    return target.read_bytes(), ctype
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def send(self, code, body, ctype="application/json"):
+    def send(self, code, body, ctype="application/json", headers=None):
         data = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
-        conn = db()
         if u.path == "/":
-            self.send(200, PAGE, "text/html")
-        elif u.path == "/api/board":
+            return self.send(200, PAGE, "text/html")
+        if u.path.startswith("/static/hive/"):
+            body, ctype = load_ui_asset(urllib.parse.unquote(u.path[len("/static/hive/"):]))
+            if body is None:
+                return self.send(404, '{"error":"not found"}')
+            return self.send(200, body, ctype, headers={"Cache-Control": "no-cache"})
+        conn = db()
+        if u.path == "/api/board":
             self.send(200, json.dumps(board(conn), default=str))
         elif u.path == "/api/summary" and q.get("kind", [""])[0] in SUMMARY_PROMPTS:
             row = latest_summary(conn, q["kind"][0])
