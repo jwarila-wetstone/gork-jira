@@ -1495,7 +1495,10 @@ class Mcp(unittest.TestCase):
             raw = json.dumps(t["inputSchema"])
             self.assertNotIn("oneOf", raw)
             for prop in t["inputSchema"]["properties"].values():
-                self.assertIn(prop["type"], ("string", "boolean", "integer"))
+                self.assertIn(prop["type"], ("string", "boolean", "integer", "array"))
+                if prop["type"] == "array":
+                    self.assertIn("items", prop)
+                    self.assertIn("type", prop["items"])
 
         # error codes
         self.assertEqual(gj.mcp_handle({"jsonrpc": "2.0", "id": 4, "method": "no/such"})["error"]["code"], -32601)
@@ -2322,7 +2325,8 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
 
             with urllib.request.urlopen("http://127.0.0.1:%d/" % port) as r:
                 html = r.read().decode()
-            for asset in ("hive.css", "hive_icons.js", "hive_topology.js", "hive_panels.js", "hive_inspector.js"):
+            for asset in ("hive.css", "hive_icons.js", "hive_topology.js", "hive_panels.js",
+                          "hive_evolution.js", "hive_inspector.js"):
                 self.assertIn("/static/hive/" + asset, html)
             with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/hive.css" % port) as r:
                 self.assertIn("text/css", r.headers["Content-Type"])
@@ -2354,6 +2358,7 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
             ("hive_icons.js", "application/javascript"),
             ("hive_topology.js", "application/javascript"),
             ("hive_panels.js", "application/javascript"),
+            ("hive_evolution.js", "application/javascript"),
             ("hive_inspector.js", "application/javascript"),
             ("sc2_drone.png", "image/png"),
             ("sc2_overlord.png", "image/png"),
@@ -2597,24 +2602,39 @@ const click = (attr, dataset) => {
         self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
         self.assertEqual(p2.stdout.strip(), "OK")
 
-        # Startup & full extracted render coverage: counts, escaping, report filter, draft preservation, missing-asset error
+        # Startup & full extracted render coverage: counts, escaping, report filter, Evolution drawer draft preservation, missing-asset error
         render_script = r"""
 const fs = require('fs'), vm = require('vm');
 const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
 const els = {}, hooks = {};
 let draftEl = null;
-const elem = (id) => els[id] ??= ({
-  value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
-  classes: new Set(),
-  get classList() { const c = this.classes; return { add(...a){a.forEach(x=>c.add(x));}, remove(...a){a.forEach(x=>c.delete(x));}, toggle(k,b){if(b)c.add(k);else c.delete(k);} }; },
-  setAttribute() {}, addEventListener() {},
+const mkPart = () => ({
+  innerHTML: '', scrollTop: 0, value: '', style: {},
   querySelector(sel) { return sel.includes('data-dec-input') ? draftEl : null; },
   querySelectorAll() { return []; },
-  contains() { return false; },
 });
+const elem = (id) => {
+  if (els[id]) return els[id];
+  const node = {
+    value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
+    classes: new Set(),
+    get classList() { const c = this.classes; return { add(...a){a.forEach(x=>c.add(x));}, remove(...a){a.forEach(x=>c.delete(x));}, toggle(k,b){if(b)c.add(k);else c.delete(k);} }; },
+    setAttribute() {}, addEventListener() {},
+    querySelector(sel) { return sel.includes('data-dec-input') ? draftEl : null; },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+  };
+  if (id === 'drawer') {
+    const parts = { '.z-evo-head': mkPart(), '.z-evo-notice': mkPart(), '.z-evo-body': mkPart(), '.z-evo-foot-wrap': mkPart() };
+    node.parts = parts;
+    node.querySelector = (sel) => parts[sel] || (sel.includes('data-dec-input') ? draftEl : null);
+  }
+  return (els[id] = node);
+};
 const sample = {
   summary: { total_supply: 2, max_supply: 10, open_decisions: 1, open_signals: 0, merge_gate_prs: 1, unread_reports: 1 },
-  open_decisions: [{ id: 4, title: 'Decide', swarm_name: 'hive', status: 'open', context_md: '**Test** <decision>', created_at: 100 }],
+  open_decisions: [{ id: 4, title: 'Decide', swarm_name: 'hive', status: 'open', context_md: '**Test** <decision>', created_at: 100, comments: [] }],
+  recent_decisions: [],
   swarms: [{ id: 2, name: 'hive', active_supply: 2, max_supply: 10, status: 'active', tasks: [{ id: 3, title: 'Log task', status: 'in_progress', harness: 'codex', log_path: '/foo', updated_at: 100 }], open_signals: [] }],
   reports: [
     { id: 2, kind: 'hourly', author: 'overlord:hive', swarm_name: 'hive', summary_md: 'hourly report', created_at: 100 },
@@ -2624,6 +2644,7 @@ const sample = {
 };
 const sandbox = {
   console,
+  AbortController,
   document: {
     getElementById: elem,
     querySelector: (sel) => sel.includes('data-dec-input') ? draftEl : null,
@@ -2633,7 +2654,12 @@ const sandbox = {
     activeElement: null,
   },
   location: { hash: '#hive', reload() {} }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
-  fetch: async (url) => ({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : sample }),
+  fetch: async (url) => ({
+    ok: true, status: 200,
+    json: async () => url.includes('board') ? { efforts: [] }
+      : url.startsWith('/api/decision?id=') ? (sample.open_decisions[0] || { id: 4, title: 'Decide', status: 'open', context_md: '**Test** <decision>' })
+      : sample,
+  }),
 };
 sandbox.window = sandbox;
 vm.createContext(sandbox);
@@ -2646,39 +2672,44 @@ const click = (attr, dataset) => {
   for (const fn of (hooks.click || [])) res = fn(ev);
   return res;
 };
+const footHtml = () => els.drawer.parts['.z-evo-foot-wrap'].innerHTML;
+const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', ''])[1];
 (async () => {
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
   if (!els.counts.innerHTML.includes('2/10')) throw new Error('missing supply count: ' + els.counts.innerHTML);
   if (!els.hive.innerHTML.includes('&lt;decision&gt;')) throw new Error('unescaped context');
   if (!els.hive.innerHTML.includes('two hour report')) throw new Error('missing meta report');
+  if (!els.hive.innerHTML.includes('data-evo-open="4"')) throw new Error('missing triage Review & Decide trigger');
+
+  // Open Evolution Chamber drawer: draft survives hive rerenders & report filter toggles
+  await click('[data-evo-open]', { evoOpen: '4' });
   draftEl = { dataset: { decInput: '4' }, value: 'Overmind draft text', selectionStart: 3, selectionEnd: 3, focus() {}, setSelectionRange() {} };
   await click('[data-rep-filter]', { repFilter: 'hourly' });
   if (els.hive.innerHTML.includes('two hour report')) throw new Error('report filter failed');
-  if (!els.hive.innerHTML.includes('Overmind draft text')) throw new Error('draft not preserved across rerender');
+  sandbox.renderHive();
+  if (draftEl.value !== 'Overmind draft text') throw new Error('draft not preserved across rerender');
 
   // Delayed Discuss POST with intervening renderHive() must clear replaced textarea if unchanged, keep new edits,
   // keep decision buttons disabled across renders, and reject concurrent submissions for the same decision
   const origFetch = sandbox.fetch;
   let finishPost = null, postCount = 0;
   sandbox.fetch = (url, opts) => url === '/api/decision'
-    ? new Promise(r => { postCount++; finishPost = () => r({ ok: true, status: 200, json: async () => ({}) }); })
+    ? new Promise(r => { postCount++; finishPost = () => r({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', overmind_reply: 'sent text', comments: [{ author: 'overmind', status: 'discussing', body: 'sent text', at: 101 }] }) }); })
     : origFetch(url, opts);
   draftEl = { dataset: { decInput: '4' }, value: 'sent text', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   const pSub1 = sandbox.submitDecision(4, 'discussing', null);
   sandbox.renderHive();
-  const btnsWhileBusy = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  const btnsWhileBusy = footHtml().match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
   if (btnsWhileBusy.length !== 4 || !btnsWhileBusy.every(b => b.includes(' disabled'))) {
     throw new Error('decision buttons not kept disabled across rerender: ' + JSON.stringify(btnsWhileBusy));
   }
   await sandbox.submitDecision(4, 'approved', null);
   if (postCount !== 1) throw new Error('concurrent decision submission was not blocked: ' + postCount);
-  draftEl = { dataset: { decInput: '4' }, value: els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1], selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   finishPost();
   await pSub1;
-  const afterClear = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
-  if (afterClear !== '') throw new Error('stale submitted draft survived rerender: ' + JSON.stringify(afterClear));
-  const btnsAfter = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  if (footDraft() !== '') throw new Error('stale submitted draft survived rerender: ' + JSON.stringify(footDraft()));
+  const btnsAfter = footHtml().match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
   if (btnsAfter.some(b => b.includes(' disabled'))) throw new Error('decision buttons remained disabled after completion');
 
   draftEl = { dataset: { decInput: '4' }, value: 'first reply', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
@@ -2687,8 +2718,7 @@ const click = (attr, dataset) => {
   draftEl = { dataset: { decInput: '4' }, value: 'typed while pending', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   finishPost();
   await pSub2;
-  const afterKeep = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
-  if (afterKeep !== 'typed while pending') throw new Error('new draft clobbered by pending submit: ' + JSON.stringify(afterKeep));
+  if (footDraft() !== 'typed while pending') throw new Error('new draft clobbered by pending submit: ' + JSON.stringify(footDraft()));
 
   // Closed decision drafts are pruned instead of lingering when reopened later
   const savedDec = sample.open_decisions[0];
@@ -2697,8 +2727,8 @@ const click = (attr, dataset) => {
   draftEl = null;
   sample.open_decisions = [savedDec];
   sandbox.renderHive();
-  const reopenedVal = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
-  if (reopenedVal !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(reopenedVal));
+  await click('[data-evo-open]', { evoOpen: '4' });
+  if (footDraft() !== '') throw new Error('closed decision draft leaked back: ' + JSON.stringify(footDraft()));
 
   // Out-of-order refreshes discard stale responses, while overlapping in-order refreshes still apply (no starvation)
   const gate = () => { const fns = []; return { wait: (v) => new Promise(r => fns.push(() => r(v))), flush: () => fns.forEach(f => f()) }; };
@@ -2724,8 +2754,7 @@ const click = (attr, dataset) => {
   staleGate.flush();
   await pStale;
   sandbox.renderHive();
-  const afterStale = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
-  if (afterStale !== 'unsent draft') throw new Error('stale refresh discarded draft: ' + JSON.stringify(afterStale));
+  if (draftEl.value !== 'unsent draft') throw new Error('stale refresh discarded draft: ' + JSON.stringify(draftEl.value));
 
   // Draft pruning runs even while viewing Efforts, so close+reopen while away does not revive obsolete draft
   draftEl = { dataset: { decInput: '4' }, value: 'obsolete while on efforts', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
@@ -2735,21 +2764,23 @@ const click = (attr, dataset) => {
   sample.open_decisions = [savedDec];
   await sandbox.refresh();
   await click('[data-view]', { view: 'hive' });
-  const afterEffortsReopen = els.hive.innerHTML.match(/<textarea[^>]*>\n?([^<]*)/)[1];
-  if (afterEffortsReopen !== '') throw new Error('obsolete draft survived close/reopen while on Efforts: ' + JSON.stringify(afterEffortsReopen));
+  draftEl = null;
+  await click('[data-evo-open]', { evoOpen: '4' });
+  if (footDraft() !== '') throw new Error('obsolete draft survived close/reopen while on Efforts: ' + JSON.stringify(footDraft()));
 
   // Stalled post-Discuss refresh does not keep decision buttons locked; empty Discuss clears prior overmind_reply
   savedDec.overmind_reply = 'Old reply';
+  savedDec.comments = [];
   sample.open_decisions = [{ ...savedDec }];
   sandbox.fetch = origFetch;
   await sandbox.refresh();
   if (!els.hive.innerHTML.includes('Old reply')) throw new Error('expected prior reply before clear');
   draftEl = { dataset: { decInput: '4' }, value: '', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   sandbox.fetch = (url) => url === '/api/decision'
-    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', overmind_reply: '' }) })
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', overmind_reply: '', comments: [] }) })
     : new Promise(() => {});
   await sandbox.submitDecision(4, 'discussing', null);
-  const btnsAfterStalledRefresh = els.hive.innerHTML.match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
+  const btnsAfterStalledRefresh = footHtml().match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
   if (btnsAfterStalledRefresh.length !== 4 || btnsAfterStalledRefresh.some(b => b.includes(' disabled'))) {
     throw new Error('decision buttons stayed disabled when post-submit refresh stalled');
   }
@@ -2798,15 +2829,15 @@ const click = (attr, dataset) => {
     : Promise.resolve({ ok: true, status: 200, json: async () => ({ efforts: [] }) });
   const pPrePoll = sandbox.refresh();
   sandbox.fetch = (url) => url === '/api/decision'
-    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', overmind_reply: '', decided_at: 101 }) })
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', overmind_reply: '', decided_at: 101, comments: [] }) })
     : Promise.reject(new Error('transient refresh error'));
   await sandbox.submitDecision(4, 'approved', null);
-  if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('approved decision remained clickable after refresh failure');
+  if (els.hive.innerHTML.includes('data-dec-act="approved"')) throw new Error('approved decision remained clickable after refresh failure');
   if (sandbox.HiveHost.getHiveData().swarms[0].open_decisions.length !== 0) throw new Error('swarms[].open_decisions not updated on approval');
   if (sandbox.document.title.startsWith('(1)')) throw new Error('document.title still shows stale alert count: ' + sandbox.document.title);
   finishPreApprovalPoll();
   await pPrePoll;
-  if (els.hive.innerHTML.includes('data-dec-act="rejected"')) throw new Error('stale pre-approval poll revived approved decision');
+  if (els.hive.innerHTML.includes('data-dec-act="approved"')) throw new Error('stale pre-approval poll revived approved decision');
 
   // Delayed approval response older than a reopened decision must not erase the reopened decision's draft
   let finishDelayedApprove = null;
@@ -2814,6 +2845,7 @@ const click = (attr, dataset) => {
   sample.open_decisions = [{ ...savedDec, status: 'open', decided_at: 100 }];
   sandbox.fetch = origFetch;
   await sandbox.refresh();
+  await click('[data-evo-open]', { evoOpen: '4' });
   sandbox.fetch = url => url === '/api/decision'
     ? new Promise(r => { finishDelayedApprove = () => r({ ok: true, status: 200, json: async () => ({ id: 4, status: 'approved', decided_at: 101 }) }); })
     : url.includes('board')
@@ -2825,7 +2857,7 @@ const click = (attr, dataset) => {
   finishDelayedApprove();
   await pDelayedApprove;
   await new Promise(r => setImmediate(r));
-  if (draftEl.value !== 'note on reopened decision' || !els.hive.innerHTML.includes('note on reopened decision')) {
+  if (draftEl.value !== 'note on reopened decision') {
     throw new Error('stale approval erased reopened draft: ' + JSON.stringify(draftEl.value));
   }
   sample.open_decisions = [savedDec];
@@ -3822,6 +3854,237 @@ open(out_path, "w").write(msg)
             self.assertIn("Second question", out2.getvalue())
         finally:
             conn.close()
+
+    def test_evolution_chamber_structured_decisions_and_doc_viewer(self):
+        import urllib.error
+        import urllib.request
+
+        conn = gj.db()
+        self.addCleanup(conn.close)
+        call = lambda name, arguments=None: gj.mcp_handle(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": name, "arguments": arguments or {}}})["result"]
+
+        # Create swarm + docs inside repo + hostile files outside repo
+        sw = gj.hive_swarm_create(conn, "evo", goal="Ship faster dataset builds",
+                                  repo_root=str(self.repo), overlord_session="conv-overlord-99")
+        docs_dir = self.repo / "docs"
+        docs_dir.mkdir(exist_ok=True)
+        design_doc = docs_dir / "plan.md"
+        design_doc.write_text("# Design Plan\n\nKeep one workflow template.\n", encoding="utf-8")
+        huge_doc = docs_dir / "huge.md"
+        huge_doc.write_text(("— " * 60000) + "\nEND\n", encoding="utf-8")
+        non_doc = docs_dir / "secret.py"
+        non_doc.write_text("SECRET = 1\n", encoding="utf-8")
+        outside_doc = self.tmp / "outside_secret.md"
+        outside_doc.write_text("TOP SECRET\n", encoding="utf-8")
+        esc_link = docs_dir / "escape.md"
+        esc_link.symlink_to(outside_doc)
+        fifo_doc = docs_dir / "pipe.md"
+        os.mkfifo(str(fifo_doc))
+
+        # Linked task + PR so lineage auto-resolves both explicit and inferred references
+        eid = conn.execute("INSERT INTO efforts(title, created_at, updated_at) VALUES ('m2a', 1, 1)").lastrowid
+        gj.add_pr(conn, eid, "https://github.com/org/%s/pull/4057" % self.repo.name)
+        conn.commit()
+        t_audit = gj.hive_task_create(
+            conn, "evo", "Audit workflow packing", status="done", harness="gemini",
+            assignee="zergling-design", spec="See %s for milestone details" % str(design_doc),
+        )
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (eid, t_audit["id"]))
+        conn.commit()
+
+        # 1. Structured decision_open + multi-turn reply + decision_update
+        res_open = call("decision_open", {
+            "swarm": "evo",
+            "task_id": t_audit["id"],
+            "title": "Single-template build packing",
+            "summary": "Pack tiny serial builds into one pod while keeping distributed builds for large datasets.",
+            "current_md": "Every dataset build spawns 6+ Argo step pods and a 100Gi PVC.",
+            "context_md": "Audit in Task #%d against PR #4057 and `plan.md`." % t_audit["id"],
+            "options": [
+                {"id": "A", "title": "Single template with auto-packing", "summary": "Pick packed vs distributed by workload estimate.",
+                 "pros": ["One pipeline path", "Drops small build time to <20s"], "cons": ["Adds estimator"], "scope": "2 PRs", "recommended": True},
+                {"id": "B", "title": "Keep 6-pod workflow", "summary": "Only tune probes.", "pros": ["Minimal diff"], "cons": ["Misses SLA"], "recommended": False},
+            ],
+            "recommendation": "Option A keeps one pipeline contract and meets the latency target.",
+            "source_refs": [
+                {"kind": "doc", "label": "Design Plan", "ref": "docs/plan.md"},
+                {"kind": "doc", "label": "Huge Doc", "ref": "docs/huge.md"},
+                {"kind": "doc", "label": "Escape Symlink", "ref": "docs/escape.md"},
+                {"kind": "doc", "label": "Traversal", "ref": "../outside_secret.md"},
+                {"kind": "doc", "label": "Python File", "ref": "docs/secret.py"},
+                {"kind": "doc", "label": "FIFO", "ref": "docs/pipe.md"},
+                {"kind": "doc", "label": "System File", "ref": "/etc/passwd"},
+                {"kind": "url", "label": "Bad JS", "ref": "javascript:alert(1)"},
+                {"kind": "url", "label": "Good Link", "ref": "https://example.com/rfc"},
+            ],
+        })
+        self.assertFalse(res_open["isError"], res_open)
+        dec = json.loads(res_open["content"][0]["text"])
+
+        # Multi-turn discourse: Overmind discusses -> Overlord responds & reopens via decision_update
+        gj.hive_decision_reply(conn, dec["id"], "discussing", reply="Can we cap packed memory at 16Gi?")
+        upd = call("decision_update", {
+            "decision_id": dec["id"],
+            "comment": "Yes — added a 16Gi cap and OOM retry escalation to Option A.",
+            "author": "overlord:evo",
+            "reopen": True,
+        })
+        self.assertFalse(upd["isError"], upd)
+        dec_after = json.loads(upd["content"][0]["text"])
+        self.assertEqual(dec_after["status"], "open")
+        comments = json.loads(dec_after["comments_json"])
+        self.assertEqual(len(comments), 2)
+        self.assertEqual((comments[0]["author"], comments[1]["author"]), ("overmind", "overlord:evo"))
+
+        # 2. HTTP /api/decision + /api/decision/doc containment & UTF-8 truncation cap
+        get_json = self._serve_json()
+        detail = get_json("/api/decision?id=%d" % dec["id"])
+        self.assertEqual(detail["swarm_goal"], "Ship faster dataset builds")
+        self.assertEqual(detail["overlord_resume"], "conversation://conv-overlord-99")
+        self.assertEqual(len(detail["options"]), 2)
+        self.assertEqual(len(detail["comments"]), 2)
+        self.assertEqual([t["id"] for t in detail["lineage"]["tasks"]], [t_audit["id"]])
+        self.assertEqual([p["number"] for p in detail["lineage"]["prs"]], [4057])
+        self.assertEqual([u["url"] for u in detail["lineage"]["urls"]], ["https://example.com/rfc"])
+
+        docs = detail["lineage"]["docs"]
+        self.assertTrue(docs[0]["readable"])
+        self.assertEqual(docs[0]["display_path"], "docs/plan.md")
+        self.assertTrue(docs[1]["readable"])
+        # Symlink escape, traversal, .py, FIFO, /etc/passwd are ALL marked unreadable
+        for idx in range(2, len(docs)):
+            self.assertFalse(docs[idx]["readable"], docs[idx])
+        self.assertNotIn("_real_path", docs[0])
+
+        loaded_plan = get_json("/api/decision/doc?id=%d&idx=0" % dec["id"])
+        self.assertIn("# Design Plan", loaded_plan["content"])
+        self.assertFalse(loaded_plan["truncated"])
+
+        loaded_huge = get_json("/api/decision/doc?id=%d&idx=1" % dec["id"])
+        self.assertTrue(loaded_huge["truncated"])
+        self.assertLessEqual(len(loaded_huge["content"].encode("utf-8")), gj.DECISION_DOC_MAX_BYTES)
+        self.assertNotIn("\ufffd", loaded_huge["content"])
+
+        # Direct HTTP 404 on every blocked doc index and out-of-range index
+        import threading
+        from http.server import ThreadingHTTPServer
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        for bad_q in [f"id={dec['id']}&idx={i}" for i in range(2, len(docs))] + [f"id={dec['id']}&idx=99", "id=999&idx=0", "id=abc&idx=0"]:
+            with self.assertRaises(urllib.error.HTTPError) as hctx:
+                urllib.request.urlopen("http://127.0.0.1:%d/api/decision/doc?%s" % (srv.server_port, bad_q))
+            self.assertEqual(hctx.exception.code, 404, bad_q)
+
+        # 3. Legacy decision without explicit source_refs auto-infers Task, PR, and spec-mentioned doc
+        legacy = gj.hive_decision_open(
+            conn, "evo", "Legacy prose decision",
+            context_md="See Task #%d, PR #4057, and `plan.md` for details." % t_audit["id"],
+            options_md="- **Option A (Recommended)**: Do A.\n- **Option B**: Do B.",
+        )
+        legacy_detail = get_json("/api/decision?id=%d" % legacy["id"])
+        self.assertEqual([t["id"] for t in legacy_detail["lineage"]["tasks"]], [t_audit["id"]])
+        self.assertEqual([p["number"] for p in legacy_detail["lineage"]["prs"]], [4057])
+        self.assertEqual([d_item["display_path"] for d_item in legacy_detail["lineage"]["docs"]], ["docs/plan.md"])
+
+    def test_hive_evolution_drawer_and_option_parser(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const fs = require('fs'), vm = require('vm');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const listeners = [];
+const mkPart = () => ({ innerHTML: '', scrollTop: 0, querySelector: () => null, querySelectorAll: () => [] });
+const parts = { '.z-evo-head': mkPart(), '.z-evo-notice': mkPart(), '.z-evo-body': mkPart(), '.z-evo-foot-wrap': mkPart() };
+const drawer = {
+  addEventListener: (ev, fn, opts) => listeners.push({ ev, fn, opts }),
+  querySelector: (sel) => parts[sel] || null,
+  querySelectorAll: () => [],
+};
+let onCloseFn = null, fetchCalls = [], pending = [];
+const sandbox = {
+  console,
+  AbortController,
+  document: { activeElement: null, addEventListener: () => {} },
+  window: {
+    HiveHost: {
+      $: id => id === 'drawer' ? drawer : null,
+      esc, ago: () => '3m', isDecisionPending: () => false,
+      getHiveData: () => ({ open_decisions: [], recent_decisions: [] }),
+      openDrawerHtml: (html, opts) => { onCloseFn = opts && opts.onClose; if (!opts || !opts.evo) throw new Error('expected evo:true'); },
+      closeDrawer: () => { if (onCloseFn) onCloseFn(); },
+    },
+  },
+  fetch: (url, opts) => new Promise((resolve, reject) => { fetchCalls.push({ url, opts }); pending.push({ url, resolve, reject }); }),
+};
+sandbox.window.window = sandbox.window;
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
+vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);
+const evo = sandbox.window.HiveUI.evolution;
+
+// 1. Legacy Option A/B/C parser extracts cards cleanly with Recommended flag
+const legacyOpts = evo.parseOptions({
+  options_md: '- **Option A (Recommended — Unified packing)**:\n  1. **Single graph**: Keep one template.\n  2. **1s probe**: Fast startup.\n- **Option B (Loader DAG)**: Build dynamically.\n- **Option C**: Defer packing.',
+  recommendation: 'Option A keeps one pathway.',
+});
+if (legacyOpts.length !== 3 || legacyOpts[0].id !== 'A' || !legacyOpts[0].recommended || legacyOpts[1].recommended) {
+  throw new Error('legacy option parse failed: ' + JSON.stringify(legacyOpts));
+}
+
+// 2. Open decision, verify signal-bound listeners, select option, load doc, and verify XSS escaping
+const dec = {
+  id: 2, title: 'Contract <script>x</script>', status: 'open', swarm_name: 'live pipelines', swarm_repo_name: 'drydock',
+  swarm_goal: 'Ship fast builds', overlord_resume: 'conversation://abc', created_at: 100,
+  summary: 'Pick a packing strategy.', context_md: 'Why now.',
+  options: [
+    { id: 'A', title: 'Auto-pack', summary: 'Pack small jobs', pros: ['Fast'], cons: ['Estimator'], scope: '2 PRs', recommended: true },
+    { id: 'B', title: 'Keep pods', summary: 'No packing', pros: ['Simple'], cons: ['Slow'], scope: '1 PR', recommended: false },
+  ],
+  comments: [{ author: 'overmind', status: 'discussing', body: 'Check <b>memory</b>', at: 110 }],
+  lineage: { tasks: [{ id: 15, title: 'Audit', status: 'done', assignee: 'zergling' }], prs: [{ label: 'PR #4057', url: 'https://github.com/o/r/pull/4057', state: 'OPEN' }], docs: [{ idx: 0, label: 'plan.md', display_path: 'docs/plan.md', readable: true }], urls: [], commits: [] },
+};
+const pOpen = evo.open(2, sandbox.window.HiveHost);
+if (listeners.length !== 3 || !listeners.every(l => l.opts && l.opts.signal)) {
+  throw new Error('drawer listeners must pass AbortSignal to prevent leaks');
+}
+pending[0].resolve({ ok: true, status: 200, json: async () => dec });
+(async () => {
+  await pOpen;
+  if (parts['.z-evo-head'].innerHTML.includes('<script>')) throw new Error('XSS in drawer header');
+  if (!parts['.z-evo-body'].innerHTML.includes('Origin Swarm') || !parts['.z-evo-body'].innerHTML.includes('plan.md')) {
+    throw new Error('missing lineage rail or doc link');
+  }
+  if (!parts['.z-evo-body'].innerHTML.includes('Discourse Thread')) throw new Error('missing discourse thread');
+  // Click option A card -> selectedReply populates and footer button updates
+  const clickFn = listeners.find(l => l.ev === 'click').fn;
+  clickFn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'A', evoOptTitle: 'Auto-pack' } } : null }, preventDefault() {} });
+  if (evo.selectedReply(2) !== 'Approved Option A: Auto-pack') throw new Error('selectedReply wrong: ' + evo.selectedReply(2));
+  if (!parts['.z-evo-foot-wrap'].innerHTML.includes('Approve Option A')) throw new Error('footer did not reflect selected option');
+  // Click doc -> loads /api/decision/doc?id=2&idx=0
+  clickFn({ target: { closest: sel => sel === '[data-evo-doc]' ? { dataset: { evoDoc: '0' } } : null }, preventDefault() {} });
+  if (!fetchCalls[1] || fetchCalls[1].url !== '/api/decision/doc?id=2&idx=0') throw new Error('bad doc fetch url');
+  pending[1].resolve({ ok: true, status: 200, json: async () => ({ decision_id: 2, idx: 0, label: 'plan.md', display_path: 'docs/plan.md', content: '# Full Plan\n<script>bad</script>', truncated: false, bytes: 32 }) });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  if (!parts['.z-evo-body'].innerHTML.includes('Full Plan') || parts['.z-evo-body'].innerHTML.includes('<script>bad')) {
+    throw new Error('doc viewer render or escaping failed');
+  }
+  // Closing aborts AbortController so all drawer listeners detach
+  onCloseFn();
+  if (!listeners[0].opts.signal.aborted) throw new Error('close did not abort drawer listeners');
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_panels.js"), str(HERE / "ui" / "hive_evolution.js")],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":

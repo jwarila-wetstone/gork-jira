@@ -26,5 +26,5 @@ You are a **Drone** (or fast **Zergling**) executing one scoped task inside a **
 3. Implement, run the exact verification named in your brief, self-review once, open the PR ready for review, drive CI + `@codex review` to green/clean, and stop at `gj stage human`.
 4. Call `gj` MCP `task_update`:
    - `status="pr_open"` (when PR is at `human` merge gate) or `status="done"` (for non-PR research/verification tasks)
-   - `result_summary`: 2–5 plain factual bullets (what changed, PR URL, exact verification command + result, anything open for the Overmind).
+   - `result_summary`: 2–5 plain-English factual bullets (what changed, PR URL, exact verification command + result, anything open for the Overmind). Remember that `result_summary` and `DESIGN` signals surface in the Hive UI for human/Overlord review — keep them concise and scannable, not raw terminal dumps.
 5. Exit cleanly without asking follow-up questions unless genuinely blocked.
