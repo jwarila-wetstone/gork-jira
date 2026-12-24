@@ -5695,10 +5695,12 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             self.assertGreater(gj.hive_get_swarm(conn, "sw-src")["activity_rev"], src_rev_before)
             self.assertGreater(gj.hive_get_swarm(conn, "sw-dst")["activity_rev"], dst_rev_before)
 
-            # Deleting and recreating a PR resets sync_ver=0, but new row_gen prevents a stale OPEN fetch from overwriting MERGED
+            # Deleting and recreating a PR resets sync_ver=0 (trigger advances to 1 on material update),
+            # so matching sync_ver=1 proves new row_gen prevents a stale OPEN fetch from overwriting MERGED
             real_fetch_pr2 = gj.fetch_pr
             try:
                 u_gen = gj.add_pr(conn, e_dst, "https://github.com/o/r/pull/302")
+                conn.execute("UPDATE prs SET sync_ver = 1 WHERE url = ?", (u_gen,))
                 conn.commit()
                 ev_gen_started = threading.Event()
                 ev_gen_recreated = threading.Event()
@@ -6026,6 +6028,95 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                         "swarm": "edge-wait", "since": None, "since_rev": rev_pr_meta, "timeout": -1, "interval": 0.01,
                     })())
             self.assertEqual(sysex_meta.exception.code, 2)
+
+            # 17. Final edge regressions:
+            # (a) Reaping a dead supervisor on an already-done task updates wait_seq so --since-rev wakes
+            t_dead_done = gj.hive_task_create(conn, "edge-wait", "Dead done sup", status="done", harness="codex")
+            conn.execute("UPDATE hive_tasks SET pid = 999998, launch_token = 'tok-dead-done' WHERE id = ?", (t_dead_done["id"],))
+            conn.commit()
+            rev_before_reap = gj.hive_status_data(conn, swarm_ref="edge-wait")["swarms"][0]["activity_rev"]
+            out_reap = io.StringIO()
+            with contextlib.redirect_stdout(out_reap):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "edge-wait", "since": None, "since_rev": rev_before_reap, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("Dead done sup", out_reap.getvalue())
+
+            # (b) Resolving an Overmind escalation wakes swarm-wait --since-rev and prints its resolution
+            sig_om_res = gj.hive_signal_post(conn, "edge-wait", "overlord", "overmind", "ESCALATE", "Need secret")
+            rev_before_res = gj.hive_status_data(conn, swarm_ref="edge-wait")["swarms"][0]["activity_rev"]
+            gj.hive_signal_resolve(conn, sig_om_res["id"], "secret added to vault")
+            out_sig_res = io.StringIO()
+            with contextlib.redirect_stdout(out_sig_res):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "edge-wait", "since": None, "since_rev": rev_before_res, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("ESCALATE resolved", out_sig_res.getvalue())
+            self.assertIn("secret added to vault", out_sig_res.getvalue())
+
+            # (c) Blocked task with linked open decision AND failing linked PR does NOT suppress reports
+            gj.hive_swarm_create(conn, "blk-pr", goal="blk pr", repo_root=str(self.repo))
+            e_bp = conn.execute(
+                "INSERT INTO efforts(title, status, stage, stage_at, created_at, updated_at) "
+                "VALUES ('BP', 'review', 'human', ?, ?, ?)", (clock[0], clock[0], clock[0]),
+            ).lastrowid
+            t_bp = gj.hive_task_create(conn, "blk-pr", "Blocked with failing PR", status="blocked", harness="codex")
+            conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_bp, t_bp["id"]))
+            u_bp = gj.add_pr(conn, e_bp, "https://github.com/o/r/pull/401")
+            conn.execute(
+                "UPDATE prs SET state='OPEN', draft=0, review='REVIEW_REQUIRED', checks='fail', mergeable='MERGEABLE', pr_updated_at=? WHERE url=?",
+                (clock[0], u_bp),
+            )
+            conn.commit()
+            gj.hive_decision_open(conn, "blk-pr", "Schema Q", "ctx", task_id=t_bp["id"])
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:blk-pr", "Blocked", swarm_ref="blk-pr")
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="blk-pr")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+
+            # (d) Legacy prs UPDATE without sync_ver increment still triggers sync_ver + swarm activity_rev bump;
+            #     legacy undecided decision INSERT + proposal-only UPDATE bump activity_rev without advancing decided_seq;
+            #     identical task_update retry is a true no-op (no activity_rev/updated_at bump)
+            conn.execute("UPDATE prs SET checks='pass' WHERE url=?", (u_bp,))
+            conn.commit()
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:blk-pr", "CI passed", swarm_ref="blk-pr")
+            self.assertTrue(gj.hive_status_data(conn, swarm_ref="blk-pr")["swarms"][0]["report_gate"]["skip_hourly"])
+            sv_before = conn.execute("SELECT sync_ver FROM prs WHERE url = ?", (u_bp,)).fetchone()[0]
+            bp_rev_before = gj.hive_get_swarm(conn, "blk-pr")["activity_rev"]
+            # Legacy writer commits MERGED without incrementing sync_ver
+            conn.execute("UPDATE prs SET state = 'MERGED' WHERE url = ?", (u_bp,))
+            conn.commit()
+            self.assertEqual(conn.execute("SELECT sync_ver FROM prs WHERE url = ?", (u_bp,)).fetchone()[0], sv_before + 1)
+            self.assertGreater(gj.hive_get_swarm(conn, "blk-pr")["activity_rev"], bp_rev_before)
+            # Identical retry of hive_task_update does NOT advance activity_rev or updated_at
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:blk-pr", "Reported merge", swarm_ref="blk-pr")
+            rev_noop = gj.hive_get_swarm(conn, "blk-pr")["activity_rev"]
+            upd_noop = conn.execute("SELECT updated_at FROM hive_tasks WHERE id = ?", (t_bp["id"],)).fetchone()[0]
+            tick()
+            gj.hive_task_update(conn, t_bp["id"], status="blocked")
+            self.assertEqual(gj.hive_get_swarm(conn, "blk-pr")["activity_rev"], rev_noop)
+            self.assertEqual(conn.execute("SELECT updated_at FROM hive_tasks WHERE id = ?", (t_bp["id"],)).fetchone()[0], upd_noop)
+            self.assertTrue(gj.hive_status_data(conn, swarm_ref="blk-pr")["swarms"][0]["report_gate"]["skip_hourly"])
+            # Legacy undecided decision insert + proposal-only edit bump activity_rev (waking report_gate) without touching decided_seq
+            sw_bp = gj.hive_get_swarm(conn, "blk-pr")
+            rev_before_dec_ins = sw_bp["activity_rev"]
+            d_raw_id = conn.execute(
+                "INSERT INTO hive_decisions(swarm_id, title, context_md, status, created_at) "
+                "VALUES (?, 'Legacy open dec', 'ctx', 'open', ?)", (sw_bp["id"], clock[0] - 50),
+            ).lastrowid
+            conn.commit()
+            self.assertGreater(gj.hive_get_swarm(conn, "blk-pr")["activity_rev"], rev_before_dec_ins)
+            self.assertEqual(conn.execute("SELECT decided_seq FROM hive_decisions WHERE id = ?", (d_raw_id,)).fetchone()[0], 0)
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="blk-pr")["swarms"][0]["report_gate"]["skip_hourly"])
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:blk-pr", "Reported legacy open dec", swarm_ref="blk-pr")
+            rev_before_dec_upd = gj.hive_get_swarm(conn, "blk-pr")["activity_rev"]
+            conn.execute("UPDATE hive_decisions SET summary = 'Updated legacy summary' WHERE id = ?", (d_raw_id,))
+            conn.commit()
+            self.assertGreater(gj.hive_get_swarm(conn, "blk-pr")["activity_rev"], rev_before_dec_upd)
+            self.assertEqual(conn.execute("SELECT decided_seq FROM hive_decisions WHERE id = ?", (d_raw_id,)).fetchone()[0], 0)
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="blk-pr")["swarms"][0]["report_gate"]["skip_hourly"])
         finally:
             gj.now = real_now
             conn.close()
