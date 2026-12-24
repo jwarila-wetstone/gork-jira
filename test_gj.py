@@ -6117,6 +6117,40 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             self.assertGreater(gj.hive_get_swarm(conn, "blk-pr")["activity_rev"], rev_before_dec_upd)
             self.assertEqual(conn.execute("SELECT decided_seq FROM hive_decisions WHERE id = ?", (d_raw_id,)).fetchone()[0], 0)
             self.assertFalse(gj.hive_status_data(conn, swarm_ref="blk-pr")["swarms"][0]["report_gate"]["skip_hourly"])
+
+            # (e) Legacy PR INSERT omitting row_gen gets a unique row_gen via trg_prs_ins_gen;
+            #     outdated trigger SQL is replaced transactionally by ensure_hive_schema;
+            #     mixed update containing unchanged status="done" still initializes finished_at once
+            u_leg_pr = "https://github.com/o/r/pull/402"
+            conn.execute("INSERT INTO prs(url, effort_id, repo, number) VALUES (?, ?, 'o/r', 402)", (u_leg_pr, e_bp))
+            conn.commit()
+            rg1 = conn.execute("SELECT row_gen FROM prs WHERE url = ?", (u_leg_pr,)).fetchone()[0]
+            self.assertEqual(len(rg1), 32)
+            conn.execute("DELETE FROM prs WHERE url = ?", (u_leg_pr,))
+            conn.execute("INSERT INTO prs(url, effort_id, repo, number) VALUES (?, ?, 'o/r', 402)", (u_leg_pr, e_bp))
+            conn.commit()
+            rg2 = conn.execute("SELECT row_gen FROM prs WHERE url = ?", (u_leg_pr,)).fetchone()[0]
+            self.assertEqual(len(rg2), 32)
+            self.assertNotEqual(rg1, rg2)
+
+            conn.execute("DROP TRIGGER trg_hive_tasks_upd_seq")
+            conn.execute(
+                "CREATE TRIGGER trg_hive_tasks_upd_seq AFTER UPDATE ON hive_tasks "
+                "WHEN COALESCE(NEW.wait_seq, 0) = COALESCE(OLD.wait_seq, 0) AND NEW.status != OLD.status "
+                "BEGIN UPDATE hive_swarms SET activity_rev = activity_rev + 1 WHERE id = NEW.swarm_id; END"
+            )
+            conn.commit()
+            gj.ensure_hive_schema(conn)
+            upgraded_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_hive_tasks_upd_seq'"
+            ).fetchone()[0]
+            self.assertIn("OLD.pid IS NOT NULL AND NEW.pid IS NULL", upgraded_sql)
+
+            t_done_init = gj.hive_task_create(conn, "blk-pr", "Pre-done", status="done", harness="gemini")
+            self.assertEqual(t_done_init["finished_at"], 0)
+            tick()
+            upd_done = gj.hive_task_update(conn, t_done_init["id"], status="done", result_summary="finalized")
+            self.assertGreater(upd_done["finished_at"], 0)
         finally:
             gj.now = real_now
             conn.close()

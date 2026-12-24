@@ -146,9 +146,14 @@ _db_init_lock = threading.Lock()
 _db_initialized = set()
 
 
-CORE_TRIGGER_NAMES = ("trg_prs_upd_ver",)
-CORE_TRIGGER_STMTS = (
-    """CREATE TRIGGER IF NOT EXISTS trg_prs_upd_ver
+CORE_TRIGGERS = (
+    ("trg_prs_ins_gen", """CREATE TRIGGER trg_prs_ins_gen
+    AFTER INSERT ON prs
+    WHEN COALESCE(NEW.row_gen, '') = ''
+    BEGIN
+        UPDATE prs SET row_gen = lower(hex(randomblob(16))) WHERE url = NEW.url;
+    END"""),
+    ("trg_prs_upd_ver", """CREATE TRIGGER trg_prs_upd_ver
     AFTER UPDATE ON prs
     WHEN COALESCE(NEW.sync_ver, 0) = COALESCE(OLD.sync_ver, 0)
      AND (
@@ -166,8 +171,31 @@ CORE_TRIGGER_STMTS = (
      )
     BEGIN
         UPDATE prs SET sync_ver = COALESCE(OLD.sync_ver, 0) + 1 WHERE url = NEW.url;
-    END""",
+    END"""),
 )
+CORE_TRIGGER_NAMES = tuple(name for name, _ in CORE_TRIGGERS)
+CORE_TRIGGER_STMTS = tuple(sql for _, sql in CORE_TRIGGERS)
+
+
+def _outdated_triggers(conn, wanted_triggers):
+    if not wanted_triggers:
+        return []
+    names = [name for name, _ in wanted_triggers]
+    ph = ",".join("?" * len(names))
+    existing = {
+        r[0]: " ".join((r[1] or "").split())
+        for r in conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN (%s)" % ph,
+            names,
+        )
+    }
+    return [(name, sql) for name, sql in wanted_triggers if existing.get(name) != " ".join(sql.split())]
+
+
+def _sync_triggers(conn, wanted_triggers):
+    for name, sql in _outdated_triggers(conn, wanted_triggers):
+        conn.execute("DROP TRIGGER IF EXISTS %s" % name)
+        conn.execute(sql)
 
 
 def db():
@@ -204,27 +232,24 @@ def db():
                         if c not in ecols:
                             missing.append(("efforts", c, decl))
                     return missing
-                def _missing_core_trgs():
-                    ph = ",".join("?" * len(CORE_TRIGGER_NAMES))
-                    existing = {
-                        r[0] for r in conn.execute(
-                            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (%s)" % ph,
-                            CORE_TRIGGER_NAMES,
-                        )
-                    }
-                    return [name for name in CORE_TRIGGER_NAMES if name not in existing]
                 need_pr_stage_fix = bool(
                     "stage" in {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
                     and conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone()
                 )
-                if _missing_core_cols() or _missing_core_trgs() or need_pr_stage_fix:
+                need_row_gen_backfill = bool(
+                    "row_gen" in {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
+                    and conn.execute("SELECT 1 FROM prs WHERE COALESCE(row_gen, '') = '' LIMIT 1").fetchone()
+                )
+                if _missing_core_cols() or _outdated_triggers(conn, CORE_TRIGGERS) or need_pr_stage_fix or need_row_gen_backfill:
                     with _ImmediateTx(conn):
                         for tbl, c, decl in _missing_core_cols():
                             conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
                         if conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone():
                             conn.execute("UPDATE efforts SET stage = 'ci' WHERE stage = 'pr'")   # pr became ci
-                        for stmt in CORE_TRIGGER_STMTS:
-                            conn.execute(stmt)
+                        conn.execute(
+                            "UPDATE prs SET row_gen = lower(hex(randomblob(16))) WHERE COALESCE(row_gen, '') = ''"
+                        )
+                        _sync_triggers(conn, CORE_TRIGGERS)
                 if hive_tables_exist(conn):
                     ensure_hive_schema(conn)
                 _db_initialized.add(key)
@@ -2803,19 +2828,8 @@ HIVE_SCHEMA_STMTS = (
     "CREATE INDEX IF NOT EXISTS idx_hive_reports_recent ON hive_reports(created_at DESC)",
 )
 
-HIVE_TRIGGER_NAMES = (
-    "trg_hive_tasks_ins_seq",
-    "trg_hive_tasks_upd_seq",
-    "trg_hive_signals_ins_seq",
-    "trg_hive_signals_upd_seq",
-    "trg_hive_decisions_ins_seq",
-    "trg_hive_decisions_ins_rev",
-    "trg_hive_decisions_upd_seq",
-    "trg_hive_decisions_upd_rev",
-)
-
 HIVE_PR_TRIGGER_NAME = "trg_hive_prs_upd_rev"
-HIVE_PR_TRIGGER_STMT = """CREATE TRIGGER IF NOT EXISTS trg_hive_prs_upd_rev
+HIVE_PR_TRIGGER_STMT = """CREATE TRIGGER trg_hive_prs_upd_rev
     AFTER UPDATE ON prs
     WHEN COALESCE(NEW.sync_ver, 0) = COALESCE(OLD.sync_ver, 0)
      AND (
@@ -2840,8 +2854,8 @@ HIVE_PR_TRIGGER_STMT = """CREATE TRIGGER IF NOT EXISTS trg_hive_prs_upd_rev
         );
     END"""
 
-HIVE_TRIGGER_STMTS = (
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_tasks_ins_seq
+HIVE_TRIGGERS = (
+    ("trg_hive_tasks_ins_seq", """CREATE TRIGGER trg_hive_tasks_ins_seq
     AFTER INSERT ON hive_tasks
     WHEN COALESCE(NEW.wait_seq, 0) <= 0
      AND (NEW.status IN ('done', 'pr_open', 'blocked', 'dropped') OR COALESCE(NEW.finished_at, 0) > 0)
@@ -2850,8 +2864,8 @@ HIVE_TRIGGER_STMTS = (
         UPDATE hive_tasks
         SET wait_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
         WHERE id = NEW.id;
-    END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_tasks_upd_seq
+    END"""),
+    ("trg_hive_tasks_upd_seq", """CREATE TRIGGER trg_hive_tasks_upd_seq
     AFTER UPDATE ON hive_tasks
     WHEN COALESCE(NEW.wait_seq, 0) = COALESCE(OLD.wait_seq, 0)
      AND (
@@ -2874,8 +2888,8 @@ HIVE_TRIGGER_STMTS = (
         UPDATE hive_tasks
         SET wait_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
         WHERE id = NEW.id;
-    END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_signals_ins_seq
+    END"""),
+    ("trg_hive_signals_ins_seq", """CREATE TRIGGER trg_hive_signals_ins_seq
     AFTER INSERT ON hive_signals
     WHEN COALESCE(NEW.event_seq, 0) <= 0
     BEGIN
@@ -2883,8 +2897,8 @@ HIVE_TRIGGER_STMTS = (
         UPDATE hive_signals
         SET event_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
         WHERE id = NEW.id;
-    END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_signals_upd_seq
+    END"""),
+    ("trg_hive_signals_upd_seq", """CREATE TRIGGER trg_hive_signals_upd_seq
     AFTER UPDATE ON hive_signals
     WHEN COALESCE(NEW.event_seq, 0) = COALESCE(OLD.event_seq, 0)
      AND NEW.resolved_at IS NOT NULL
@@ -2896,8 +2910,8 @@ HIVE_TRIGGER_STMTS = (
         UPDATE hive_signals
         SET event_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
         WHERE id = NEW.id;
-    END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_decisions_ins_seq
+    END"""),
+    ("trg_hive_decisions_ins_seq", """CREATE TRIGGER trg_hive_decisions_ins_seq
     AFTER INSERT ON hive_decisions
     WHEN COALESCE(NEW.decided_seq, 0) <= 0
      AND NEW.decided_at IS NOT NULL
@@ -2906,14 +2920,14 @@ HIVE_TRIGGER_STMTS = (
         UPDATE hive_decisions
         SET decided_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
         WHERE id = NEW.id;
-    END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_decisions_ins_rev
+    END"""),
+    ("trg_hive_decisions_ins_rev", """CREATE TRIGGER trg_hive_decisions_ins_rev
     AFTER INSERT ON hive_decisions
     WHEN NEW.decided_at IS NULL
     BEGIN
         UPDATE hive_swarms SET activity_rev = COALESCE(activity_rev, 1) + 1 WHERE id = NEW.swarm_id;
-    END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_decisions_upd_seq
+    END"""),
+    ("trg_hive_decisions_upd_seq", """CREATE TRIGGER trg_hive_decisions_upd_seq
     AFTER UPDATE ON hive_decisions
     WHEN COALESCE(NEW.decided_seq, 0) = COALESCE(OLD.decided_seq, 0)
      AND (
@@ -2945,8 +2959,8 @@ HIVE_TRIGGER_STMTS = (
         UPDATE hive_decisions
         SET decided_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
         WHERE id = NEW.id;
-    END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_hive_decisions_upd_rev
+    END"""),
+    ("trg_hive_decisions_upd_rev", """CREATE TRIGGER trg_hive_decisions_upd_rev
     AFTER UPDATE ON hive_decisions
     WHEN COALESCE(NEW.decided_seq, 0) = COALESCE(OLD.decided_seq, 0)
      AND NOT (
@@ -2974,8 +2988,10 @@ HIVE_TRIGGER_STMTS = (
      )
     BEGIN
         UPDATE hive_swarms SET activity_rev = COALESCE(activity_rev, 1) + 1 WHERE id = NEW.swarm_id;
-    END""",
+    END"""),
 )
+HIVE_TRIGGER_NAMES = tuple(name for name, _ in HIVE_TRIGGERS)
+HIVE_TRIGGER_STMTS = tuple(sql for _, sql in HIVE_TRIGGERS)
 
 
 def hive_tables_exist(conn):
@@ -3087,25 +3103,15 @@ def ensure_hive_schema(conn):
                         out.append((tbl, c, decl))
             return out
 
-        def _has_prs_sync_cols():
+        def _wanted_hive_triggers():
+            wanted = list(HIVE_TRIGGERS)
             pcols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
-            return "sync_ver" in pcols and "review_gate_action_required" in pcols
-
-        def _missing_triggers():
-            wanted = list(HIVE_TRIGGER_NAMES)
-            if _has_prs_sync_cols():
-                wanted.append(HIVE_PR_TRIGGER_NAME)
-            ph = ",".join("?" * len(wanted))
-            existing = {
-                r[0] for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (%s)" % ph,
-                    wanted,
-                )
-            }
-            return [name for name in wanted if name not in existing]
+            if "sync_ver" in pcols and "review_gate_action_required" in pcols:
+                wanted.append((HIVE_PR_TRIGGER_NAME, HIVE_PR_TRIGGER_STMT))
+            return wanted
 
         missing = _missing_cols()
-        missing_trgs = _missing_triggers()
+        outdated_trgs = _outdated_triggers(conn, _wanted_hive_triggers())
         need_backfill = False
         if not missing:
             need_backfill = (
@@ -3125,7 +3131,7 @@ def ensure_hive_schema(conn):
                     "SELECT 1 FROM hive_decisions WHERE COALESCE(decided_seq, 0) = 0 AND decided_at IS NOT NULL LIMIT 1"
                 ).fetchone() is not None
             )
-        if missing or missing_trgs or need_backfill:
+        if missing or outdated_trgs or need_backfill:
             with _ImmediateTx(conn):
                 for tbl, c, decl in _missing_cols():
                     conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
@@ -3153,19 +3159,16 @@ def ensure_hive_schema(conn):
                     "COALESCE((SELECT COALESCE(activity_rev, 1) FROM hive_swarms WHERE id = hive_decisions.swarm_id), 1) "
                     "WHERE COALESCE(decided_seq, 0) = 0 AND decided_at IS NOT NULL"
                 )
-                for stmt in HIVE_TRIGGER_STMTS:
-                    conn.execute(stmt)
-                if _has_prs_sync_cols():
-                    conn.execute(HIVE_PR_TRIGGER_STMT)
+                _sync_triggers(conn, _wanted_hive_triggers())
         return
     with _ImmediateTx(conn):
         for stmt in HIVE_SCHEMA_STMTS:
             conn.execute(stmt)
-        for stmt in HIVE_TRIGGER_STMTS:
-            conn.execute(stmt)
+        wanted = list(HIVE_TRIGGERS)
         pcols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
         if "sync_ver" in pcols and "review_gate_action_required" in pcols:
-            conn.execute(HIVE_PR_TRIGGER_STMT)
+            wanted.append((HIVE_PR_TRIGGER_NAME, HIVE_PR_TRIGGER_STMT))
+        _sync_triggers(conn, wanted)
 
 
 def _abs_db_path():
@@ -3708,8 +3711,7 @@ def hive_task_update(conn, task_id, **fields):
         row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
         if not row:
             raise ValueError("no task #%s" % task_id)
-        updates = {k: v for k, v in updates.items() if v != row[k]}
-        if not updates:
+        if not updates or not any(v != row[k] for k, v in updates.items()):
             return dict(row)
         if row["launch_token"] or row["pid"] is not None:
             locked = sorted(k for k in ("worktree", "harness", "branch", "session_id")
