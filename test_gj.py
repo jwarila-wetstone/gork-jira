@@ -6151,6 +6151,67 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             tick()
             upd_done = gj.hive_task_update(conn, t_done_init["id"], status="done", result_summary="finalized")
             self.assertGreater(upd_done["finished_at"], 0)
+
+            # (f) Existing-row row_gen backfill preserves existing row_gen and sync_ver and stays stable across re-init;
+            #     custom trigger colliding with a managed trigger name raises migration conflict without deleting it
+            conn.execute("DROP TRIGGER trg_prs_ins_gen")
+            conn.executemany(
+                "INSERT INTO prs(url, effort_id, repo, number, row_gen, sync_ver) VALUES (?, ?, 'o/r', ?, ?, 7)",
+                [
+                    ("https://github.com/o/r/pull/410", e_bp, 410, ""),
+                    ("https://github.com/o/r/pull/411", e_bp, 411, ""),
+                    ("https://github.com/o/r/pull/412", e_bp, 412, "a" * 32),
+                ],
+            )
+            conn.commit()
+            gj._db_initialized.clear()
+            c_reinit = gj.db()
+            try:
+                rows_bf = [
+                    (r["row_gen"], r["sync_ver"])
+                    for r in c_reinit.execute(
+                        "SELECT row_gen, sync_ver FROM prs WHERE number IN (410, 411, 412) ORDER BY number"
+                    )
+                ]
+                self.assertEqual(len({rg for rg, _ in rows_bf}), 3)
+                self.assertTrue(all(len(rg) == 32 and sv == 7 for rg, sv in rows_bf))
+                self.assertEqual(rows_bf[2][0], "a" * 32)
+            finally:
+                c_reinit.close()
+            gj._db_initialized.clear()
+            c_reinit2 = gj.db()
+            try:
+                rows_bf2 = [
+                    (r["row_gen"], r["sync_ver"])
+                    for r in c_reinit2.execute(
+                        "SELECT row_gen, sync_ver FROM prs WHERE number IN (410, 411, 412) ORDER BY number"
+                    )
+                ]
+                self.assertEqual(rows_bf2, rows_bf)
+            finally:
+                c_reinit2.close()
+
+            conn.execute("DROP TRIGGER trg_prs_ins_gen")
+            conn.execute("CREATE TABLE custom_user_t(id INTEGER)")
+            conn.execute(
+                "CREATE TRIGGER trg_prs_ins_gen AFTER INSERT ON custom_user_t "
+                "BEGIN SELECT 1; END"
+            )
+            conn.commit()
+            gj._db_initialized.clear()
+            with self.assertRaises(RuntimeError) as rctx:
+                gj.db().close()
+            self.assertIn("migration conflict", str(rctx.exception))
+            still_custom = conn.execute(
+                "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_prs_ins_gen'"
+            ).fetchone()
+            self.assertIsNotNone(still_custom)
+            self.assertEqual(still_custom["tbl_name"], "custom_user_t")
+            conn.execute("DROP TRIGGER trg_prs_ins_gen")
+            conn.execute("DROP TABLE custom_user_t")
+            conn.commit()
+            gj._db_initialized.clear()
+            gj.db().close()
         finally:
             gj.now = real_now
             conn.close()
