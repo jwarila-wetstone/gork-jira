@@ -4966,6 +4966,56 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
     }
     onCloseFn();
   }
+  // Failed or rejected-stale initial GET must keep pending actions until the first valid sync arrives (and finalize on that sync)
+  for (const [failMode, kind, testId] of [['network_err', 'doc', 16], ['network_err', 'focus_reply', 17], ['stale_get', 'doc', 18], ['stale_get', 'focus_reply', 19]]) {
+    const baseRec = { ...freshDocDec, id: testId };
+    const staleRec = { ...staleDocDec, id: testId, lineage: baseRec.lineage };
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [baseRec], recent_decisions: [] });
+    const pSeedR = evo.open(testId, sandbox.window.HiveHost);
+    pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => baseRec });
+    await pSeedR;
+    listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+    onCloseFn();
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [staleRec], recent_decisions: [] });
+    focusHits = 0;
+    const beforeRecCalls = fetchCalls.length;
+    const pRecover = evo.open(testId, sandbox.window.HiveHost, kind === 'focus_reply' ? { focusReply: true } : { docIdx: 0 });
+    const detailRec = pending[pending.length - 1];
+    if (failMode === 'network_err') detailRec.reject(new Error('temporary network failure'));
+    else detailRec.resolve({ ok: true, status: 200, json: async () => staleRec });
+    await pRecover;
+    if (evo.activeDecision(testId)) throw new Error(`expected empty session.dec after ${failMode}`);
+    evo.sync({ open_decisions: [{ ...baseRec, revision: 5 }], recent_decisions: [] });
+    if (kind === 'focus_reply') {
+      if (focusHits !== 1) throw new Error(`${failMode} lost pendingFocusReply before first valid sync: ` + focusHits);
+    } else {
+      const docCount = fetchCalls.slice(beforeRecCalls).filter(f => f.url === `/api/decision/doc?id=${testId}&idx=0`).length;
+      if (docCount !== 1) throw new Error(`${failMode} lost pendingDocIdx before first valid sync: ` + docCount);
+    }
+    onCloseFn();
+  }
+  // Once detail GET has settled and the first valid sync lacks the doc/textarea, a later sync must NOT late-trigger pending actions
+  {
+    const baseFin = { ...freshDocDec, id: 20 };
+    const staleFin = { ...staleDocDec, id: 20, lineage: baseFin.lineage };
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [baseFin], recent_decisions: [] });
+    const pSeed20 = evo.open(20, sandbox.window.HiveHost);
+    pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => baseFin });
+    await pSeed20;
+    listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+    onCloseFn();
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [staleFin], recent_decisions: [] });
+    const before20 = fetchCalls.length;
+    const pFin = evo.open(20, sandbox.window.HiveHost, { docIdx: 0 });
+    pending[pending.length - 1].reject(new Error('temporary network failure'));
+    await pFin;
+    evo.sync({ open_decisions: [{ ...baseFin, revision: 4, lineage: { ...baseFin.lineage, docs: [] } }], recent_decisions: [] });
+    evo.sync({ open_decisions: [{ ...baseFin, revision: 5 }], recent_decisions: [] });
+    if (fetchCalls.slice(before20).some(f => f.url.startsWith('/api/decision/doc'))) {
+      throw new Error('pendingDocIdx survived past first valid sync after settled GET');
+    }
+    onCloseFn();
+  }
   footPart.querySelector = () => null;
 
   // Cross-repo doc_id mismatch (same idx, display_path, label, and proposal_rev) is rejected without rendering stale doc
