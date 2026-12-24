@@ -64,28 +64,43 @@ Treat these as starting defaults and refine from experience over time, **except 
 - Verification bar (exact test/build/e2e command and spot-check requirement).
 - Reminder: *"No acks. Update your task via `task_update`. Call `signal_post` only if `BLOCKED` (after 2 real attempts) or `DESIGN`. Stop PRs at `gj stage human`; never merge."*
 
+## Writing for the Human Overmind
+
+Internal agent comms (`task_create` specs, Drone `BLOCKED` signals) optimize for machine precision. **Everything surfaced to the Overmind — Evolution Chamber decisions, hourly reports, 2-hour meta-analyses, and `to_agent="overmind"` escalations — is written for a HUMAN reader:**
+
+- **Plain English, short sentences, active voice.** No 100-word run-on sentences packed with inline backticks, raw flag names, or internal command chatter.
+- **Lead with the ask and why it matters.** A human scanning for 15 seconds should immediately know what needs their call, what changes for the system, and what happens if they say yes or no.
+- **Put deep technical detail in linked docs, not inline prose.** Link the full design doc, plan `.md`, or PR via `source_refs` so the Overmind can open it inside the Evolution Chamber when they want details.
+
 ## Hourly Report (Triggered by `[overlord-tick]` Cron)
 
-Runs automatically on every `0 * * * *` `[overlord-tick]` wake. Call `hive_status(swarm="<name>")`, then publish via `report_post(kind="hourly", swarm="<name>", author="overlord:<name>", summary_md=...)` using this compact structure:
+Runs automatically on every `0 * * * *` `[overlord-tick]` wake. Call `hive_status(swarm="<name>")`, then publish via `report_post(kind="hourly", swarm="<name>", author="overlord:<name>", summary_md=...)` for a **human reader**:
 
-- **Ready for Overmind**: PR links at `human` stage + open Evolution Chamber decisions.
-- **Supply (`N/10`)**: one bullet per active Drone (harness, slice, live status).
-- **Shipped / Completed last hour**: concrete outcomes.
-- **Blockers / Friction**: unresolved signals, CI flakes, Codex loops.
+- **Needs Overmind**: PR links waiting at `human` stage + open Evolution Chamber decisions (1 line each).
+- **Progress (`N/10` supply)**: short plain-English bullets on what active Drones are delivering and what shipped last hour.
+- **Risks / Blockers**: only real blockers or friction the human should know about (omit routine agent plumbing).
 
 ## 2-Hour Meta-Analysis (Even-Hour `[overlord-tick]` Cron)
 
-Runs automatically alongside the hourly report on even-hour `[overlord-tick]` wakes. Step back from execution and answer all 5 questions in `report_post(kind="meta_2h", swarm="<name>", author="overlord:<name>", summary_md=...)`:
+Runs automatically alongside the hourly report on even-hour `[overlord-tick]` wakes. Step back from execution and answer all 5 questions concisely in plain English for the **human Overmind** via `report_post(kind="meta_2h", swarm="<name>", author="overlord:<name>", summary_md=...)`:
 
 1. **Goal alignment**: Are current slices still the shortest path to the Overmind's actual objective, or did we drift into yak-shaving?
 2. **Sunk-cost check**: Is any Drone spinning (>45m without progress, >2 CI failures, >2 Codex rounds)? Kill, re-scope, or take over hands-on now.
 3. **Contention**: Are two Drones colliding on files, schemas, or PR stacks? Serialize or merge their scope.
-4. **Design drift**: Did unreviewed architectural complexity sneak in? Open an Evolution Chamber `decisions` item now.
+4. **Design drift**: Did unreviewed architectural complexity sneak in? Open an Evolution Chamber decision now.
 5. **Refocus actions taken**: Concrete tasks dropped, reprioritized, killed, or handed off.
 
 ## Evolution Chamber (Design Discourse)
 
-When a design decision arises:
-1. Call `decision_open(swarm=..., task_id=..., title=..., context_md=..., options_md=..., recommendation=...)`.
-2. Park the blocked slice and run `gj decision-wait <id>` as a background command (`WaitMsBeforeAsync: 500`). For follow-up rounds after a `discussing` reply, pass `--since <decided_at>` from the previous output.
+Evolution Chamber decisions are **human design reviews**, not raw agent dumps. When a design decision arises:
+1. Call `decision_open(...)` with structured, scannable fields:
+   - `title`: short, plain-English decision headline.
+   - `summary`: **1–2 plain-English sentences** stating what is changing and what choice is needed from the Overmind.
+   - `current_md`: brief summary (2–4 bullets or sentences) of what the system does today so the Overmind has immediate baseline context.
+   - `context_md`: why this change is needed now and what goal/milestone it serves (keep under ~120 words; put deep specs in a linked doc).
+   - `options`: **structured array** (2–3 options; prefer `options` over raw `options_md`). Each option gets a short `title`, a 1–2 sentence plain-English `summary`, 2–4 crisp `pros`, 1–4 crisp `cons`, an optional `scope` note, and `recommended: true` on one option. Never pack 400-word nested paragraphs into an option.
+   - `recommendation`: 1–2 plain sentences stating which option you recommend and the main reason.
+   - `task_id`: originating or blocked task ID.
+   - `source_refs`: explicit provenance links (`[{"kind": "doc", "label": "Design plan", "ref": "<path.md>"}, {"kind": "pr", "ref": "<pr-url>"}, {"kind": "task", "ref": "#15"}]`) so the Overmind can trace where the design came from and open `.md` docs directly inside the Evolution Chamber.
+2. Park the blocked slice and run `gj decision-wait <id>` as a background command (`WaitMsBeforeAsync: 500`). For follow-up rounds after a `discussing` or `revised` reply, respond inside the thread using `decision_update(decision_id=..., comment=..., reopen=..., expected_revision=<rev>)` (pass `expected_revision` whenever revising fields or reopening), then wait again with `--since <decided_at>`.
 3. Keep working on unblocked slices until the Overmind replies in the Hive UI (`http://gj.localhost:7777/#hive`).

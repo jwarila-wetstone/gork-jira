@@ -429,37 +429,86 @@
     </section>`;
   }
 
-  // ---- Evolution Chamber
-  const DEC_CHIP = {approved: 'ok', rejected: 'bad', revised: 'merged'};
+  // ---- Evolution Chamber (compact triage card on #hive; full review opens in HiveUI.evolution drawer)
+  const DEC_CHIP = {open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged'};
   const okHeight = h => (/^\d+(?:\.\d+)?px$/.test(h || '') ? h : '');
+
+  function decisionSummary(d) {
+    if (d.summary && String(d.summary).trim()) return String(d.summary).trim();
+    const raw = String(d.context_md || '').replace(/\r\n?/g, '\n').trim();
+    if (!raw) return '';
+    const firstPara = raw.split(/\n\s*\n/)[0] || raw;
+    return firstPara.length > 220 ? firstPara.slice(0, 219).trimEnd() + '…' : firstPara;
+  }
+
+  function decisionProvenanceHtml(d, host) {
+    const {esc} = host;
+    const lin = d.lineage || {};
+    const chips = [];
+    if (d.swarm_name) {
+      const origin = d.swarm_repo_name ? `${d.swarm_name} · ${d.swarm_repo_name}` : d.swarm_name;
+      chips.push(`<span class="chip z-evo-chip-origin" title="${esc(d.swarm_goal || origin)}">${esc(origin)}</span>`);
+    }
+    const tasks = Array.isArray(lin.tasks) ? lin.tasks : [];
+    if (tasks.length) {
+      tasks.slice(0, 2).forEach(t => {
+        const lbl = t.assignee ? `#${t.id} ${t.assignee}` : `#${t.id}`;
+        chips.push(`<span class="chip z-evo-chip-task" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" title="Inspect Drone #${esc(t.id)}: ${esc(t.title)}">${esc(lbl)}</span>`);
+      });
+    } else if (d.task_id) {
+      chips.push(`<span class="chip z-evo-chip-task" data-hive-act="inspect" data-id="${esc(d.task_id)}" role="button" tabindex="0" title="Inspect Drone #${esc(d.task_id)}">#${esc(d.task_id)}</span>`);
+    }
+    const prs = Array.isArray(lin.prs) ? lin.prs : [];
+    prs.slice(0, 2).forEach(p => {
+      const lbl = p.label || (p.number ? `PR #${p.number}` : 'PR');
+      if (p.url) chips.push(`<a class="chip z-evo-chip-pr" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer" title="${esc(p.title || lbl)}">${esc(lbl)}</a>`);
+    });
+    const docs = (Array.isArray(lin.docs) ? lin.docs : []).filter(x => x.readable);
+    docs.slice(0, 2).forEach(doc => {
+      chips.push(`<button class="chip z-evo-chip-doc" data-evo-open="${esc(d.id)}" data-doc-idx="${esc(doc.idx)}" title="Open ${esc(doc.display_path)}">${esc(doc.label)}</button>`);
+    });
+    return chips.length ? `<div class="z-evo-prov">${chips.join('')}</div>` : '';
+  }
 
   function decisionHtml(d, host, icons) {
     const {esc, ago} = host;
-    const height = okHeight((decView[d.id] || {}).height);
     const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id) ? ' disabled' : '';
-    // The HTML parser drops one newline right after <textarea>; emit one so a draft's own leading newline survives.
-    return `<div class="dec" data-dec-id="${esc(d.id)}">
-      <div class="drow">${icons.caste('evo', 16)}<span class="dtitle">#${esc(d.id)} ${esc(d.title)}</span>
-        ${d.swarm_name ? `<span class="chip">${esc(d.swarm_name)}</span>` : ''}
-        ${d.task_id ? `<span class="chip" data-hive-act="inspect" data-id="${esc(d.task_id)}" role="button" tabindex="0" title="Inspect Drone #${esc(d.task_id)}">#${esc(d.task_id)}</span>` : ''}
-        <span class="chip warn">${esc(d.status)}</span><span class="age">${ago(d.created_at)}</span></div>
-      ${d.context_md ? `<div class="md">${renderMarkdown(d.context_md)}</div>` : ''}
-      ${d.options_md ? `<div class="md"><h4>Options</h4>${renderMarkdown(d.options_md)}</div>` : ''}
-      ${d.recommendation ? `<div class="md"><h4>Recommendation</h4>${renderMarkdown(d.recommendation)}</div>` : ''}
-      ${d.overmind_reply ? `<div class="md z-overmind-reply"><b>Overmind</b>${renderMarkdown(d.overmind_reply)}</div>` : ''}
-      <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to decision #${esc(d.id)}"${height ? ` style="height:${height}"` : ''} placeholder="Overmind feedback, conditions, or direction… (⌘/Ctrl+Enter to send as Discuss)">\n${esc(decDrafts[d.id] ?? '')}</textarea>
+    const summary = decisionSummary(d);
+    const rec = d.recommendation ? mdPreview(d.recommendation, 130) : '';
+    const comments = Array.isArray(d.comments) ? d.comments : [];
+    const lastComment = comments.length ? comments[comments.length - 1] : null;
+    const lastAuthor = lastComment
+      ? ((lastComment.role === 'human' || (!lastComment.role && String(lastComment.author || '').toLowerCase() === 'overmind'))
+        ? 'Overmind' : String(lastComment.author || 'agent'))
+      : '';
+    const replyPreview = lastComment
+      ? (lastComment.body ? `${lastAuthor}: ${mdPreview(lastComment.body, 110)}` : '')
+      : (d.overmind_reply ? `Overmind: ${mdPreview(d.overmind_reply, 110)}` : '');
+    const optsCount = (HiveUI.evolution && typeof HiveUI.evolution.parseOptions === 'function')
+      ? HiveUI.evolution.parseOptions(d).length
+      : (Array.isArray(d.options) ? d.options.length : 0);
+    return `<div class="dec z-dec-triage" data-dec-id="${esc(d.id)}">
+      <div class="drow">${icons.caste('evo', 16)}
+        <span class="dtitle z-evo-open-link" data-evo-open="${esc(d.id)}" role="button" tabindex="0">#${esc(d.id)} ${esc(d.title)}</span>
+        ${optsCount ? `<span class="chip">${optsCount} options</span>` : ''}
+        <span class="chip ${DEC_CHIP[d.status] || 'warn'}">${esc(d.status)}</span>
+        <span class="age">${ago(d.created_at)}</span>
+      </div>
+      ${decisionProvenanceHtml(d, host)}
+      ${summary ? `<div class="z-evo-triage-sum md">${renderMarkdown(summary)}</div>` : ''}
+      ${rec ? `<div class="z-evo-triage-rec"><b>Recommended:</b> ${esc(rec)}</div>` : ''}
+      ${replyPreview ? `<div class="z-evo-triage-reply">${esc(replyPreview)}</div>` : ''}
       <div class="dacts">
-        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_transfusion.png')} Approve</button>
-        <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_neural.png')} Discuss</button>
-        <button class="btn sm z-cmd-btn" data-dec-act="revised" data-id="${esc(d.id)}"${busy}>${icons.caste('evo')} Revise</button>
-        <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_explode.png')} Reject</button>
+        <button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(d.id)}">${icons.caste('evo')} Review &amp; Decide</button>
+        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-dec-quick="1" data-id="${esc(d.id)}" data-prop-rev="${esc(Number(d.proposal_rev || 1))}"${busy}>${image('/static/hive/sc2_transfusion.png')} Quick Approve</button>
+        <button class="btn sm z-cmd-btn" data-evo-open="${esc(d.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Discuss</button>
       </div>
     </div>`;
   }
 
   function resolvedDecisionHtml(d, host) {
     const {esc, ago} = host;
-    return `<div class="dec z-dec-resolved ${esc(d.status)}">
+    return `<div class="dec z-dec-resolved ${esc(d.status)}" data-evo-open="${esc(d.id)}" role="button" tabindex="0" title="Open decision #${esc(d.id)}">
       <div class="drow"><span class="dtitle">#${esc(d.id)} ${esc(d.title)}</span>
         ${d.swarm_name ? `<span class="chip">${esc(d.swarm_name)}</span>` : ''}
         <span class="chip ${DEC_CHIP[d.status] || ''}">${esc(d.status)}</span><span class="age">${ago(d.decided_at || d.created_at)}</span></div>
@@ -596,6 +645,7 @@
   const FOCUS_KEYS = [
     ['decInput', 'data-dec-input'],
     ['decAct', 'data-dec-act'],
+    ['evoOpen', 'data-evo-open'],
     ['hiveToggle', 'data-hive-toggle'],
     ['repFilter', 'data-rep-filter'],
     ['hiveAct', 'data-hive-act'],
@@ -650,13 +700,17 @@
     h.scrollTop = st.scrollTop;
   }
 
-  function pruneDrafts(openDecisions) {
+  function pruneDrafts(openDecisions, recentDecisions) {
     const openIds = new Set((openDecisions || []).map(d => String(d.id)));
-    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) clearDraft(id); });
-    Object.keys(decView).forEach(id => { if (!openIds.has(id)) delete decView[id]; });
+    const keep = id => openIds.has(id) || Boolean(
+      HiveUI.evolution && typeof HiveUI.evolution.keepActiveOpen === 'function'
+      && HiveUI.evolution.keepActiveOpen(id, recentDecisions)
+    );
+    Object.keys(decDrafts).forEach(id => { if (!keep(id)) clearDraft(id); });
+    Object.keys(decView).forEach(id => { if (!keep(id)) delete decView[id]; });
     if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
       document.querySelectorAll('[data-dec-input]').forEach(el => {
-        if (!openIds.has(String(el.dataset.decInput))) el.value = '';
+        if (!keep(String(el.dataset.decInput))) el.value = '';
       });
     }
   }
@@ -670,7 +724,10 @@
     const topo = HiveUI.topology || {};
     const st = captureState(h);
     // Forget drafts of decisions that were resolved elsewhere (CLI, MCP, another tab).
-    pruneDrafts(hiveData.open_decisions);
+    pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
+    if (HiveUI.evolution && typeof HiveUI.evolution.pruneDrafts === 'function') {
+      HiveUI.evolution.pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
+    }
 
     const swarms =(hiveData.swarms || []).map(s => swarmHtml(s, q, host, icons, topo)).join('');
     const swarmsHtml = swarms || ((hiveData.swarms || []).length
@@ -688,9 +745,12 @@
     restoreState(h, st);
   }
 
-  function clearDraft(id) {
-    delete decDrafts[id];
-    delete decView[id];
+  function clearDraft(id, submittedRaw) {
+    const key = String(id);
+    if (submittedRaw === undefined || decDrafts[key] === submittedRaw) {
+      delete decDrafts[key];
+      delete decView[key];
+    }
   }
 
   function handleClick(ev, host) {
@@ -710,7 +770,7 @@
       if ((ev.key !== 'Enter' && ev.key !== ' ') || ev.metaKey || ev.ctrlKey || ev.altKey) return;
       const el = ev.target;
       if (!el || typeof el.matches !== 'function') return;
-      if (!el.matches('#hive [role="button"][data-hive-toggle], #hive [role="button"][data-hive-act]')) return;
+      if (!el.matches('#hive [role="button"][data-hive-toggle], #hive [role="button"][data-hive-act], #hive [role="button"][data-evo-open]')) return;
       ev.preventDefault();
       el.click();
     });
