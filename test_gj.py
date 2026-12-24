@@ -141,6 +141,13 @@ class Misc(unittest.TestCase):
         finally:
             gj.TARGETS["claude"], gj.MCP_TARGETS["claude"] = prev_t, prev_m
 
+    def test_instructions_review_threads(self):
+        text = " ".join(gj.INSTRUCTIONS.split())
+        self.assertIn("Resolve **all** Codex review threads", text)
+        self.assertIn("resolveReviewThread", text)
+        self.assertIn('"wontfix"', text)
+        self.assertIn("Do **not** resolve human-posted threads", text)
+
     def test_service_plist(self):
         import plistlib
         p = plistlib.loads(gj.service_plist(8080, script="/x/gj", python="/usr/bin/python3",
@@ -450,6 +457,42 @@ class Codex(unittest.TestCase):
         self.assertEqual(len(polls), 2)
         self.assertIn("1 finding(s). Rounds with findings: 1 of 3", out.getvalue())
         self.assertIn("- x.py:7\n  Bug: Off by one.", out.getvalue())
+        self.assertIn("Resolve every Codex review thread", out.getvalue())
+        self.assertIn('"wontfix"', out.getvalue())
+        self.assertIn("Leave human-posted threads unresolved", out.getvalue())
+
+    def test_wait_clean_after_findings(self):
+        import io, contextlib
+        prior = {"submitted_at": "2026-11-03T00:05:00Z", "id": 8, "body": self.R}
+        ask = {"created_at": "2026-11-03T01:00:00Z", "body": "@codex review"}
+        clean = {"created_at": "2026-11-03T01:05:00Z",
+                 "body": self.R + "\n\nCodex Review: Didn't find any major issues."}
+
+        def run_case(reviews, comments):
+            def items(path):
+                if path.endswith("/issues/1/comments"):
+                    return comments
+                if path.endswith("/pulls/1/reviews"):
+                    return reviews
+                return []
+            real = gj.gh_items, gj.run, gj.time.sleep
+            gj.gh_items, gj.run, gj.time.sleep = items, lambda *a, **k: "OPEN", lambda s: None
+            args = type("A", (), dict(pr="https://github.com/a/b/pull/1", request=False, timeout=5,
+                                      interval=0, id=None))
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    gj.cmd_codex_wait(args)
+            finally:
+                gj.gh_items, gj.run, gj.time.sleep = real
+            return out.getvalue()
+
+        first_clean = run_case([], [ask, clean])
+        self.assertIn("no major issues. The loop is done.", first_clean)
+        self.assertNotIn("earlier rounds", first_clean)
+
+        after_findings = run_case([prior], [ask, clean])
+        self.assertIn("earlier rounds are resolved", after_findings)
 
 
 class CI(unittest.TestCase):
@@ -885,6 +928,7 @@ class MergeWait(unittest.TestCase):
         code, out = self.watch([self.view()], reviews=[theirs, lgtm], comments=[bot, ask])
         self.assertEqual(code, 1)
         self.assertIn("dana commented:\n  a few nits\n- x.py:3\n  rename this", out)
+        self.assertIn("Leave human-posted threads unresolved for the poster to resolve.", out)
         self.assertNotIn("codex[bot]", out)
         self.assertNotIn("@codex", out)
         self.assertNotIn("sam", out)   # a bare approval is not feedback

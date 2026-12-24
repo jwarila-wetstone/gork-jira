@@ -1497,7 +1497,8 @@ def cmd_codex_wait(args):
                 n = receipts.index(r) + 1
                 if r["clean"]:
                     record(url, "codex", "clean", {"round": n})
-                    print("Codex review %d on %s: no major issues. The loop is done." % (n, url))
+                    extra = " Make sure all Codex review threads from earlier rounds are resolved." if rounds else ""
+                    print("Codex review %d on %s: no major issues.%s The loop is done." % (n, url, extra))
                     return
                 found = gh_items("repos/%s/pulls/%s/reviews/%s/comments" % (repo, num, r["id"])) or []
                 record(url, "codex", "findings", {"round": n, "findings": [
@@ -1505,6 +1506,9 @@ def cmd_codex_wait(args):
                 print("Codex review %d on %s: %d finding(s). Rounds with findings: %d of %d.\n"
                       % (n, url, len(found), rounds, CODEX_ROUNDS))
                 print("\n".join(codex_finding(c) for c in found) or "(no inline comments; see the PR)")
+                print("\nResolve every Codex review thread: fix the finding and resolve it, or comment"
+                      ' "wontfix" explaining why and resolve it. Leave human-posted threads unresolved'
+                      " for the poster to resolve.")
                 if rounds >= CODEX_ROUNDS:
                     print("\nThat was the last round: fix what is real, then `gj stage human`.")
                 return
@@ -1765,8 +1769,9 @@ def cmd_merge_wait(args):
                 for c in inline:
                     print(codex_finding(c))
             print("\nAddress what is real (`gj stage build`, fix, verify) and reply on each thread with what you"
-                  " changed or why not. Push, run the CI loop (`gj stage final`), then `gj stage human` and"
-                  " `gj merge-wait` again. If nothing needs a change, just run `gj merge-wait` again.")
+                  " changed or why not. Leave human-posted threads unresolved for the poster to resolve. Push,"
+                  " run the CI loop (`gj stage final`), then `gj stage human` and `gj merge-wait` again. If"
+                  " nothing needs a change, just run `gj merge-wait` again.")
             sys.exit(1)
         if v and v["mergeable"] == "CONFLICTING" and not reported(url, "conflict", v["headRefOid"]):
             record(url, "merge", "conflict", {"sha": v["headRefOid"]})
@@ -8243,11 +8248,14 @@ For building work, do this without being asked:
      your turn meanwhile. Elsewhere, run it in the foreground with a 45-minute command timeout. Never
      write your own sleep or polling loop.
    - If it reports no major issues, the loop is done.
-   - Otherwise fix the real findings and re-run the verification the fix touches. Reply on the thread to
-     any finding you disagree with, saying why. Push, then run `gj codex-wait --request`: it comments
-     `@codex review` and waits for the next round.
-   - Stop after 3 rounds with findings, or sooner when nothing Codex raises is a real problem. Then run
-     `gj stage final`. If `gj codex-wait` times out, tell the user and stop.
+   - Otherwise fix the real findings and re-run the verification the fix touches. Resolve **all** Codex
+     review threads (via GitHub GraphQL `resolveReviewThread`, leaving any human-posted threads
+     unresolved): for fixed findings, reply and resolve the thread; for any finding you disagree with,
+     comment `"wontfix"` explaining why and resolve the thread. Push, then run `gj codex-wait --request`:
+     it comments `@codex review` and waits for the next round.
+   - Stop after 3 rounds with findings, or sooner when nothing Codex raises is a real problem. Verify every
+     Codex review thread is resolved before running `gj stage final`. If `gj codex-wait` times out, tell
+     the user and stop.
 5. **Merge watch.** Once the PR is with the human reviewer, run `gj merge-wait` as a background
    command in Claude Code and Antigravity and end your turn. Elsewhere, skip it: gj follows the merge
    on its own. It polls GitHub without using tokens while checks or `review-gate` are still pending or
@@ -8257,9 +8265,9 @@ For building work, do this without being asked:
      auto-merge off): `gj merge-wait` prints the `review-gate` verdict and reasons (if any) and exits.
      Summarize what the human needs to do and stop — do not re-run `gj merge-wait`.
    - Feedback from a reviewer, or changes requested: it prints each comment. Address what is real
-     (`gj stage build`, fix, verify) and reply on each thread with what you changed or why not. Push, run
-     the CI loop (`gj stage final`), then `gj stage human` and `gj merge-wait` again. Don't start another
-     Codex round.
+     (`gj stage build`, fix, verify) and reply on each thread with what you changed or why not. Do **not**
+     resolve human-posted threads — leave them to be resolved by the poster. Push, run the CI loop
+     (`gj stage final`), then `gj stage human` and `gj merge-wait` again. Don't start another Codex round.
    - A merge conflict: merge or rebase onto the base branch, resolve, re-run the checks it touched, push,
      and continue from the CI loop as above.
    - A required check failing: the CI loop (`gj stage final`), then `gj stage human` and `gj merge-wait`
