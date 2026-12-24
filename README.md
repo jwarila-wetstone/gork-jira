@@ -121,7 +121,7 @@ gj note text... [--id N]          gj edit --id N [--title|--epic|--prompt]
 gj ls [-a] [-s] [--json]          gj resume N          gj rm N
 gj sync [--all]                   gj serve [--port 7777] [--open]
 gj service install|uninstall|status [--port 7777] [--open]
-gj codex-wait [PR] [--request] [--timeout 40]   # wait for Codex's next review and print it
+gj codex-wait [PR] [--request] [--timeout 40] [--ack-timeout 10]  # wait for Codex's next review (fails fast on no pickup)
 gj ci-wait [PR] [--timeout 60]                 # wait for required checks; print failures and logs
 gj merge-wait [PR] [--timeout 4320]            # watch a PR until it merges or hands off to a human
 gj hive [SWARM] [--json]                       # show Swarms, supply, Drones, signals, and decisions
@@ -140,12 +140,13 @@ gj mcp                               # stdio MCP server exposing SQL + Hive coor
 
 Commands with no `--id` act on the effort registered by the calling agent session.
 
-Stages are plan › build › verify › review › ci › codex › final › human › merge. A PR opens ready
-for review so Codex runs while CI goes green (`ci`), then `codex` handles any findings and CI
-goes green again after review commits (`final`). `gj ci-wait` treats `review-gate` `ACTION_REQUIRED`
-as human approval needed rather than a CI failure. In `human` the agent runs `gj merge-wait` in
-the background. It polls GitHub without using tokens while checks or `review-gate` are pending or
-auto-merge is enabled, wakes the agent for feedback, merge conflicts, or failing CI checks, and
+Stages are plan › build › verify › review › codex › ci › human › merge. A PR opens ready
+for review so Codex and CI start together; `codex` runs first (typically 3–5 min) so review fixes land
+before waiting on full CI (`ci`). `gj codex-wait` fails fast (exit 4) when GitHub Codex is not enabled
+on the repo, a PR is draft, or no pickup occurs within `--ack-timeout`. `gj ci-wait` treats `review-gate`
+`ACTION_REQUIRED` as human approval needed rather than a CI failure. In `human` the agent runs
+`gj merge-wait` in the background. It polls GitHub without using tokens while checks or `review-gate` are
+pending or auto-merge is enabled, wakes the agent for feedback, merge conflicts, or failing CI checks, and
 exits cleanly to hand off to the user once the PR needs human approval (`review-gate`
 `ACTION_REQUIRED` or `REVIEW_REQUIRED`) or is ready to merge with auto-merge off. The board doesn't
 count the watch as the agent working. `gj install` writes the full rules.
@@ -160,6 +161,7 @@ the dashboard groups efforts by epic.
 | `GJ_DB` | `~/.local/share/gj/gj.db` | database path |
 | `GJ_STALE_DAYS` | `3` | days without activity before a PR counts as stale |
 | `GJ_PORT` | `7777` | dashboard port |
+| `GJ_NO_CODEX_REPOS` | *(empty)* | comma-separated `owner/repo` list where `gj codex-wait` skips immediately |
 
 ## Tests
 

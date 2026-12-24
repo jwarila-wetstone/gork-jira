@@ -40,8 +40,9 @@ AGENTS = ("claude", "codex", "grok", "gemini")
 STATUSES = ("active", "review", "blocked", "done", "dropped")
 OPEN_STATUSES = ("active", "review", "blocked")
 # The path every effort follows. Agents report plan..review with `gj stage`;
-# pr, codex, human and merge also follow from GitHub state.
-STAGES = ("plan", "build", "verify", "review", "ci", "codex", "final", "human", "merge")
+# codex, ci, human and merge also follow from GitHub state.
+STAGES = ("plan", "build", "verify", "review", "codex", "ci", "human", "merge")
+STAGE_ALIASES = {"final": "ci", "pr": "codex"}
 PR_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
 
 SCHEMA = """
@@ -674,21 +675,23 @@ def cmd_status(args):
 def cmd_stage(args):
     conn = db()
     e = current_effort(conn, args)
-    fields = {"stage": args.stage, "stage_at": now()}
+    stage = STAGE_ALIASES.get(args.stage, args.stage)
+    fields = {"stage": stage, "stage_at": now()}
     if args.note is not None:
         fields["note"] = args.note
     if e["status"] in ("blocked", "done", "dropped"):
         fields["status"] = "active"
         log_event(conn, e["id"], "status", "active", "reported a stage")
     touch(conn, e["id"], **fields)
-    log_event(conn, e["id"], "stage", args.stage, args.note)
+    log_event(conn, e["id"], "stage", stage, args.note)
     conn.commit()
-    print("gj: #%d stage -> %s" % (e["id"], args.stage))
+    print("gj: #%d stage -> %s" % (e["id"], stage))
 
 
 def stage_of(e):
     """The furthest stage the effort has reached: the agent's report, or GitHub's if further."""
-    s = e.get("stage") or ""
+    raw = e.get("stage") or ""
+    s = STAGE_ALIASES.get(raw, raw)
     rank = STAGES.index(s) if s in STAGES else -1
     last_pr = max([p["pr_updated_at"] for p in e["prs"]] or [0])
     if s and (e.get("stage_at") or 0) > last_pr:
@@ -699,11 +702,11 @@ def stage_of(e):
         if STAGES.index(x) > rank:
             s, rank = x, STAGES.index(x)
     open_prs = [p for p in e["prs"] if p["state"] in ("OPEN", "")]
-    # an open PR starts in ci; once CI passes on a ready PR, Codex is next
+    # an open PR starts in codex review; once CI passes on a ready PR, it reaches ci
     if open_prs or any(p["state"] == "MERGED" for p in e["prs"]):
-        reach("ci")
-    if open_prs and all(p["checks"] == "pass" and not p["draft"] for p in open_prs):
         reach("codex")
+    if open_prs and all(p["checks"] == "pass" and not p["draft"] for p in open_prs):
+        reach("ci")
     if open_prs and all(p["review"] == "APPROVED" for p in open_prs):
         reach("merge")
     if e["prs"] and not open_prs and any(p["state"] == "MERGED" for p in e["prs"]):
@@ -1386,6 +1389,88 @@ def board(conn):
 
 CODEX_RECEIPT = "<!-- codex-review-receipt:v1 -->"
 CODEX_ROUNDS = 3
+CODEX_NO_REPO_ACK_SECS = 90
+CODEX_STACKED_ACK_SECS = 180
+
+
+def _no_codex_repos():
+    raw = os.environ.get("GJ_NO_CODEX_REPOS") or ""
+    return {r.strip().lower() for r in raw.split(",") if r.strip()}
+
+
+def codex_pickup(comments, reviews, reactions=(), since=0):
+    """True if Codex has acknowledged or started reviewing since `since`."""
+    for r in reactions or ():
+        login = ((r.get("user") or {}).get("login") or "").lower()
+        if "codex" in login and r.get("content") == "eyes":
+            at = parse_ts(r.get("created_at"))
+            if since == 0 or at >= since - 5:
+                return True
+    latest_ask = None
+    latest_ask_at = 0
+    for c in comments or ():
+        body = c.get("body") or ""
+        at = parse_ts(c.get("created_at"))
+        if re.match(r"\s*@codex review\b", body) and at >= latest_ask_at:
+            latest_ask, latest_ask_at = c, at
+        login = ((c.get("user") or {}).get("login") or "").lower()
+        if "codex" in login:
+            ts = max(at, parse_ts(c.get("updated_at")))
+            if ts > since:
+                return True
+    if latest_ask and latest_ask_at >= since and ((latest_ask.get("reactions") or {}).get("eyes") or 0) > 0:
+        return True
+    for r in reviews or ():
+        login = ((r.get("user") or {}).get("login") or "").lower()
+        if "codex" in login and parse_ts(r.get("submitted_at")) > since:
+            return True
+    return False
+
+
+def pr_codex_meta(repo, num):
+    """PR state/draft/base metadata for Codex pickup checks, or None if unavailable."""
+    out = run(["gh", "api", "repos/%s/pulls/%s" % (repo, num)], timeout=30)
+    if not out:
+        return None
+    try:
+        d = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or "state" not in d:
+        return None
+    base = d.get("base") or {}
+    base_repo = base.get("repo") or {}
+    state = "MERGED" if d.get("merged") else (d.get("state") or "").upper()
+    return {
+        "state": state,
+        "draft": bool(d.get("draft")),
+        "base": base.get("ref") or "",
+        "default_branch": base_repo.get("default_branch") or "",
+    }
+
+
+def repo_has_codex(repo):
+    """True if GitHub Codex has reviewed PRs in `repo`, False if 0 prior reviews/opted out, None if unknown."""
+    if repo.lower() in _no_codex_repos():
+        return False
+    try:
+        conn = db()
+        row = conn.execute(
+            "SELECT 1 FROM events e JOIN prs p ON p.effort_id = e.effort_id "
+            "WHERE LOWER(p.repo) = LOWER(?) AND e.kind = 'codex' AND e.value IN ('clean', 'findings') LIMIT 1",
+            (repo,),
+        ).fetchone()
+        conn.close()
+        if row:
+            return True
+    except Exception:
+        pass
+    q = "repo:%s is:pr commenter:app/chatgpt-codex-connector" % repo
+    out = run(["gh", "api", "search/issues?q=%s&per_page=1" % urllib.parse.quote_plus(q, safe=":/"),
+               "--jq", ".total_count"], timeout=30)
+    if out is None or not out.strip().isdigit():
+        return None
+    return int(out.strip()) > 0
 
 
 def gh_items(path):
@@ -1480,9 +1565,19 @@ def pr_gone(url):
 
 def cmd_codex_wait(args):
     url, repo, num = effort_pr(args)
-    if args.request and run(["gh", "pr", "comment", url, "--body", "@codex review"]) is None:
-        sys.exit("gj: couldn't comment @codex review on %s" % url)
-    deadline = now() + args.timeout * 60
+    if repo.lower() in _no_codex_repos():
+        record(url, "codex", "unavailable", {"reason": "no_codex_repo"})
+        print("gj: %s is in GJ_NO_CODEX_REPOS; skipping GitHub Codex wait. Move on to `gj stage ci`." % repo)
+        sys.exit(4)
+    req_at = 0
+    if args.request:
+        req_at = now() - 5
+        if run(["gh", "pr", "comment", url, "--body", "@codex review"]) is None:
+            sys.exit("gj: couldn't comment @codex review on %s" % url)
+    start = now()
+    deadline = start + args.timeout * 60
+    ack_timeout = getattr(args, "ack_timeout", 10)
+    checked_meta, picked_up, has_codex, meta, ack_limit, asked = False, False, None, None, None, 0
     print("gj: waiting for Codex on %s (up to %d min)" % (url, args.timeout), flush=True)
     while True:
         comments = gh_items("repos/%s/issues/%s/comments" % (repo, num))
@@ -1506,17 +1601,62 @@ def cmd_codex_wait(args):
                       % (n, url, len(found), rounds, CODEX_ROUNDS))
                 print("\n".join(codex_finding(c) for c in found) or "(no inline comments; see the PR)")
                 if rounds >= CODEX_ROUNDS:
-                    print("\nThat was the last round: fix what is real, then `gj stage human`.")
+                    print("\nThat was the last round: fix what is real, then `gj stage ci`.")
                 return
+            if not picked_up and codex_pickup(comments, reviews, reactions, max(asked, req_at)):
+                picked_up = True
+            if not checked_meta:
+                checked_meta = True
+                meta = pr_codex_meta(repo, num)
+                if meta and meta["state"] in ("MERGED", "CLOSED"):
+                    print("gj: %s is %s; nothing to wait for." % (url, meta["state"].lower()))
+                    sys.exit(3)
+                if meta and meta["draft"] and not args.request and asked == 0:
+                    record(url, "codex", "unavailable", {"reason": "draft"})
+                    print("gj: %s is a draft PR; Codex does not auto-review drafts. "
+                          "Mark it ready or retry with `gj codex-wait --request`." % url)
+                    sys.exit(4)
+                if ack_timeout > 0 and not picked_up:
+                    has_codex = repo_has_codex(repo)
+                    stacked = bool(meta and meta["base"] and meta["default_branch"]
+                                   and meta["base"] != meta["default_branch"]
+                                   and not args.request and asked == 0)
+                    ack_secs = ack_timeout * 60
+                    if has_codex is False:
+                        ack_secs = min(ack_secs, CODEX_NO_REPO_ACK_SECS)
+                    elif stacked:
+                        ack_secs = min(ack_secs, CODEX_STACKED_ACK_SECS)
+                    ack_limit = now() + ack_secs
         gone = pr_gone(url)
         if gone:
             print("gj: %s is %s; nothing to wait for." % (url, gone))
             sys.exit(3)
+        if ack_limit is not None and not picked_up and now() >= ack_limit:
+            stacked = bool(meta and meta["base"] and meta["default_branch"]
+                           and meta["base"] != meta["default_branch"]
+                           and not args.request and asked == 0)
+            if has_codex is False:
+                record(url, "codex", "unavailable", {"reason": "no_codex_repo"})
+                print("gj: GitHub Codex does not appear enabled on %s (0 prior Codex reviews and no pickup on %s). "
+                      "Skip GitHub Codex and move on to `gj stage ci`." % (repo, url))
+            elif stacked:
+                record(url, "codex", "unavailable", {"reason": "stacked_base"})
+                print("gj: no Codex pickup on %s (base '%s' != default '%s'; auto-review may not trigger on stacked PRs). "
+                      "Retry with `gj codex-wait --request`." % (url, meta["base"], meta["default_branch"]))
+            else:
+                record(url, "codex", "unavailable", {"reason": "no_pickup"})
+                print("gj: no Codex pickup on %s after %d min (no eyes reaction or review activity). "
+                      "Retry with `gj codex-wait --request` or tell the user."
+                      % (url, max(1, round((now() - start) / 60))))
+            sys.exit(4)
         if now() > deadline:
             record(url, "codex", "timeout")
             print("gj: no Codex review on %s after %d min. Tell the user; don't keep waiting." % (url, args.timeout))
             sys.exit(2)
-        time.sleep(args.interval)
+        sleep_s = args.interval
+        if ack_limit is not None and not picked_up and sleep_s > 0:
+            sleep_s = min(sleep_s, max(0, ack_limit - now()))
+        time.sleep(sleep_s)
 
 
 # ---------------------------------------------------------------- CI loop
@@ -1765,13 +1905,13 @@ def cmd_merge_wait(args):
                 for c in inline:
                     print(codex_finding(c))
             print("\nAddress what is real (`gj stage build`, fix, verify) and reply on each thread with what you"
-                  " changed or why not. Push, run the CI loop (`gj stage final`), then `gj stage human` and"
+                  " changed or why not. Push, run the CI loop (`gj stage ci`), then `gj stage human` and"
                   " `gj merge-wait` again. If nothing needs a change, just run `gj merge-wait` again.")
             sys.exit(1)
         if v and v["mergeable"] == "CONFLICTING" and not reported(url, "conflict", v["headRefOid"]):
             record(url, "merge", "conflict", {"sha": v["headRefOid"]})
             print("%s conflicts with its base branch. Merge or rebase onto it, resolve, re-run the checks the"
-                  " conflict touched, push, run the CI loop (`gj stage final`), then `gj stage human` and"
+                  " conflict touched, push, run the CI loop (`gj stage ci`), then `gj stage human` and"
                   " `gj merge-wait` again." % url)
             sys.exit(1)
         checks = required_checks(url) if v else None
@@ -1781,7 +1921,7 @@ def cmd_merge_wait(args):
                 done = False
             if done and not green and not reported(url, "red", v["headRefOid"]):
                 record(url, "merge", "red", {"sha": v["headRefOid"]})
-                print(text + "\nRun the CI loop (`gj stage final`; `gj ci-wait` prints the logs), then"
+                print(text + "\nRun the CI loop (`gj stage ci`; `gj ci-wait` prints the logs), then"
                       " `gj stage human` and `gj merge-wait` again. If it can't go green, tell the user;"
                       " running `gj merge-wait` again won't wake you for the same failure.")
                 sys.exit(1)
@@ -5193,7 +5333,7 @@ def drone_brief(swarm, task, spec):
         "Protocol (non-negotiable):\n"
         "- No acks, no receipt messages, no progress chatter. State changes in gj.db are your status.\n"
         "- Work strictly inside %s. Never edit the primary checkout.\n"
-        "- Never run `gh pr merge`. Drive PRs through verify, review, ci, codex, final, and stop at `gj stage human`.\n"
+        "- Never run `gh pr merge`. Drive PRs through verify, review, codex, ci, and stop at `gj stage human`.\n"
         "- Update your task via gj MCP `task_update` (`task_id=%d`) when opening a PR (`pr_open`) or finishing (`done`) "
         "with a concise `result_summary`.\n"
         "- Call gj MCP `signal_post` (always passing `task_id=%d`) ONLY if completely blocked after 2 genuine attempts "
@@ -7310,9 +7450,9 @@ const LANES = [
   ['review', 'In review', 'No open PRs'],
 ];
 const STATUSES = ['active', 'review', 'blocked', 'done', 'dropped'];
-const STAGES = ['plan', 'build', 'verify', 'review', 'ci', 'codex', 'final', 'human', 'merge'];
-const STAGE_NAMES = {plan: 'Plan', build: 'Build', verify: 'Verify', review: 'Self-review', ci: 'CI green',
-  codex: 'Codex review', final: 'Final CI', human: 'Human approval', merge: 'Merge'};
+const STAGES = ['plan', 'build', 'verify', 'review', 'codex', 'ci', 'human', 'merge'];
+const STAGE_NAMES = {plan: 'Plan', build: 'Build', verify: 'Verify', review: 'Self-review', codex: 'Codex review',
+  ci: 'CI green', human: 'Human approval', merge: 'Merge'};
 // Something on GitHub stops this stage from moving (failing checks, conflict, changes requested).
 const BLOCKERS = /checks failing|merge conflict|changes requested/;
 function strip(e) {
@@ -8214,40 +8354,44 @@ For building work, do this without being asked:
    | `plan` | Ask the questions whose answers change the design. Then propose a plan: the change, its risks, and **how you will verify it** (which tests, E2E run, or environment rehearsal). Keep it to a few lines for a small change. Stop and wait. | The user approves it. If the request already settles the approach, say so and go on. |
    | `build` | Implement the plan. | It is built. |
    | `verify` | Run the verification the plan named, in the most realistic environment it calls for. | It passes: `gj stage review --note "<what you ran, where, and the result>"`. If it fails, go back to `build`. |
-   | `review` | Review your own diff once (`/code-review` in Claude Code) and fix what is real. One pass. | Open the PR ready for review (`gh pr create`, not `--draft`, so Codex runs while CI does), run `gj pr <url>`, then `gj stage ci`. |
-   | `ci` | Drive the required checks to green: the CI loop below. | It is green: `gj stage codex`. |
-   | `codex` | The Codex review loop below. | `gj stage final` |
-   | `final` | The CI loop again, on the commits the review added. If nothing was pushed since CI went green, there is nothing to do. | It is green: `gj stage human`, and summarize what is still open for the human reviewer. |
+   | `review` | Review your own diff once (`/code-review` in Claude Code) and fix what is real. One pass. | Open the PR ready for review (`gh pr create`, not `--draft`, so Codex and CI start together), run `gj pr <url>`, then `gj stage codex`. |
+   | `codex` | The Codex review loop below. Run this before waiting on CI so review fixes land before paying for a full CI wait. | Clean, 3 rounds done, or fast-fail on a repo without GitHub Codex: `gj stage ci`. |
+   | `ci` | Drive the required checks to green on the latest commit: the CI loop below. | It is green: `gj stage human`, and summarize what is still open for the human reviewer. |
    | `human` | Run the merge watch below until it hands off or merges. | It merges, or `gj merge-wait` hands off to the user: report the status and stop. |
    | `merge` | Nothing. gj sets it when the PR merges. | |
 
    A long effort goes around more than once. When one PR is out and the next piece starts, report
    `gj stage plan` (or `build`) again. The effort stays open while you report work after its last PR.
-3. **CI loop.** Drive it yourself. Each attempt:
-   - Wait with `gj ci-wait`. It watches the PR's required checks on the latest commit without using tokens
-     and prints each failing check with its link and the end of its failed log (`review-gate`
-     `ACTION_REQUIRED` counts as human approval needed, not a CI failure). Run it the way you run
-     `gj codex-wait` (below), with a 65-minute command timeout outside Claude Code.
-   - A failure your change caused: fix it, re-run the local check that covers it, push, and wait again.
-   - A failure unrelated to your change (a flaky test, an outage, a registry 429): rerun the failed jobs
-     once with the `gh run rerun` command it prints, and wait again. Don't fix unrelated code in this PR;
-     if it fails again, tell the user.
-   - Stop after 3 pushes that don't turn CI green: `gj status blocked --note "<which check, and why>"`.
-4. **Codex review loop.** Drive it yourself; don't wait for the user to tell you a review is in.
-   Codex starts reviewing automatically when the PR opens, so it usually finishes during `ci`. Each round:
-   - Wait for the review with `gj codex-wait` — or `gj codex-wait --request` if you pushed commits during
-     `ci` so Codex reviews the latest head. It watches GitHub without using tokens and prints the review
-     when it lands (or right away if it already landed): the round, and each finding with its file and
+3. **Codex review loop.** Drive it yourself; don't wait for the user to tell you a review is in.
+   Codex starts reviewing automatically when a PR opens ready for review and usually finishes in 3–5 minutes
+   (well before full CI). Each round:
+   - Wait for the review with `gj codex-wait` — or `gj codex-wait --request` after pushing fixes or on a
+     stacked PR whose base is not the default branch. It watches GitHub without using tokens and prints the
+     review when it lands (or right away if it already landed): the round, and each finding with its file and
      line. In Claude Code (`run_in_background`) and Antigravity (`run_command` with
      `WaitMsBeforeAsync: 500`), run it as a background command; you are woken when it finishes, so end
      your turn meanwhile. Elsewhere, run it in the foreground with a 45-minute command timeout. Never
      write your own sleep or polling loop.
+   - If `gj codex-wait` exits with code 4 because GitHub Codex is not enabled on the repo, do not retry;
+     move straight to `gj stage ci`. If it reports no pickup on a stacked PR, retry once with
+     `gj codex-wait --request`.
    - If it reports no major issues, the loop is done.
    - Otherwise fix the real findings and re-run the verification the fix touches. Reply on the thread to
      any finding you disagree with, saying why. Push, then run `gj codex-wait --request`: it comments
      `@codex review` and waits for the next round.
    - Stop after 3 rounds with findings, or sooner when nothing Codex raises is a real problem. Then run
-     `gj stage final`. If `gj codex-wait` times out, tell the user and stop.
+     `gj stage ci`. If `gj codex-wait` times out, tell the user and stop.
+4. **CI loop.** Drive it yourself. Each attempt:
+   - Wait with `gj ci-wait`. It watches the PR's required checks on the latest commit without using tokens
+     and prints each failing check with its link and the end of its failed log (`review-gate`
+     `ACTION_REQUIRED` counts as human approval needed, not a CI failure). Run it the way you run
+     `gj codex-wait`, with a 65-minute command timeout outside Claude Code.
+   - A failure your change caused: fix it, re-run the local check that covers it, push, and wait again.
+     (If you push code changes to fix CI after Codex passed, run `gj codex-wait --request` before `gj stage human`.)
+   - A failure unrelated to your change (a flaky test, an outage, a registry 429): rerun the failed jobs
+     once with the `gh run rerun` command it prints, and wait again. Don't fix unrelated code in this PR;
+     if it fails again, tell the user.
+   - Stop after 3 pushes that don't turn CI green: `gj status blocked --note "<which check, and why>"`.
 5. **Merge watch.** Once the PR is with the human reviewer, run `gj merge-wait` as a background
    command in Claude Code and Antigravity and end your turn. Elsewhere, skip it: gj follows the merge
    on its own. It polls GitHub without using tokens while checks or `review-gate` are still pending or
@@ -8258,11 +8402,11 @@ For building work, do this without being asked:
      Summarize what the human needs to do and stop — do not re-run `gj merge-wait`.
    - Feedback from a reviewer, or changes requested: it prints each comment. Address what is real
      (`gj stage build`, fix, verify) and reply on each thread with what you changed or why not. Push, run
-     the CI loop (`gj stage final`), then `gj stage human` and `gj merge-wait` again. Don't start another
+     the CI loop (`gj stage ci`), then `gj stage human` and `gj merge-wait` again. Don't start another
      Codex round.
    - A merge conflict: merge or rebase onto the base branch, resolve, re-run the checks it touched, push,
      and continue from the CI loop as above.
-   - A required check failing: the CI loop (`gj stage final`), then `gj stage human` and `gj merge-wait`
+   - A required check failing: the CI loop (`gj stage ci`), then `gj stage human` and `gj merge-wait`
      again. The same failure on the same commit doesn't wake you twice.
    - Closed without merging, or timed out: tell the user and stop.
 6. If you get stuck waiting on the user: `gj status blocked --note "<what you need>"`.
@@ -8640,7 +8784,7 @@ def main(argv=None):
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("stage", help="report the stage: " + " > ".join(STAGES))
-    p.add_argument("stage", choices=STAGES)
+    p.add_argument("stage", choices=STAGES + tuple(STAGE_ALIASES), metavar="{" + ",".join(STAGES) + "}")
     p.add_argument("--note", help="e.g. the verification evidence")
     p.add_argument("--id", type=int)
     p.set_defaults(fn=cmd_stage)
@@ -8649,6 +8793,8 @@ def main(argv=None):
     p.add_argument("pr", nargs="?", help="PR url (default: this effort's open PR)")
     p.add_argument("--request", action="store_true", help="comment @codex review first")
     p.add_argument("--timeout", type=int, default=40, help="minutes (default 40)")
+    p.add_argument("--ack-timeout", type=int, default=10,
+                   help="minutes to wait for Codex pickup before failing fast; 0 disables (default 10)")
     p.add_argument("--interval", type=int, default=45, help=argparse.SUPPRESS)
     p.add_argument("--id", type=int)
     p.set_defaults(fn=cmd_codex_wait)

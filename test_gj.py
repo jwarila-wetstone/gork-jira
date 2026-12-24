@@ -294,11 +294,40 @@ class Stages(unittest.TestCase):
     def test_stage_from_github(self):
         self.assertEqual(gj.stage_of(effort(stage="verify")), "verify")
         self.assertEqual(gj.stage_of(effort(stage="")), "")
-        self.assertEqual(gj.stage_of(effort(stage="review", prs=[pr()])), "codex")
+        self.assertEqual(gj.stage_of(effort(stage="review", prs=[pr()])), "ci")
+        self.assertEqual(gj.stage_of(effort(stage="review", prs=[pr(checks="pending")])), "codex")
         self.assertEqual(gj.stage_of(effort(stage="human", prs=[pr()])), "human")
         self.assertEqual(gj.stage_of(effort(stage="build", prs=[pr(state="CLOSED")])), "build")
         self.assertEqual(gj.stage_of(effort(stage="codex", prs=[pr(review="APPROVED")])), "merge")
         self.assertEqual(gj.stage_of(effort(stage="build", prs=[pr(state="MERGED")])), "merge")
+        self.assertEqual(gj.stage_of(effort(stage="final", prs=[pr(checks="pending")])), "ci")
+        self.assertLess(gj.STAGES.index("codex"), gj.STAGES.index("ci"))
+        self.assertNotIn("final", gj.STAGES)
+
+    def test_stage_alias_final_normalizes_to_ci(self):
+        conn = gj.db()
+        eid = conn.execute("INSERT INTO efforts(title, status, stage, created_at, updated_at) "
+                           "VALUES ('legacy', 'review', 'codex', 0, 0)").lastrowid
+        conn.commit()
+        gj.cmd_stage(type("A", (), {"id": eid, "stage": "final", "note": "compat"}))
+        row = gj.db().execute("SELECT stage, note FROM efforts WHERE id = ?", (eid,)).fetchone()
+        self.assertEqual((row["stage"], row["note"]), ("ci", "compat"))
+
+    def test_codex_first_instructions_and_skills(self):
+        self.assertIn("then `gj stage codex`", gj.INSTRUCTIONS)
+        self.assertNotIn("gj stage final", gj.INSTRUCTIONS)
+        brief = gj.drone_brief(
+            {"name": "sw"},
+            {"id": 1, "assignee": "d1", "harness": "codex", "worktree": "/tmp/wt", "branch": "b"},
+            "do work",
+        )
+        self.assertIn("verify, review, codex, ci", brief)
+        self.assertNotIn("final", brief)
+        overlord = (HERE / "skills/overlord/SKILL.md").read_text()
+        self.assertIn("Cross-package caller", overlord)
+        self.assertIn("Live-rollout", overlord)
+        drone = (HERE / "skills/drone/SKILL.md").read_text()
+        self.assertIn("review › codex › ci › human", drone)
 
     def test_stage_lanes(self):
         t = time.time()
@@ -451,6 +480,174 @@ class Codex(unittest.TestCase):
         self.assertIn("1 finding(s). Rounds with findings: 1 of 3", out.getvalue())
         self.assertIn("- x.py:7\n  Bug: Off by one.", out.getvalue())
 
+    def test_pickup_signals(self):
+        bot = {"login": "chatgpt-codex-connector[bot]"}
+        self.assertTrue(gj.codex_pickup([], [], [{"content": "eyes", "created_at": "2026-12-24T10:00:00Z", "user": bot}], 0))
+        since = gj.parse_ts("2026-12-24T10:10:00Z")
+        self.assertFalse(gj.codex_pickup([], [], [{"content": "eyes", "created_at": "2026-12-24T10:00:00Z", "user": bot}], since))
+        self.assertTrue(gj.codex_pickup([{"created_at": "2026-12-24T10:10:00Z", "body": "@codex review",
+                                          "reactions": {"eyes": 1}}], [], [], since))
+        self.assertTrue(gj.codex_pickup([{"created_at": "2026-12-24T10:00:00Z", "updated_at": "2026-12-24T10:11:00Z",
+                                          "user": bot, "body": "summary"}], [], [], since))
+        self.assertFalse(gj.codex_pickup([{"created_at": "2026-12-24T10:11:00Z", "user": {"login": "alice"},
+                                           "body": "hi"}], [], [], since))
+
+    def test_wait_env_opt_out_skips_immediately(self):
+        import io, contextlib
+        calls = []
+        real_run = gj.run
+        gj.run = lambda *a, **k: calls.append(a)
+        old_env = os.environ.get("GJ_NO_CODEX_REPOS")
+        os.environ["GJ_NO_CODEX_REPOS"] = "owner/no-codex,other/repo"
+        args = type("A", (), dict(pr="https://github.com/owner/no-codex/pull/7", request=True,
+                                  timeout=40, ack_timeout=10, interval=0, id=None))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ex:
+                gj.cmd_codex_wait(args)
+        finally:
+            gj.run = real_run
+            if old_env is None:
+                os.environ.pop("GJ_NO_CODEX_REPOS", None)
+            else:
+                os.environ["GJ_NO_CODEX_REPOS"] = old_env
+        self.assertEqual(ex.exception.code, 4)
+        self.assertEqual(calls, [])
+        self.assertIn("GJ_NO_CODEX_REPOS", out.getvalue())
+
+    def test_wait_fails_fast_on_draft_pr(self):
+        import io, contextlib
+        meta_json = json.dumps({"state": "open", "draft": True, "base": {"ref": "master", "repo": {"default_branch": "master"}}})
+        real = gj.gh_items, gj.run, gj.time.sleep
+        gj.gh_items = lambda path: []
+        gj.run = lambda cmd, **k: meta_json if "repos/a/b/pulls/2" in " ".join(cmd) else "OPEN"
+        gj.time.sleep = lambda s: None
+        args = type("A", (), dict(pr="https://github.com/a/b/pull/2", request=False,
+                                  timeout=40, ack_timeout=10, interval=0, id=None))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ex:
+                gj.cmd_codex_wait(args)
+        finally:
+            gj.gh_items, gj.run, gj.time.sleep = real
+        self.assertEqual(ex.exception.code, 4)
+        self.assertIn("draft PR", out.getvalue())
+
+    def test_wait_fails_fast_on_repo_without_codex(self):
+        import io, contextlib
+        clock = [1000.0]
+        meta_json = json.dumps({"state": "open", "draft": False, "base": {"ref": "master", "repo": {"default_branch": "master"}}})
+        real = gj.gh_items, gj.run, gj.time.sleep, gj.now, gj.DB_PATH
+        gj.DB_PATH = Path(tempfile.mkdtemp()) / "no_codex.db"
+        gj.gh_items = lambda path: []
+        def fake_run(cmd, **k):
+            s = " ".join(cmd)
+            if "repos/jwarila-wetstone/gork-jira/pulls/12" in s:
+                return meta_json
+            if "search/issues?" in s:
+                return "0"
+            return "OPEN"
+        gj.run = fake_run
+        gj.now = lambda: clock[0]
+        gj.time.sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+        args = type("A", (), dict(pr="https://github.com/jwarila-wetstone/gork-jira/pull/12", request=False,
+                                  timeout=40, ack_timeout=10, interval=45, id=None))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ex:
+                gj.cmd_codex_wait(args)
+        finally:
+            gj.gh_items, gj.run, gj.time.sleep, gj.now, gj.DB_PATH = real
+        self.assertEqual(ex.exception.code, 4)
+        self.assertEqual(clock[0] - 1000.0, gj.CODEX_NO_REPO_ACK_SECS)
+        self.assertIn("does not appear enabled", out.getvalue())
+
+    def test_wait_fails_fast_on_stacked_base_without_pickup(self):
+        import io, contextlib
+        clock = [2000.0]
+        meta_json = json.dumps({"state": "open", "draft": False, "base": {"ref": "feat-base", "repo": {"default_branch": "master"}}})
+        real = gj.gh_items, gj.run, gj.time.sleep, gj.now, gj.DB_PATH
+        gj.DB_PATH = Path(tempfile.mkdtemp()) / "stacked.db"
+        gj.gh_items = lambda path: []
+        def fake_run(cmd, **k):
+            s = " ".join(cmd)
+            if "repos/org/repo/pulls/5" in s:
+                return meta_json
+            if "search/issues?" in s:
+                return "42"
+            return "OPEN"
+        gj.run = fake_run
+        gj.now = lambda: clock[0]
+        gj.time.sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+        args = type("A", (), dict(pr="https://github.com/org/repo/pull/5", request=False,
+                                  timeout=40, ack_timeout=10, interval=45, id=None))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ex:
+                gj.cmd_codex_wait(args)
+        finally:
+            gj.gh_items, gj.run, gj.time.sleep, gj.now, gj.DB_PATH = real
+        self.assertEqual(ex.exception.code, 4)
+        self.assertEqual(clock[0] - 2000.0, gj.CODEX_STACKED_ACK_SECS)
+        self.assertIn("--request", out.getvalue())
+
+    def test_wait_continues_past_ack_limit_once_codex_picks_up(self):
+        import io, contextlib
+        clock = [3000.0]
+        polls = [0]
+        bot = {"login": "chatgpt-codex-connector[bot]"}
+        meta_json = json.dumps({"state": "open", "draft": False, "base": {"ref": "master", "repo": {"default_branch": "master"}}})
+        real = gj.gh_items, gj.run, gj.time.sleep, gj.now, gj.DB_PATH
+        gj.DB_PATH = Path(tempfile.mkdtemp()) / "pickup.db"
+        def fake_items(path):
+            if path.endswith("/issues/9/comments"):
+                polls[0] += 1
+                return []
+            if path.endswith("/issues/9/reactions"):
+                if polls[0] >= 5:
+                    return [{"content": "+1", "created_at": "2026-12-24T10:15:00Z", "user": bot}]
+                return [{"content": "eyes", "created_at": "2026-12-24T10:00:10Z", "user": bot}]
+            return []
+        def fake_run(cmd, **k):
+            s = " ".join(cmd)
+            if "repos/org/newrepo/pulls/9" in s:
+                return meta_json
+            if "search/issues?" in s:
+                return "0"
+            return "OPEN"
+        gj.gh_items = fake_items
+        gj.run = fake_run
+        gj.now = lambda: clock[0]
+        gj.time.sleep = lambda s: clock.__setitem__(0, clock[0] + s)
+        args = type("A", (), dict(pr="https://github.com/org/newrepo/pull/9", request=False,
+                                  timeout=40, ack_timeout=10, interval=60, id=None))
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                gj.cmd_codex_wait(args)
+        finally:
+            gj.gh_items, gj.run, gj.time.sleep, gj.now, gj.DB_PATH = real
+        self.assertGreater(clock[0] - 3000.0, gj.CODEX_NO_REPO_ACK_SECS)
+        self.assertIn("no major issues", out.getvalue())
+
+    def test_repo_has_codex_uses_local_db_without_github_search(self):
+        real_db, real_run = gj.DB_PATH, gj.run
+        gj.DB_PATH = Path(tempfile.mkdtemp()) / "local_codex.db"
+        called = []
+        gj.run = lambda *a, **k: called.append(a) or "0"
+        try:
+            conn = gj.db()
+            t = time.time()
+            eid = conn.execute("INSERT INTO efforts(title, status, created_at, updated_at) VALUES ('x', 'review', ?, ?)", (t, t)).lastrowid
+            gj.add_pr(conn, eid, "https://github.com/wetstone-co/drydock/pull/100")
+            gj.log_event(conn, eid, "codex", "clean", "https://github.com/wetstone-co/drydock/pull/100", {"round": 1})
+            conn.commit()
+            conn.close()
+            self.assertTrue(gj.repo_has_codex("wetstone-co/drydock"))
+            self.assertEqual(called, [])
+        finally:
+            gj.DB_PATH, gj.run = real_db, real_run
+
 
 class CI(unittest.TestCase):
     def test_report(self):
@@ -488,17 +685,17 @@ class CI(unittest.TestCase):
         self.assertIn("- x", out)
 
     def test_stage_from_pr_checks(self):
-        # ready PR with pending/failing/missing checks stays in ci
-        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(checks="pending")])), "ci")
-        self.assertEqual(gj.stage_of(effort(stage="ci", stage_at=0, prs=[pr(checks="fail")])), "ci")
-        self.assertEqual(gj.stage_of(effort(stage="ci", stage_at=0, prs=[pr(checks="")])), "ci")
-        # draft PR stays in ci even when checks pass
-        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(draft=1, checks="pass")])), "ci")
-        # ready PR with green checks advances to codex
-        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(checks="pass")])), "codex")
+        # ready PR with pending/failing/missing checks stays in codex
+        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(checks="pending")])), "codex")
+        self.assertEqual(gj.stage_of(effort(stage="codex", stage_at=0, prs=[pr(checks="fail")])), "codex")
+        self.assertEqual(gj.stage_of(effort(stage="codex", stage_at=0, prs=[pr(checks="")])), "codex")
+        # draft PR stays in codex even when checks pass
+        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(draft=1, checks="pass")])), "codex")
+        # ready PR with green checks advances to ci
+        self.assertEqual(gj.stage_of(effort(stage="review", stage_at=0, prs=[pr(checks="pass")])), "ci")
         # the agent's report wins when it is further along, even while checks re-run
-        self.assertEqual(gj.stage_of(effort(stage="codex", stage_at=0, prs=[pr(checks="pending")])), "codex")
-        self.assertEqual(gj.stage_of(effort(stage="final", stage_at=0, prs=[pr()])), "final")
+        self.assertEqual(gj.stage_of(effort(stage="ci", stage_at=0, prs=[pr(checks="pending")])), "ci")
+        self.assertEqual(gj.stage_of(effort(stage="final", stage_at=0, prs=[pr()])), "ci")
 
     def test_wait(self):
         import io, contextlib

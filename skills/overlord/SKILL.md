@@ -44,7 +44,10 @@ Treat these as starting defaults and refine from experience over time, **except 
 
 1. Register the Swarm via `gj` MCP:
    `swarm_create(name="<slug>", goal="<objective>", repo_root="<abs primary repo path>", overlord_session="<your conversation id>", max_supply=10)`
-2. Split the goal into non-overlapping file/module slices. Avoid putting two writers on the same files.
+2. Split the goal into non-overlapping file/module slices and run a pre-spawn audit before freezing boundaries or waves:
+   - **Disjoint ownership**: Avoid putting two writers on the same files.
+   - **Cross-package caller & interface check**: Before modifying any shared protocol, interface, type, or method signature, grep all implementations, wrappers, fakes, and test doubles across packages. Either include narrow adapter updates in the Drone's owned scope or land the interface PR first — never put broken callers on a Drone's `Do NOT touch` list.
+   - **Live-rollout & deployed-consumer compatibility check**: Before splitting producer and consumer changes across PRs or waves, inspect the currently deployed consumer code, schema/manifest parsers, and golden/contract tests (for example, parameter-default stripping, unknown-field validation, or wire contracts). Put consumer-first compatibility PRs in Wave 1 so no producer PR breaks deployed readers or forces a mid-wave split.
 3. Register the recurring hourly report + 2-hour meta-analysis cron once (cancel it via `manage_task` when the Swarm finishes):
    ```
    schedule(
@@ -60,9 +63,10 @@ Treat these as starting defaults and refine from experience over time, **except 
 
 ## Every Drone Brief Must Include
 
-- Concrete scope (exact files/packages owned, and what NOT to touch).
-- Verification bar (exact test/build/e2e command and spot-check requirement).
-- Reminder: *"No acks. Update your task via `task_update`. Call `signal_post` only if `BLOCKED` (after 2 real attempts) or `DESIGN`. Stop PRs at `gj stage human`; never merge."*
+- Concrete scope (exact files/packages owned, any cross-package callers/fakes to update, and what NOT to touch).
+- Live-rollout / compatibility constraints when changing shared schemas, manifests, or interfaces.
+- Verification bar (exact test/build/e2e command, local diff/comment lint, and spot-check requirement).
+- Reminder: *"No acks. Update your task via `task_update`. Call `signal_post` only if `BLOCKED` (after 2 real attempts) or `DESIGN`. Drive PRs through `codex` then `ci` and stop at `gj stage human`; never merge."*
 
 ## Writing for the Human Overmind
 
