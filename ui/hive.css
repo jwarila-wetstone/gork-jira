@@ -401,7 +401,7 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
 .z-swarm-top { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .z-swarm-console-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; overflow-wrap: anywhere; }
 .z-ol-link { margin-left: auto; }
-.z-swarm-console .goal { margin: 0; }
+.hive .z-swarm-console .goal { margin: 0; }
 .z-swarm-console .dsub {
   align-self: flex-start; max-width: 100%;
   padding: 1px 7px; border-radius: 3px;
@@ -1005,7 +1005,7 @@ aside.wide .z-insp-tabs .tab.on, aside.wide .z-insp-tabs .tab.on:hover {
   body.view-hive header .grow { display: none; }
   body.view-hive header .tools { width: 100%; }
   body.view-hive #q { flex: 1; min-width: 0; }
-  .z-counts { gap: 4px 10px; }
+  body.view-hive #counts { gap: 4px 10px; }
   .z-count { font-size: 11px; }
   .z-count b { font-size: 13px; }
 }
