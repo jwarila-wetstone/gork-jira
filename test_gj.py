@@ -5762,7 +5762,8 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             gj._rollback_reservation(conn, tid_rb, tok_rb, None, "spawn failed")
             self.assertGreater(gj.hive_get_swarm(conn, "sw-src")["activity_rev"], rb_rev_before)
 
-            # 15. Deferred BEGIN read snapshot captures post-read snapshot_at (no spurious re-report)
+            # 15. Deferred BEGIN read snapshot captures pre-read `now` (for legacy --since callers)
+            #     and post-read `report_gate.snapshot_at` (no spurious re-report)
             gj.hive_swarm_create(conn, "pin-snap", goal="pin", repo_root=str(self.repo))
             real_tables_exist = gj.hive_tables_exist
             intervened = []
@@ -5786,8 +5787,8 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             finally:
                 gj.hive_tables_exist = real_tables_exist
             g_pin = st_pin["swarms"][0]["report_gate"]
+            self.assertLess(st_pin["now"], intervene_ts[0])
             self.assertGreaterEqual(g_pin["snapshot_at"], intervene_ts[0])
-            self.assertEqual(st_pin["now"], g_pin["snapshot_at"])
             self.assertEqual(len(st_pin["open_decisions"]), 1)
             tick()
             gj.hive_report_post(
@@ -5798,8 +5799,8 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             self.assertFalse(g_pin_after["changed_since_last_report"])
             self.assertTrue(g_pin_after["skip_hourly"])
 
-            # 16. swarm-wait --since-rev never misses a signal timestamped BEFORE hive_status()
-            #     but committed AFTER hive_status() pinned its WAL read snapshot, and never double-wakes
+            # 16. swarm-wait --since-rev never misses concurrent commits, mixed-version writers,
+            #     migrated legacy rows, or tasks restarted / decisions reopened before the next poll
             import contextlib
             import io
             gj.hive_swarm_create(conn, "wait-race", goal="wait cursor", repo_root=str(self.repo))
@@ -5839,7 +5840,7 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                 tw.start()
                 self.assertTrue(ev_before_commit.wait(timeout=5))
                 # Advance clock past the uncommitted signal's created_at, then pin hive_status WAL snapshot
-                t_status = tick(5.0)
+                tick(5.0)
                 st_wr = gj.hive_status_data(conn, swarm_ref="wait-race")
                 self.assertEqual(st_wr["open_signals"], [])
                 self.assertGreater(st_wr["now"], t_early_sig)
@@ -5871,7 +5872,7 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                     })())
             self.assertEqual(sysex.exception.code, 2)
 
-            # Task completion and Overmind decision reply wake --since-rev; agent comment alone does NOT wake as a reply
+            # Agent comment alone does NOT wake as an Overmind reply
             gj.hive_decision_update(conn, d_wr["id"], comment="agent note")
             with self.assertRaises(SystemExit) as sysex2:
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -5880,15 +5881,113 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                     })())
             self.assertEqual(sysex2.exception.code, 2)
 
-            gj.hive_task_update(conn, t_wr["id"], status="done", result_summary="shipped")
-            gj.hive_decision_reply(conn, d_wr["id"], "approved", reply="go ahead")
+            # Completing a task then IMMEDIATELY restarting it AND replying to a decision then IMMEDIATELY reopening it
+            # before the next poll must STILL wake swarm-wait (and preserve the human reply text), without double-waking after
+            gj.hive_task_update(conn, t_wr["id"], status="done", result_summary="shipped v1")
+            gj.hive_task_update(conn, t_wr["id"], status="in_progress")
+            gj.hive_decision_reply(conn, d_wr["id"], "revised", reply="clarify memory cap")
+            cur_drev = conn.execute("SELECT revision FROM hive_decisions WHERE id = ?", (d_wr["id"],)).fetchone()[0]
+            gj.hive_decision_update(conn, d_wr["id"], reopen=True, expected_revision=cur_drev)
             out_wr3 = io.StringIO()
             with contextlib.redirect_stdout(out_wr3):
                 gj.cmd_swarm_wait(type("A", (), {
                     "swarm": "wait-race", "since": None, "since_rev": wait_rev2, "timeout": -1, "interval": 0.01,
                 })())
             self.assertIn("Wait slice", out_wr3.getvalue())
-            self.assertIn("go ahead", out_wr3.getvalue())
+            self.assertIn("clarify memory cap", out_wr3.getvalue())
+            wait_rev3 = gj.hive_status_data(conn, swarm_ref="wait-race")["swarms"][0]["activity_rev"]
+            with self.assertRaises(SystemExit) as sysex3:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gj.cmd_swarm_wait(type("A", (), {
+                        "swarm": "wait-race", "since": None, "since_rev": wait_rev3, "timeout": -1, "interval": 0.01,
+                    })())
+            self.assertEqual(sysex3.exception.code, 2)
+
+            # Mixed-version legacy writers omitting wait_seq/event_seq/decided_seq still trigger sequence assignment
+            # (even under PRAGMA recursive_triggers = ON) and wake swarm-wait cleanly
+            sw_wr = gj.hive_get_swarm(conn, "wait-race")
+            t_leg = gj.hive_task_create(conn, "wait-race", "Legacy supervisor task", status="in_progress", harness="codex")
+            d_leg = gj.hive_decision_open(conn, "wait-race", "Legacy serve dec", "ctx")
+            rev_before_legacy = gj.hive_status_data(conn, swarm_ref="wait-race")["swarms"][0]["activity_rev"]
+            c_leg = sqlite3.connect(str(gj.DB_PATH), timeout=10)
+            c_leg.row_factory = sqlite3.Row
+            try:
+                c_leg.execute("PRAGMA recursive_triggers = ON")
+                tick()
+                c_leg.execute(
+                    "INSERT INTO hive_signals(swarm_id, task_id, from_agent, to_agent, kind, body, created_at) "
+                    "VALUES (?, ?, 'old-drone', 'overlord', 'DESIGN', 'legacy mcp signal', ?)",
+                    (sw_wr["id"], t_leg["id"], clock[0]),
+                )
+                c_leg.execute(
+                    "UPDATE hive_tasks SET status = 'done', result_summary = 'legacy done', finished_at = ?, updated_at = ? WHERE id = ?",
+                    (clock[0], clock[0], t_leg["id"]),
+                )
+                c_leg.execute(
+                    "UPDATE hive_decisions SET status = 'approved', overmind_reply = 'legacy serve approve', decided_at = ?, updated_at = ? WHERE id = ?",
+                    (clock[0], clock[0], d_leg["id"]),
+                )
+                c_leg.commit()
+            finally:
+                c_leg.close()
+            out_leg = io.StringIO()
+            with contextlib.redirect_stdout(out_leg):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "wait-race", "since": None, "since_rev": rev_before_legacy, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("Legacy supervisor task", out_leg.getvalue())
+            self.assertIn("legacy mcp signal", out_leg.getvalue())
+            self.assertIn("legacy serve approve", out_leg.getvalue())
+            # Protected Hive triggers cannot be dropped via gj sql and are excluded from custom schema
+            drop_txt, drop_err = gj.mcp_call_tool("sql", {"query": "DROP TRIGGER trg_hive_signals_ins_seq"})
+            self.assertTrue(drop_err, drop_txt)
+            self.assertFalse(any(o["name"] in gj.HIVE_TRIGGER_NAMES for o in gj.sql_schema(conn)["custom"]))
+
+            # Migration backfill populates zero sequence columns on existing completed tasks, unresolved signals,
+            # and replied decisions so --since-rev 0 sees them while --since-rev <current> does not spuriously wake
+            gj.hive_swarm_create(conn, "mig-seq", goal="migration backfill", repo_root=str(self.repo))
+            sw_mig = gj.hive_get_swarm(conn, "mig-seq")
+            for trg in gj.HIVE_TRIGGER_NAMES:
+                conn.execute("DROP TRIGGER IF EXISTS %s" % trg)
+            tick()
+            conn.execute(
+                "INSERT INTO hive_tasks(swarm_id, title, status, finished_at, created_at, updated_at, wait_seq) "
+                "VALUES (?, 'Old done task', 'done', ?, ?, ?, 0)", (sw_mig["id"], clock[0], clock[0], clock[0]),
+            )
+            conn.execute(
+                "INSERT INTO hive_tasks(swarm_id, title, status, finished_at, created_at, updated_at, wait_seq) "
+                "VALUES (?, 'Old active task', 'in_progress', 0, ?, ?, 0)", (sw_mig["id"], clock[0], clock[0]),
+            )
+            conn.execute(
+                "INSERT INTO hive_signals(swarm_id, from_agent, to_agent, kind, body, event_seq, created_at) "
+                "VALUES (?, 'd1', 'overlord', 'BLOCKED', 'old open sig', 0, ?)", (sw_mig["id"], clock[0]),
+            )
+            conn.execute(
+                "INSERT INTO hive_decisions(swarm_id, title, context_md, status, overmind_reply, decided_at, decided_seq, created_at) "
+                "VALUES (?, 'Old replied dec', 'ctx', 'approved', 'old ok', ?, 0, ?)", (sw_mig["id"], clock[0], clock[0]),
+            )
+            conn.execute("UPDATE hive_swarms SET activity_rev = 7 WHERE id = ?", (sw_mig["id"],))
+            conn.commit()
+            gj.ensure_hive_schema(conn)
+            self.assertEqual(conn.execute("SELECT wait_seq FROM hive_tasks WHERE title = 'Old done task'").fetchone()[0], 7)
+            self.assertEqual(conn.execute("SELECT wait_seq FROM hive_tasks WHERE title = 'Old active task'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT event_seq FROM hive_signals WHERE body = 'old open sig'").fetchone()[0], 7)
+            self.assertEqual(conn.execute("SELECT decided_seq FROM hive_decisions WHERE title = 'Old replied dec'").fetchone()[0], 7)
+            out_mig0 = io.StringIO()
+            with contextlib.redirect_stdout(out_mig0):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "mig-seq", "since": None, "since_rev": 0, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("Old done task", out_mig0.getvalue())
+            self.assertNotIn("Old active task", out_mig0.getvalue())
+            self.assertIn("old open sig", out_mig0.getvalue())
+            self.assertIn("old ok", out_mig0.getvalue())
+            with self.assertRaises(SystemExit) as sysex_mig:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gj.cmd_swarm_wait(type("A", (), {
+                        "swarm": "mig-seq", "since": None, "since_rev": 7, "timeout": -1, "interval": 0.01,
+                    })())
+            self.assertEqual(sysex_mig.exception.code, 2)
         finally:
             gj.now = real_now
             conn.close()
