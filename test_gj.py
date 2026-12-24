@@ -5988,6 +5988,44 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                         "swarm": "mig-seq", "since": None, "since_rev": 7, "timeout": -1, "interval": 0.01,
                     })())
             self.assertEqual(sysex_mig.exception.code, 2)
+
+            # Empty approval must NOT display an earlier human objection; reopening with --reply MUST advance decided_seq;
+            # setting kill_reason metadata on a pr_open task must NOT prematurely wake swarm-wait
+            gj.hive_swarm_create(conn, "edge-wait", goal="edge wait", repo_root=str(self.repo))
+            d_emp = gj.hive_decision_open(conn, "edge-wait", "Empty approve test", "ctx")
+            gj.hive_decision_reply(conn, d_emp["id"], "discussing", reply="Do not ship yet")
+            rev_after_obj = gj.hive_status_data(conn, swarm_ref="edge-wait")["swarms"][0]["activity_rev"]
+            gj.hive_decision_reply(conn, d_emp["id"], "approved", reply="")
+            out_emp = io.StringIO()
+            with contextlib.redirect_stdout(out_emp):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "edge-wait", "since": None, "since_rev": rev_after_obj, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("Empty approve test", out_emp.getvalue())
+            self.assertNotIn("Do not ship yet", out_emp.getvalue())
+
+            d_re = gj.hive_decision_open(conn, "edge-wait", "Reopen reply test", "ctx")
+            gj.hive_decision_reply(conn, d_re["id"], "revised", reply="first note")
+            rev_after_rev = gj.hive_status_data(conn, swarm_ref="edge-wait")["swarms"][0]["activity_rev"]
+            gj.hive_decision_reply(conn, d_re["id"], "open", reply="reopening with fresh constraints")
+            out_re = io.StringIO()
+            with contextlib.redirect_stdout(out_re):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "edge-wait", "since": None, "since_rev": rev_after_rev, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("Reopen reply test", out_re.getvalue())
+            self.assertIn("reopening with fresh constraints", out_re.getvalue())
+
+            t_pr_meta = gj.hive_task_create(conn, "edge-wait", "PR open meta", status="pr_open", harness="codex")
+            rev_pr_meta = gj.hive_status_data(conn, swarm_ref="edge-wait")["swarms"][0]["activity_rev"]
+            conn.execute("UPDATE hive_tasks SET kill_reason = 'stopping', updated_at = ? WHERE id = ?", (tick(), t_pr_meta["id"]))
+            conn.commit()
+            with self.assertRaises(SystemExit) as sysex_meta:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gj.cmd_swarm_wait(type("A", (), {
+                        "swarm": "edge-wait", "since": None, "since_rev": rev_pr_meta, "timeout": -1, "interval": 0.01,
+                    })())
+            self.assertEqual(sysex_meta.exception.code, 2)
         finally:
             gj.now = real_now
             conn.close()
