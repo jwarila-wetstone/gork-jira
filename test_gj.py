@@ -1495,7 +1495,7 @@ class Mcp(unittest.TestCase):
             raw = json.dumps(t["inputSchema"])
             self.assertNotIn("oneOf", raw)
             for prop in t["inputSchema"]["properties"].values():
-                self.assertIn(prop["type"], ("string", "boolean", "integer", "array"))
+                self.assertIn(prop["type"], ("string", "boolean", "integer", "number", "array"))
                 if prop["type"] == "array":
                     self.assertIn("items", prop)
                     self.assertIn("type", prop["items"])
@@ -5246,26 +5246,176 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             self.assertFalse(gate()["waiting_on_overmind"])
             gj.hive_task_update(conn, t_q["id"], status="done")
 
-            # Overmind escalation signal pauses after report; Overlord-bound signal keeps unpaused
+            # Non-active swarm always skips hourly & meta; reactivating or editing goal wakes reporting
             tick()
-            sig_om = gj.hive_signal_post(conn, "parked", "overlord", "overmind", "ESCALATE", "Need prod creds")
-            tick()
-            gj.hive_report_post(conn, "hourly", "overlord:parked", "Waiting on prod creds", swarm_ref="parked")
-            self.assertTrue(gate()["waiting_on_overmind"])
+            gj.hive_report_post(conn, "hourly", "overlord:parked", "All set on PR #42", swarm_ref="parked")
             self.assertTrue(gate()["skip_hourly"])
-            self.assertTrue(gate()["skip_meta"])
-
-            sig_ol = gj.hive_signal_post(conn, "parked", "drone-1", "overlord", "BLOCKED", "Flaky test")
-            self.assertFalse(gate()["waiting_on_overmind"])
-            self.assertFalse(gate()["skip_hourly"])
-            gj.hive_signal_resolve(conn, sig_ol["id"], "handled")
-            gj.hive_signal_resolve(conn, sig_om["id"], "creds added")
-
-            # Non-active swarm always skips hourly & meta
+            tick()
             gj.hive_swarm_create(conn, "parked", status="done")
             g = gate()
             self.assertTrue(g["skip_hourly"])
             self.assertTrue(g["skip_meta"])
+            tick()
+            gj.hive_swarm_create(conn, "parked", status="active", goal="Updated objective")
+            g = gate()
+            self.assertTrue(g["waiting_on_overmind"])
+            self.assertTrue(g["changed_since_last_report"])
+            self.assertFalse(g["skip_hourly"])
+            self.assertFalse(g["skip_meta"])
+
+            # 5. Isolated escalation swarm: pauses solely on overmind escalation and resumes once resolved
+            gj.hive_swarm_create(conn, "esc-only", goal="escalation test", repo_root=str(self.repo))
+            tick()
+            sig_om = gj.hive_signal_post(conn, "esc-only", "overlord", "overmind", "ESCALATE", "Need prod creds")
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:esc-only", "Waiting on prod creds", swarm_ref="esc-only")
+            g_esc = gj.hive_status_data(conn, swarm_ref="esc-only")["swarms"][0]["report_gate"]
+            self.assertTrue(g_esc["waiting_on_overmind"])
+            self.assertTrue(g_esc["skip_hourly"])
+            self.assertTrue(g_esc["skip_meta"])
+            self.assertIn("1 overmind escalation", g_esc["reason"])
+            # Overlord-bound signal breaks quiet mode; resolving restores it; resolving overmind escalation resumes
+            tick()
+            sig_ol = gj.hive_signal_post(conn, "esc-only", "drone-1", "overlord", "BLOCKED", "Flaky test")
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="esc-only")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+            tick()
+            gj.hive_signal_resolve(conn, sig_ol["id"], "handled")
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:esc-only", "Cleared flake; still waiting on creds", swarm_ref="esc-only")
+            self.assertTrue(gj.hive_status_data(conn, swarm_ref="esc-only")["swarms"][0]["report_gate"]["skip_hourly"])
+            tick()
+            gj.hive_signal_resolve(conn, sig_om["id"], "creds added")
+            g_esc_after = gj.hive_status_data(conn, swarm_ref="esc-only")["swarms"][0]["report_gate"]
+            self.assertFalse(g_esc_after["waiting_on_overmind"])
+            self.assertFalse(g_esc_after["skip_hourly"])
+            self.assertFalse(g_esc_after["skip_meta"])
+
+            # 6. Task blocked solely on a linked unanswered decision pauses cleanly; unrelated runnable queued task does NOT
+            gj.hive_swarm_create(conn, "dec-blk", goal="blocked decision test", repo_root=str(self.repo))
+            tick()
+            t_blk = gj.hive_task_create(conn, "dec-blk", "Needs design signoff", status="blocked", harness="codex")
+            d_blk = gj.hive_decision_open(conn, "dec-blk", "Approve schema", "Schema choice", task_id=t_blk["id"])
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:dec-blk", "Blocked on schema decision", swarm_ref="dec-blk")
+            g_blk = gj.hive_status_data(conn, swarm_ref="dec-blk")["swarms"][0]["report_gate"]
+            self.assertTrue(g_blk["waiting_on_overmind"])
+            self.assertTrue(g_blk["skip_hourly"])
+            self.assertTrue(g_blk["skip_meta"])
+            # Adding an unrelated runnable queued task keeps reporting active
+            tick()
+            t_run = gj.hive_task_create(conn, "dec-blk", "Independent slice", status="queued", harness="claude")
+            g_run = gj.hive_status_data(conn, swarm_ref="dec-blk")["swarms"][0]["report_gate"]
+            self.assertFalse(g_run["waiting_on_overmind"])
+            self.assertFalse(g_run["skip_hourly"])
+            # Linking that queued task to an unanswered overmind escalation lets the swarm park
+            tick()
+            gj.hive_signal_post(conn, "dec-blk", "overlord", "overmind", "ESCALATE", "Need API key for slice", task_id=t_run["id"])
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:dec-blk", "Both slices waiting on Overmind", swarm_ref="dec-blk")
+            g_both = gj.hive_status_data(conn, swarm_ref="dec-blk")["swarms"][0]["report_gate"]
+            self.assertTrue(g_both["waiting_on_overmind"])
+            self.assertTrue(g_both["skip_hourly"])
+            # Unlinked blocked task still wakes Overlord
+            tick()
+            gj.hive_task_create(conn, "dec-blk", "Crashed drone", status="blocked", harness="codex")
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="dec-blk")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+
+            # 7. PR gate validation: unsynced PR (state='') never silences; approved PR never masks codex PR; counts actual PRs
+            gj.hive_swarm_create(conn, "pr-gate", goal="pr gate test", repo_root=str(self.repo))
+            tick()
+            e_pg = conn.execute(
+                "INSERT INTO efforts(title, status, stage, stage_at, created_at, updated_at) "
+                "VALUES ('Multi PR', 'review', 'human', ?, ?, ?)",
+                (clock[0], clock[0], clock[0]),
+            ).lastrowid
+            t_pg = gj.hive_task_create(conn, "pr-gate", "Two PR slice", status="pr_open", harness="codex")
+            conn.execute("UPDATE hive_tasks SET effort_id = ?, updated_at = ? WHERE id = ?", (e_pg, clock[0], t_pg["id"]))
+            u1 = gj.add_pr(conn, e_pg, "https://github.com/o/r/pull/101")
+            conn.commit()
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:pr-gate", "Opened PR 101", swarm_ref="pr-gate")
+            # state='' (unsynced) -> NOT parked at human merge gate
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="pr-gate")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+            # Two PRs under stage='codex': #101 APPROVED, #102 REVIEW_REQUIRED -> #101 must NOT mask #102
+            u2 = gj.add_pr(conn, e_pg, "https://github.com/o/r/pull/102")
+            conn.execute("UPDATE efforts SET stage = 'codex' WHERE id = ?", (e_pg,))
+            conn.execute("UPDATE prs SET state='OPEN', draft=0, review='APPROVED', checks='pass', mergeable='MERGEABLE', pr_updated_at=? WHERE url=?", (clock[0], u1))
+            conn.execute("UPDATE prs SET state='OPEN', draft=0, review='REVIEW_REQUIRED', checks='pass', mergeable='MERGEABLE', pr_updated_at=? WHERE url=?", (clock[0], u2))
+            conn.commit()
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="pr-gate")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+            # Both at stage='human' -> parked, and reason reports 2 PRs (not 1 task)
+            conn.execute("UPDATE efforts SET stage = 'human' WHERE id = ?", (e_pg,))
+            conn.commit()
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:pr-gate", "2 PRs ready", swarm_ref="pr-gate")
+            g_pg = gj.hive_status_data(conn, swarm_ref="pr-gate")["swarms"][0]["report_gate"]
+            self.assertTrue(g_pg["waiting_on_overmind"])
+            self.assertTrue(g_pg["skip_hourly"])
+            self.assertIn("2 PRs at merge gate", g_pg["reason"])
+
+            # 8. sync_prs() CI recovery without GitHub updatedAt bump logs pr_sync event and wakes report_gate
+            real_fetch_pr = gj.fetch_pr
+            fixed_gh_updated = "1970-01-01T00:01:00Z"
+            try:
+                conn.execute("UPDATE prs SET checks='fail', pr_updated_at=? WHERE url=?", (gj.parse_ts(fixed_gh_updated), u1))
+                conn.commit()
+                tick()
+                gj.hive_report_post(conn, "hourly", "overlord:pr-gate", "CI failing on 101", swarm_ref="pr-gate")
+                tick()
+                gj.fetch_pr = lambda url: (url, {
+                    "title": "PR 101", "state": "OPEN", "isDraft": False, "reviewDecision": "REVIEW_REQUIRED",
+                    "mergeable": "MERGEABLE", "autoMergeRequest": None, "updatedAt": fixed_gh_updated, "closedAt": None,
+                    "statusCheckRollup": [{"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                })
+                gj.sync_prs(conn, [u1])
+                g_rec = gj.hive_status_data(conn, swarm_ref="pr-gate")["swarms"][0]["report_gate"]
+                self.assertTrue(g_rec["waiting_on_overmind"])
+                self.assertTrue(g_rec["changed_since_last_report"])
+                self.assertFalse(g_rec["skip_hourly"])
+                # Posting report then re-syncing unchanged PR stays silent (no spurious pr_sync event)
+                tick()
+                gj.hive_report_post(conn, "hourly", "overlord:pr-gate", "CI recovered on 101", swarm_ref="pr-gate")
+                self.assertTrue(gj.hive_status_data(conn, swarm_ref="pr-gate")["swarms"][0]["report_gate"]["skip_hourly"])
+                tick()
+                gj.sync_prs(conn, [u1])
+                self.assertTrue(gj.hive_status_data(conn, swarm_ref="pr-gate")["swarms"][0]["report_gate"]["skip_hourly"])
+            finally:
+                gj.fetch_pr = real_fetch_pr
+
+            # 9. Snapshot race: decision arriving between hive_status() and report_post(snapshot_at=...) is NOT marked reported
+            gj.hive_swarm_create(conn, "snap-race", goal="snapshot race test", repo_root=str(self.repo))
+            tick()
+            gj.hive_decision_open(conn, "snap-race", "Decision A", "First question")
+            tick()
+            snap_t = gj.hive_status_data(conn, swarm_ref="snap-race")["now"]
+            # New decision arrives while Overlord is drafting its report
+            tick()
+            gj.hive_decision_open(conn, "snap-race", "Decision B", "Concurrent question")
+            tick()
+            rep = gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Summary of A", swarm_ref="snap-race", snapshot_at=snap_t)
+            self.assertEqual(rep["snapshot_at"], snap_t)
+            g_race = gj.hive_status_data(conn, swarm_ref="snap-race")["swarms"][0]["report_gate"]
+            self.assertTrue(g_race["waiting_on_overmind"])
+            self.assertTrue(g_race["changed_since_last_report"])
+            self.assertFalse(g_race["skip_hourly"])
+            self.assertFalse(g_race["skip_meta"])
+            # Next report via MCP using fresh snapshot cleanly silences
+            snap_t2 = g_race["snapshot_at"]
+            tick()
+            mcp_txt, mcp_err = gj.mcp_call_tool("report_post", {
+                "kind": "hourly", "author": "overlord:snap-race", "summary_md": "Summary of A + B",
+                "swarm": "snap-race", "snapshot_at": snap_t2,
+            })
+            self.assertFalse(mcp_err, mcp_txt)
+            self.assertEqual(json.loads(mcp_txt)["snapshot_at"], snap_t2)
+            g_race2 = gj.hive_status_data(conn, swarm_ref="snap-race")["swarms"][0]["report_gate"]
+            self.assertTrue(g_race2["skip_hourly"])
+            self.assertTrue(g_race2["skip_meta"])
+            # Invalid snapshot_at rejected
+            with self.assertRaises(ValueError):
+                gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Bad snap", swarm_ref="snap-race", snapshot_at=True)
+            with self.assertRaises(ValueError):
+                gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Bad snap", swarm_ref="snap-race", snapshot_at=-1)
         finally:
             gj.now = real_now
             conn.close()

@@ -671,13 +671,29 @@ def sync_prs(conn, urls):
         if not d:
             continue
         ok += 1
+        prev = conn.execute(
+            "SELECT effort_id, state, draft, review, checks, mergeable, auto_merge FROM prs WHERE url = ?",
+            (url,),
+        ).fetchone()
+        state = d["state"]
+        draft = int(d["isDraft"])
+        review = pr_review_decision(d)
+        checks = rollup(d.get("statusCheckRollup"))
+        mergeable = d.get("mergeable") or ""
+        auto_merge = (d.get("autoMergeRequest") or {}).get("mergeMethod") or ""
+        t = now()
         conn.execute(
             "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
             "auto_merge=?, pr_updated_at=?, closed_at=?, synced_at=? WHERE url=?",
-            (d["title"], d["state"], int(d["isDraft"]), pr_review_decision(d),
-             rollup(d.get("statusCheckRollup")), d.get("mergeable") or "",
-             (d.get("autoMergeRequest") or {}).get("mergeMethod") or "",
-             parse_ts(d.get("updatedAt")), parse_ts(d.get("closedAt")), now(), url))
+            (d["title"], state, draft, review, checks, mergeable, auto_merge,
+             parse_ts(d.get("updatedAt")), parse_ts(d.get("closedAt")), t, url))
+        if prev and (
+            prev["state"], prev["draft"], prev["review"], prev["checks"], prev["mergeable"], prev["auto_merge"]
+        ) != (state, draft, review, checks, mergeable, auto_merge):
+            log_event(conn, prev["effort_id"], "pr_sync", state, url, {
+                "draft": draft, "review": review, "checks": checks,
+                "mergeable": mergeable, "auto_merge": auto_merge,
+            })
     conn.commit()
     return ok, len(urls)
 
@@ -2539,6 +2555,8 @@ HIVE_SCHEMA_STMTS = (
         status            TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'done')),
         last_report_at    REAL NOT NULL DEFAULT 0,
         last_meta_at      REAL NOT NULL DEFAULT 0,
+        last_report_snapshot_at REAL NOT NULL DEFAULT 0,
+        last_meta_snapshot_at   REAL NOT NULL DEFAULT 0,
         created_at        REAL NOT NULL,
         updated_at        REAL NOT NULL
     )""",
@@ -2619,6 +2637,7 @@ HIVE_SCHEMA_STMTS = (
         summary_md        TEXT NOT NULL,
         metrics_json      TEXT NOT NULL DEFAULT '{}',
         acknowledged_at   REAL,
+        snapshot_at       REAL,
         created_at        REAL NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS idx_hive_reports_recent ON hive_reports(created_at DESC)",
@@ -2658,6 +2677,10 @@ class _ImmediateTx:
 def ensure_hive_schema(conn):
     if hive_tables_exist(conn):
         table_migrations = (
+            ("hive_swarms", (
+                ("last_report_snapshot_at", "REAL NOT NULL DEFAULT 0"),
+                ("last_meta_snapshot_at", "REAL NOT NULL DEFAULT 0"),
+            )),
             ("hive_tasks", (
                 ("launch_token", "TEXT NOT NULL DEFAULT ''"),
                 ("launcher_pid", "INTEGER"),
@@ -2675,6 +2698,9 @@ def ensure_hive_schema(conn):
                 ("revision", "INTEGER NOT NULL DEFAULT 1"),
                 ("proposal_rev", "INTEGER NOT NULL DEFAULT 1"),
                 ("updated_at", "REAL"),
+            )),
+            ("hive_reports", (
+                ("snapshot_at", "REAL"),
             )),
         )
         def _missing_cols():
@@ -4345,7 +4371,7 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
     return saved
 
 
-def hive_report_post(conn, kind, author, summary_md, swarm_ref=None, metrics=None):
+def hive_report_post(conn, kind, author, summary_md, swarm_ref=None, metrics=None, snapshot_at=None):
     ensure_hive_schema(conn)
     if kind not in HIVE_REPORT_KINDS:
         raise ValueError("report kind must be one of: %s" % ", ".join(HIVE_REPORT_KINDS))
@@ -4355,15 +4381,29 @@ def hive_report_post(conn, kind, author, summary_md, swarm_ref=None, metrics=Non
         raise ValueError("swarm is required for %r reports" % kind)
     sw = hive_get_swarm(conn, swarm_ref) if swarm_ref else None
     t = now()
+    if snapshot_at is None:
+        snap = t
+    else:
+        if isinstance(snapshot_at, bool) or not isinstance(snapshot_at, (int, float)) or not math.isfinite(snapshot_at) or snapshot_at < 0:
+            raise ValueError("snapshot_at must be a non-negative finite number")
+        snap = min(float(snapshot_at), t)
     mjson = metrics if isinstance(metrics, str) else json.dumps(metrics or {})
     rid = conn.execute(
-        "INSERT INTO hive_reports(swarm_id, kind, author, summary_md, metrics_json, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (sw["id"] if sw else None, kind, (author or "overlord").strip(), summary_md.strip(), mjson, t)).lastrowid
+        "INSERT INTO hive_reports(swarm_id, kind, author, summary_md, metrics_json, snapshot_at, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (sw["id"] if sw else None, kind, (author or "overlord").strip(), summary_md.strip(), mjson, snap, t)).lastrowid
     if sw and kind == "hourly":
-        conn.execute("UPDATE hive_swarms SET last_report_at = ?, updated_at = ? WHERE id = ?", (t, t, sw["id"]))
+        conn.execute(
+            "UPDATE hive_swarms SET last_report_at = ?, "
+            "last_report_snapshot_at = CASE WHEN COALESCE(last_report_snapshot_at, 0) > ? "
+            "THEN last_report_snapshot_at ELSE ? END WHERE id = ?",
+            (t, snap, snap, sw["id"]))
     elif sw and kind == "meta_2h":
-        conn.execute("UPDATE hive_swarms SET last_meta_at = ?, updated_at = ? WHERE id = ?", (t, t, sw["id"]))
+        conn.execute(
+            "UPDATE hive_swarms SET last_meta_at = ?, "
+            "last_meta_snapshot_at = CASE WHEN COALESCE(last_meta_snapshot_at, 0) > ? "
+            "THEN last_meta_snapshot_at ELSE ? END WHERE id = ?",
+            (t, snap, snap, sw["id"]))
     conn.commit()
     return dict(conn.execute("SELECT * FROM hive_reports WHERE id = ?", (rid,)).fetchone())
 
@@ -5127,16 +5167,27 @@ def _pr_needs_agent(pr):
     )
 
 
-def _task_pr_needs_agent(task, effort_stage):
-    if task.get("status") != "pr_open":
+def _pr_at_human_gate(pr, effort_stage):
+    if pr.get("state") != "OPEN" or _pr_needs_agent(pr):
         return False
+    if pr.get("review") == "APPROVED" and pr.get("auto_merge"):
+        return False
+    return bool(
+        effort_stage in ("human", "merge")
+        or (pr.get("review") == "APPROVED" and not pr.get("auto_merge"))
+    )
+
+
+def _task_pr_gate_state(task, effort_stage):
+    """Return (needs_agent, qualifying_human_gate_prs) for a pr_open task."""
+    if task.get("status") != "pr_open":
+        return False, []
     open_prs = [p for p in (task.get("prs") or ()) if p.get("state") == "OPEN"]
-    if any(_pr_needs_agent(p) for p in open_prs):
-        return True
-    if effort_stage and effort_stage not in ("human", "merge"):
-        if not any(p.get("review") == "APPROVED" and not p.get("auto_merge") for p in open_prs):
-            return True
-    return False
+    if not open_prs:
+        return True, []
+    if not all(_pr_at_human_gate(p, effort_stage) for p in open_prs):
+        return True, []
+    return False, open_prs
 
 
 def hive_status_data(conn, swarm_ref=None):
@@ -5326,6 +5377,7 @@ def hive_status_data(conn, swarm_ref=None):
         s["latest_hourly"] = dict(lh) if lh else None
         s["latest_meta"] = dict(lm) if lm else None
         last_activity = max(
+            float(s.get("updated_at") or 0),
             sig_activity_by_swarm.get(s["id"], 0.0),
             dec_activity_by_swarm.get(s["id"], 0.0),
         )
@@ -5355,13 +5407,35 @@ def hive_status_data(conn, swarm_ref=None):
             if str(sig.get("to_agent") or "").strip().lower() == "overmind"
             or (sig.get("kind") == "ESCALATE" and str(sig.get("to_agent") or "").strip().lower() != "overlord")
         ]
-        any_pr_needs_agent = any(
-            _task_pr_needs_agent(t, effort_stage_by_id.get(t.get("effort_id"), ""))
-            for t in stasks
-        )
+        overmind_blocked_task_ids = {
+            d["task_id"] for d in decs_awaiting_om if d.get("task_id") is not None
+        } | {
+            sig["task_id"] for sig in overmind_sigs if sig.get("task_id") is not None
+        }
+        overlord_sig_task_ids = {
+            sig["task_id"] for sig in overlord_sigs if sig.get("task_id") is not None
+        }
+        overlord_blocked_tasks = [
+            t for t in stasks
+            if t["status"] == "blocked"
+            and (t["id"] not in overmind_blocked_task_ids or t["id"] in overlord_sig_task_ids)
+        ]
+        runnable_queued_tasks = [
+            t for t in stasks
+            if t["status"] == "queued" and t["id"] not in overmind_blocked_task_ids
+        ]
+        any_pr_needs_agent = False
+        human_gate_pr_urls = set()
+        for t in stasks:
+            pr_needs, gate_prs = _task_pr_gate_state(t, effort_stage_by_id.get(t.get("effort_id"), ""))
+            if pr_needs:
+                any_pr_needs_agent = True
+            for p in gate_prs:
+                human_gate_pr_urls.add(p.get("url") or (p.get("repo"), p.get("number")))
         overlord_has_work = bool(
             active > 0
-            or counts.get("blocked", 0) > 0
+            or overlord_blocked_tasks
+            or runnable_queued_tasks
             or overlord_sigs
             or decs_need_ol
             or any_pr_needs_agent
@@ -5369,29 +5443,31 @@ def hive_status_data(conn, swarm_ref=None):
         overmind_blocker = bool(
             decs_awaiting_om
             or overmind_sigs
-            or (counts.get("pr_open", 0) > 0 and counts.get("queued", 0) == 0)
+            or human_gate_pr_urls
         )
         waiting_on_overmind = (s["status"] == "active") and (not overlord_has_work) and overmind_blocker
-        last_hourly = float(s.get("last_report_at") or 0)
-        last_meta = float(s.get("last_meta_at") or 0)
-        last_overlord_rep = max(last_hourly, last_meta)
-        changed_since_hourly = (last_hourly <= 0) or (last_activity > last_hourly)
-        changed_since_meta = (last_meta <= 0) or (last_activity > last_meta)
-        changed_since_last_report = (last_overlord_rep <= 0) or (last_activity > last_overlord_rep)
+        last_hourly_pub = float(s.get("last_report_at") or 0)
+        last_meta_pub = float(s.get("last_meta_at") or 0)
+        last_hourly_snap = float(s.get("last_report_snapshot_at") or 0) or last_hourly_pub
+        last_meta_snap = float(s.get("last_meta_snapshot_at") or 0) or last_meta_pub
+        last_overlord_snap = max(last_hourly_snap, last_meta_snap)
+        changed_since_hourly = (last_hourly_snap <= 0) or (last_activity > last_hourly_snap)
+        changed_since_meta = (last_meta_snap <= 0) or (last_activity > last_meta_snap)
+        changed_since_last_report = (last_overlord_snap <= 0) or (last_activity > last_overlord_snap)
         if s["status"] != "active":
             skip_hourly = True
             skip_meta = True
             gate_reason = "swarm is %s" % s["status"]
         elif waiting_on_overmind:
-            skip_hourly = (last_overlord_rep > 0) and (not changed_since_last_report)
-            skip_meta = (last_overlord_rep > 0) and (not changed_since_last_report)
+            skip_hourly = (last_overlord_snap > 0) and (not changed_since_last_report)
+            skip_meta = (last_overlord_snap > 0) and (not changed_since_last_report)
             parts = []
             if decs_awaiting_om:
                 parts.append("%d open decision%s" % (len(decs_awaiting_om), "s" if len(decs_awaiting_om) != 1 else ""))
             if overmind_sigs:
                 parts.append("%d overmind escalation%s" % (len(overmind_sigs), "s" if len(overmind_sigs) != 1 else ""))
-            if counts.get("pr_open", 0):
-                n_pr = counts["pr_open"]
+            if human_gate_pr_urls:
+                n_pr = len(human_gate_pr_urls)
                 parts.append("%d PR%s at merge gate" % (n_pr, "s" if n_pr != 1 else ""))
             wait_desc = ", ".join(parts)
             gate_reason = (
@@ -5404,6 +5480,7 @@ def hive_status_data(conn, swarm_ref=None):
             skip_meta = False
             gate_reason = ""
         s["report_gate"] = {
+            "snapshot_at": snapshot_at,
             "waiting_on_overmind": waiting_on_overmind,
             "last_activity_at": last_activity,
             "changed_since_hourly": changed_since_hourly,
@@ -6128,6 +6205,7 @@ MCP_TOOLS = [
                 "summary_md": {"type": "string", "description": "Concise human-readable Markdown report."},
                 "swarm": {"type": "string", "description": "Swarm name or id (required for hourly/meta_2h)."},
                 "metrics_json": {"type": "string", "description": "Optional JSON object of structured metrics."},
+                "snapshot_at": {"type": "number", "description": "Optional hive_status.now timestamp used to compose this report so concurrent updates are never marked reported."},
             },
             "required": ["kind", "author", "summary_md"],
             "additionalProperties": False,
@@ -6231,6 +6309,7 @@ def _mcp_hive_call(name, args):
             res = hive_report_post(
                 conn, args.get("kind"), args.get("author"), args.get("summary_md"),
                 swarm_ref=args.get("swarm"), metrics=args.get("metrics_json") or "{}",
+                snapshot_at=args.get("snapshot_at"),
             )
         else:
             return "unknown hive tool: %s" % name, True
