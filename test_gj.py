@@ -5411,11 +5411,138 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             g_race2 = gj.hive_status_data(conn, swarm_ref="snap-race")["swarms"][0]["report_gate"]
             self.assertTrue(g_race2["skip_hourly"])
             self.assertTrue(g_race2["skip_meta"])
-            # Invalid snapshot_at rejected
+            # Invalid snapshot_at / activity_rev rejected (including 0)
             with self.assertRaises(ValueError):
                 gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Bad snap", swarm_ref="snap-race", snapshot_at=True)
             with self.assertRaises(ValueError):
+                gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Bad snap", swarm_ref="snap-race", snapshot_at=0)
+            with self.assertRaises(ValueError):
                 gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Bad snap", swarm_ref="snap-race", snapshot_at=-1)
+            with self.assertRaises(ValueError):
+                gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Bad rev", swarm_ref="snap-race", activity_rev=0)
+
+            # 10. Commit-order race across two SQLite connections: decision timestamped BEFORE hive_status() but committed AFTER
+            # is still detected via transactional activity_rev (and unchanged swarm re-registration does NOT bump updated_at/rev)
+            import sqlite3
+            import threading
+            gj.hive_swarm_create(conn, "race2", goal="initial", repo_root=str(self.repo))
+            tick()
+            gj.hive_decision_open(conn, "race2", "Base Q", "Need input")
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:race2", "Reported base", swarm_ref="race2")
+            self.assertTrue(gj.hive_status_data(conn, swarm_ref="race2")["swarms"][0]["report_gate"]["skip_hourly"])
+            # Unchanged re-registration is a true no-op -> stays skipped
+            tick()
+            gj.hive_swarm_create(conn, "race2", goal="initial", repo_root=str(self.repo), status="active")
+            self.assertTrue(gj.hive_status_data(conn, swarm_ref="race2")["swarms"][0]["report_gate"]["skip_hourly"])
+            # Two-connection commit-order race: conn2 timestamps decision at t_early < snap_t, commits AFTER hive_status() snapshot
+            t_early = clock[0] + 1.0
+            snap_t_r2 = clock[0] + 10.0
+            clock[0] = snap_t_r2
+            g_before = gj.hive_status_data(conn, swarm_ref="race2")["swarms"][0]["report_gate"]
+            conn2 = sqlite3.connect(str(gj.DB_PATH), timeout=10)
+            conn2.row_factory = sqlite3.Row
+            try:
+                clock[0] = t_early
+                gj.hive_decision_open(conn2, "race2", "Early-ts late-commit", "Arrived concurrently")
+            finally:
+                conn2.close()
+            clock[0] = snap_t_r2 + 5.0
+            gj.hive_report_post(
+                conn, "hourly", "overlord:race2", "Report from before commit", swarm_ref="race2",
+                snapshot_at=g_before["snapshot_at"], activity_rev=g_before["activity_rev"],
+            )
+            g_after_race = gj.hive_status_data(conn, swarm_ref="race2")["swarms"][0]["report_gate"]
+            self.assertTrue(g_after_race["waiting_on_overmind"])
+            self.assertTrue(g_after_race["changed_since_last_report"])
+            self.assertFalse(g_after_race["skip_hourly"])
+            self.assertFalse(g_after_race["skip_meta"])
+
+            # 11. Unsynced PR alongside a human-gate PR on the same effort prevents silence;
+            #     approved + auto_merge PR with review-gate ACTION_REQUIRED stays at human gate;
+            #     sync_prs() detects title / pr_updated_at changes and serializes concurrent syncs without duplicate pr_sync events
+            gj.hive_swarm_create(conn, "pr-edge", goal="pr edge", repo_root=str(self.repo))
+            tick()
+            e_pe = conn.execute(
+                "INSERT INTO efforts(title, status, stage, stage_at, created_at, updated_at) "
+                "VALUES ('PR edge', 'review', 'human', ?, ?, ?)",
+                (clock[0], clock[0], clock[0]),
+            ).lastrowid
+            t_pe = gj.hive_task_create(conn, "pr-edge", "Edge PR task", status="pr_open", harness="codex")
+            conn.execute("UPDATE hive_tasks SET effort_id = ?, updated_at = ? WHERE id = ?", (e_pe, clock[0], t_pe["id"]))
+            u_ok = gj.add_pr(conn, e_pe, "https://github.com/o/r/pull/201")
+            conn.execute(
+                "UPDATE prs SET state='OPEN', draft=0, review='APPROVED', checks='pass', mergeable='MERGEABLE', "
+                "auto_merge='SQUASH', review_gate_action_required=1, pr_updated_at=? WHERE url=?",
+                (clock[0], u_ok),
+            )
+            conn.commit()
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:pr-edge", "Waiting on review-gate", swarm_ref="pr-edge")
+            # Approved + auto_merge WITH review_gate_action_required=1 -> waits on Overmind cleanly
+            g_pe1 = gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]
+            self.assertTrue(g_pe1["waiting_on_overmind"])
+            self.assertTrue(g_pe1["skip_hourly"])
+            # Adding a second unsynced PR (state='') on the same effort breaks silence immediately
+            u_unsync = gj.add_pr(conn, e_pe, "https://github.com/o/r/pull/202")
+            conn.commit()
+            self.assertFalse(gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+            conn.execute("DELETE FROM prs WHERE url = ?", (u_unsync,))
+            conn.commit()
+            # sync_prs() detects title-only change even when GitHub updatedAt predates last report,
+            # and two concurrent sync_prs() calls emit at most 1 pr_sync event
+            real_fetch_pr = gj.fetch_pr
+            try:
+                tick()
+                gj.hive_report_post(conn, "hourly", "overlord:pr-edge", "Synced baseline", swarm_ref="pr-edge")
+                self.assertTrue(gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]["skip_hourly"])
+                tick()
+                bar = threading.Barrier(2)
+
+                def _fetch_renamed(url):
+                    bar.wait(timeout=5)
+                    return (url, {
+                        "title": "Renamed PR 201", "state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED",
+                        "mergeable": "MERGEABLE", "autoMergeRequest": {"mergeMethod": "SQUASH"},
+                        "updatedAt": "1970-01-01T00:01:00Z", "closedAt": None,
+                        "statusCheckRollup": [{"name": "review-gate", "status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}],
+                    })
+
+                gj.fetch_pr = _fetch_renamed
+                errs = []
+
+                def _worker():
+                    c_w = sqlite3.connect(str(gj.DB_PATH), timeout=10)
+                    c_w.row_factory = sqlite3.Row
+                    try:
+                        gj.sync_prs(c_w, [u_ok])
+                    except Exception as ex:
+                        errs.append(ex)
+                    finally:
+                        c_w.close()
+
+                ev_before = conn.execute("SELECT COUNT(*) FROM events WHERE effort_id = ? AND kind = 'pr_sync'", (e_pe,)).fetchone()[0]
+                t1 = threading.Thread(target=_worker)
+                t2 = threading.Thread(target=_worker)
+                t1.start(); t2.start()
+                t1.join(timeout=10); t2.join(timeout=10)
+                self.assertEqual(errs, [])
+                ev_after = conn.execute("SELECT COUNT(*) FROM events WHERE effort_id = ? AND kind = 'pr_sync'", (e_pe,)).fetchone()[0]
+                self.assertEqual(ev_after - ev_before, 1)
+                self.assertFalse(gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]["skip_hourly"])
+            finally:
+                gj.fetch_pr = real_fetch_pr
+
+            # 12. ESCALATE addressed to queen does NOT classify its blocked task as waiting on Overmind
+            gj.hive_swarm_create(conn, "queen-esc", goal="queen esc", repo_root=str(self.repo))
+            tick()
+            t_qblk = gj.hive_task_create(conn, "queen-esc", "Build broken", status="blocked", harness="codex")
+            gj.hive_signal_post(conn, "queen-esc", "drone", "queen", "ESCALATE", "Fix CI image", task_id=t_qblk["id"])
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:queen-esc", "Escalated to queen", swarm_ref="queen-esc")
+            g_qesc = gj.hive_status_data(conn, swarm_ref="queen-esc")["swarms"][0]["report_gate"]
+            self.assertFalse(g_qesc["waiting_on_overmind"])
+            self.assertFalse(g_qesc["skip_hourly"])
         finally:
             gj.now = real_now
             conn.close()

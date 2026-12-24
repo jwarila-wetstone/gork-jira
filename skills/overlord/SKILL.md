@@ -78,7 +78,7 @@ Internal agent comms (`task_create` specs, Drone `BLOCKED` signals) optimize for
 Runs automatically on every `0 * * * *` `[overlord-tick]` wake. Call `hive_status(swarm="<name>")` first:
 
 - **Quiet rule (mandatory)**: If `report_gate.skip_hourly` is `true` — i.e., the Swarm has `0` active Drones, is waiting on an unanswered Overmind decision/escalation/merge gate, and nothing material changed since your last report (no Overmind reply, no task/signal/PR/CI change) — **do NOT call `report_post`**. Re-arm `gj swarm-wait` / `gj decision-wait` if needed and stay silent. Never post "unchanged" or "still waiting" repeat reports.
-- Otherwise, publish via `report_post(kind="hourly", swarm="<name>", author="overlord:<name>", summary_md=..., snapshot_at=<hive_status.now>)` for a **human reader**:
+- Otherwise, publish via `report_post(kind="hourly", swarm="<name>", author="overlord:<name>", summary_md=..., snapshot_at=<report_gate.snapshot_at>, activity_rev=<report_gate.activity_rev>)` for a **human reader**:
 
   - **Needs Overmind**: PR links waiting at `human` stage + open Evolution Chamber decisions (1 line each).
   - **Progress (`N/10` supply)**: short plain-English bullets on what active Drones are delivering and what shipped last hour.
@@ -89,7 +89,7 @@ Runs automatically on every `0 * * * *` `[overlord-tick]` wake. Call `hive_statu
 Runs automatically alongside the hourly report on even-hour `[overlord-tick]` wakes.
 
 - **Quiet rule (mandatory)**: Apply the same rule as hourly updates — if `report_gate.skip_meta` is `true` (parked waiting on an unanswered Overmind decision/escalation/merge gate with no material changes since the last report), **skip the 2-hour meta-analysis silently**. Never post "unchanged" meta-reviews.
-- Otherwise, step back from execution and answer all 5 questions concisely in plain English for the **human Overmind** via `report_post(kind="meta_2h", swarm="<name>", author="overlord:<name>", summary_md=..., snapshot_at=<hive_status.now>)`:
+- Otherwise, step back from execution and answer all 5 questions concisely in plain English for the **human Overmind** via `report_post(kind="meta_2h", swarm="<name>", author="overlord:<name>", summary_md=..., snapshot_at=<report_gate.snapshot_at>, activity_rev=<report_gate.activity_rev>)`:
 
 1. **Goal alignment**: Are current slices still the shortest path to the Overmind's actual objective, or did we drift into yak-shaving?
 2. **Sunk-cost check**: Is any Drone spinning (>45m without progress, >2 CI failures, >2 Codex rounds)? Kill, re-scope, or take over hands-on now.
