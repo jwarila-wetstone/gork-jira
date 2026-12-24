@@ -5479,36 +5479,52 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             conn.commit()
             tick()
             gj.hive_report_post(conn, "hourly", "overlord:pr-edge", "Waiting on review-gate", swarm_ref="pr-edge")
-            # Approved + auto_merge WITH review_gate_action_required=1 -> waits on Overmind cleanly
-            g_pe1 = gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]
+            # Approved + auto_merge WITH review_gate_action_required=1 -> waits on Overmind AND counts in merge_gate_prs
+            st_pe1 = gj.hive_status_data(conn, swarm_ref="pr-edge")
+            g_pe1 = st_pe1["swarms"][0]["report_gate"]
             self.assertTrue(g_pe1["waiting_on_overmind"])
             self.assertTrue(g_pe1["skip_hourly"])
+            self.assertEqual(st_pe1["summary"]["merge_gate_prs"], 1)
             # Adding a second unsynced PR (state='') on the same effort breaks silence immediately
             u_unsync = gj.add_pr(conn, e_pe, "https://github.com/o/r/pull/202")
             conn.commit()
             self.assertFalse(gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]["waiting_on_overmind"])
             conn.execute("DELETE FROM prs WHERE url = ?", (u_unsync,))
             conn.commit()
-            # sync_prs() detects title-only change even when GitHub updatedAt predates last report,
-            # and two concurrent sync_prs() calls emit at most 1 pr_sync event
+            # True title-only sync_prs() test: initialize identical metadata + check results first,
+            # then change ONLY the title (with same updatedAt) and assert 1 pr_sync event + wake-up;
+            # also verify concurrent sync_prs() stale response cannot overwrite a newer review_gate_action_required=1
             real_fetch_pr = gj.fetch_pr
             try:
+                fixed_ts_str = "1970-01-01T00:01:00Z"
+                base_payload = {
+                    "title": "PR 201", "state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED",
+                    "mergeable": "MERGEABLE", "autoMergeRequest": {"mergeMethod": "SQUASH"},
+                    "updatedAt": fixed_ts_str, "closedAt": None,
+                    "statusCheckRollup": [
+                        {"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"name": "review-gate", "status": "COMPLETED", "conclusion": "ACTION_REQUIRED"},
+                    ],
+                }
+                gj.fetch_pr = lambda url: (url, dict(base_payload))
+                gj.sync_prs(conn, [u_ok])
                 tick()
                 gj.hive_report_post(conn, "hourly", "overlord:pr-edge", "Synced baseline", swarm_ref="pr-edge")
                 self.assertTrue(gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]["skip_hourly"])
                 tick()
                 bar = threading.Barrier(2)
+                fetch_count = [0]
+                fetch_lock = threading.Lock()
 
-                def _fetch_renamed(url):
-                    bar.wait(timeout=5)
-                    return (url, {
-                        "title": "Renamed PR 201", "state": "OPEN", "isDraft": False, "reviewDecision": "APPROVED",
-                        "mergeable": "MERGEABLE", "autoMergeRequest": {"mergeMethod": "SQUASH"},
-                        "updatedAt": "1970-01-01T00:01:00Z", "closedAt": None,
-                        "statusCheckRollup": [{"name": "review-gate", "status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}],
-                    })
+                def _fetch_title_only(url):
+                    with fetch_lock:
+                        fetch_count[0] += 1
+                        n = fetch_count[0]
+                    if n <= 2:
+                        bar.wait(timeout=5)
+                    return (url, dict(base_payload, title="Renamed PR 201"))
 
-                gj.fetch_pr = _fetch_renamed
+                gj.fetch_pr = _fetch_title_only
                 errs = []
 
                 def _worker():
@@ -5530,6 +5546,61 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                 ev_after = conn.execute("SELECT COUNT(*) FROM events WHERE effort_id = ? AND kind = 'pr_sync'", (e_pe,)).fetchone()[0]
                 self.assertEqual(ev_after - ev_before, 1)
                 self.assertFalse(gj.hive_status_data(conn, swarm_ref="pr-edge")["swarms"][0]["report_gate"]["skip_hourly"])
+
+                # Concurrent stale sync_prs response (review_gate_ar=0) must NOT overwrite newer committed state (review_gate_ar=1)
+                conn.execute("UPDATE prs SET review_gate_action_required = 0 WHERE url = ?", (u_ok,))
+                conn.commit()
+                ev_stale_started = threading.Event()
+                ev_newer_committed = threading.Event()
+                stale_calls = [0]
+
+                def _fetch_racy(url):
+                    with fetch_lock:
+                        stale_calls[0] += 1
+                        call_n = stale_calls[0]
+                    if call_n == 1:
+                        # Worker A gets stale payload (review-gate SUCCESS) and waits until Worker B commits ACTION_REQUIRED
+                        ev_stale_started.set()
+                        ev_newer_committed.wait(timeout=5)
+                        return (url, dict(base_payload, title="Renamed PR 201", statusCheckRollup=[
+                            {"name": "tests", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                            {"name": "review-gate", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        ]))
+                    # Worker B (call 2) and Worker A's refetch on sync_ver mismatch (call 3) see fresh ACTION_REQUIRED
+                    return (url, dict(base_payload, title="Renamed PR 201"))
+
+                gj.fetch_pr = _fetch_racy
+
+                def _worker_a():
+                    c_a = sqlite3.connect(str(gj.DB_PATH), timeout=10)
+                    c_a.row_factory = sqlite3.Row
+                    try:
+                        gj.sync_prs(c_a, [u_ok])
+                    except Exception as ex:
+                        errs.append(ex)
+                    finally:
+                        c_a.close()
+
+                def _worker_b():
+                    ev_stale_started.wait(timeout=5)
+                    c_b = sqlite3.connect(str(gj.DB_PATH), timeout=10)
+                    c_b.row_factory = sqlite3.Row
+                    try:
+                        gj.sync_prs(c_b, [u_ok])
+                    except Exception as ex:
+                        errs.append(ex)
+                    finally:
+                        c_b.close()
+                        ev_newer_committed.set()
+
+                ta = threading.Thread(target=_worker_a)
+                tb = threading.Thread(target=_worker_b)
+                ta.start(); tb.start()
+                ta.join(timeout=10); tb.join(timeout=10)
+                self.assertEqual(errs, [])
+                rg_row = conn.execute("SELECT review_gate_action_required FROM prs WHERE url = ?", (u_ok,)).fetchone()
+                self.assertEqual(rg_row["review_gate_action_required"], 1)
+                self.assertGreaterEqual(stale_calls[0], 3)
             finally:
                 gj.fetch_pr = real_fetch_pr
 
@@ -5543,6 +5614,110 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             g_qesc = gj.hive_status_data(conn, swarm_ref="queen-esc")["swarms"][0]["report_gate"]
             self.assertFalse(g_qesc["waiting_on_overmind"])
             self.assertFalse(g_qesc["skip_hourly"])
+
+            # 13. Disjoint (snapshot_at, activity_rev) pairs across hourly & meta reports must NOT be merged into a fake covering pair;
+            #     legacy snapshot_at=0 falls back to publication time cleanly
+            gj.hive_swarm_create(conn, "pair-check", goal="pair", repo_root=str(self.repo))
+            tick()
+            gj.hive_decision_open(conn, "pair-check", "Q1", "ctx")
+            sw_pc = gj.hive_get_swarm(conn, "pair-check")
+            cur_r = int(sw_pc["activity_rev"])
+            # Hourly covers rev=cur_r but old ts (clock[0]-100); meta covers new ts (clock[0]+100) but old rev (cur_r-1)
+            conn.execute(
+                "UPDATE hive_swarms SET last_report_at = ?, last_report_snapshot_at = ?, last_report_activity_rev = ?, "
+                "last_meta_at = ?, last_meta_snapshot_at = ?, last_meta_activity_rev = ? WHERE id = ?",
+                (clock[0] + 5, clock[0] - 100, cur_r, clock[0] + 5, clock[0] + 100, cur_r - 1, sw_pc["id"]),
+            )
+            conn.commit()
+            g_pair = gj.hive_status_data(conn, swarm_ref="pair-check")["swarms"][0]["report_gate"]
+            self.assertTrue(g_pair["waiting_on_overmind"])
+            self.assertTrue(g_pair["changed_since_last_report"])
+            self.assertFalse(g_pair["skip_hourly"])
+            self.assertFalse(g_pair["skip_meta"])
+            # Legacy snapshot_at=0 with NULL rev falls back to last_report_at (clock[0]+5 >= last_activity)
+            conn.execute(
+                "UPDATE hive_swarms SET last_report_at = ?, last_report_snapshot_at = 0, last_report_activity_rev = NULL, "
+                "last_meta_at = 0, last_meta_snapshot_at = 0, last_meta_activity_rev = NULL WHERE id = ?",
+                (clock[0] + 5, sw_pc["id"]),
+            )
+            conn.commit()
+            g_leg = gj.hive_status_data(conn, swarm_ref="pair-check")["swarms"][0]["report_gate"]
+            self.assertFalse(g_leg["changed_since_last_report"])
+            self.assertTrue(g_leg["skip_hourly"])
+
+            # 14. Reassigning a PR via add_pr wakes BOTH original and destination swarms; failed drone rollback bumps activity_rev
+            gj.hive_swarm_create(conn, "sw-src", goal="src", repo_root=str(self.repo))
+            gj.hive_swarm_create(conn, "sw-dst", goal="dst", repo_root=str(self.repo))
+            tick()
+            e_src = conn.execute(
+                "INSERT INTO efforts(title, status, stage, stage_at, created_at, updated_at) "
+                "VALUES ('Src', 'review', 'human', ?, ?, ?)", (clock[0], clock[0], clock[0]),
+            ).lastrowid
+            e_dst = conn.execute(
+                "INSERT INTO efforts(title, status, stage, stage_at, created_at, updated_at) "
+                "VALUES ('Dst', 'review', 'human', ?, ?, ?)", (clock[0], clock[0], clock[0]),
+            ).lastrowid
+            t_src = gj.hive_task_create(conn, "sw-src", "Src PR", status="pr_open", harness="codex")
+            t_dst = gj.hive_task_create(conn, "sw-dst", "Dst PR", status="pr_open", harness="codex")
+            conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_src, t_src["id"]))
+            conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_dst, t_dst["id"]))
+            u_move = gj.add_pr(conn, e_src, "https://github.com/o/r/pull/301")
+            conn.execute("UPDATE prs SET state='OPEN', draft=0, review='REVIEW_REQUIRED', checks='pass', mergeable='MERGEABLE', pr_updated_at=? WHERE url=?", (clock[0], u_move))
+            conn.commit()
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:sw-src", "Src waiting", swarm_ref="sw-src")
+            src_rev_before = gj.hive_get_swarm(conn, "sw-src")["activity_rev"]
+            dst_rev_before = gj.hive_get_swarm(conn, "sw-dst")["activity_rev"]
+            gj.add_pr(conn, e_dst, u_move)
+            conn.commit()
+            self.assertGreater(gj.hive_get_swarm(conn, "sw-src")["activity_rev"], src_rev_before)
+            self.assertGreater(gj.hive_get_swarm(conn, "sw-dst")["activity_rev"], dst_rev_before)
+
+            # _rollback_reservation deleting a failed launch reservation bumps swarm activity_rev
+            sw_rb = gj.hive_get_swarm(conn, "sw-src")
+            rb_rev_before = sw_rb["activity_rev"]
+            tok_rb = "tok-rb-1"
+            tid_rb = conn.execute(
+                "INSERT INTO hive_tasks(swarm_id, title, status, harness, launch_token, created_at, updated_at) "
+                "VALUES (?, 'Failed launch', 'in_progress', 'codex', ?, ?, ?)",
+                (sw_rb["id"], tok_rb, clock[0], clock[0]),
+            ).lastrowid
+            conn.commit()
+            gj._rollback_reservation(conn, tid_rb, tok_rb, None, "spawn failed")
+            self.assertGreater(gj.hive_get_swarm(conn, "sw-src")["activity_rev"], rb_rev_before)
+
+            # 15. Deferred BEGIN read snapshot captures snapshot_at AFTER first DB read (no spurious re-report)
+            gj.hive_swarm_create(conn, "pin-snap", goal="pin", repo_root=str(self.repo))
+            real_tables_exist = gj.hive_tables_exist
+            intervened = []
+
+            def _intervene_once(c):
+                if c is conn and not intervened:
+                    intervened.append(True)
+                    c_other = sqlite3.connect(str(gj.DB_PATH), timeout=10)
+                    c_other.row_factory = sqlite3.Row
+                    try:
+                        tick()
+                        gj.hive_decision_open(c_other, "pin-snap", "Arrived before first read", "ctx")
+                    finally:
+                        c_other.close()
+                return real_tables_exist(c)
+
+            gj.hive_tables_exist = _intervene_once
+            try:
+                st_pin = gj.hive_status_data(conn, swarm_ref="pin-snap")
+            finally:
+                gj.hive_tables_exist = real_tables_exist
+            g_pin = st_pin["swarms"][0]["report_gate"]
+            self.assertEqual(len(st_pin["open_decisions"]), 1)
+            tick()
+            gj.hive_report_post(
+                conn, "hourly", "overlord:pin-snap", "Covered decision", swarm_ref="pin-snap",
+                snapshot_at=g_pin["snapshot_at"], activity_rev=g_pin["activity_rev"],
+            )
+            g_pin_after = gj.hive_status_data(conn, swarm_ref="pin-snap")["swarms"][0]["report_gate"]
+            self.assertFalse(g_pin_after["changed_since_last_report"])
+            self.assertTrue(g_pin_after["skip_hourly"])
         finally:
             gj.now = real_now
             conn.close()

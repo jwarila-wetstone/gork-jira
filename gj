@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS prs (
     review_gate_action_required INTEGER NOT NULL DEFAULT 0,
     pr_updated_at  REAL NOT NULL DEFAULT 0,
     closed_at      REAL NOT NULL DEFAULT 0,    -- when it merged or closed
-    synced_at      REAL NOT NULL DEFAULT 0
+    synced_at      REAL NOT NULL DEFAULT 0,
+    sync_ver       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS efforts_session ON efforts(agent, session_id);
 CREATE TABLE IF NOT EXISTS summaries (
@@ -156,21 +157,39 @@ def db():
             if key not in _db_initialized:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.executescript(SCHEMA)
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
-                if "auto_merge" not in cols:
-                    conn.execute("ALTER TABLE prs ADD COLUMN auto_merge TEXT NOT NULL DEFAULT ''")
-                if "closed_at" not in cols:
-                    conn.execute("ALTER TABLE prs ADD COLUMN closed_at REAL NOT NULL DEFAULT 0")
-                if "review_gate_action_required" not in cols:
-                    conn.execute("ALTER TABLE prs ADD COLUMN review_gate_action_required INTEGER NOT NULL DEFAULT 0")
-                ecols = {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
-                if "stage" not in ecols:
-                    conn.execute("ALTER TABLE efforts ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
-                if "stage_at" not in ecols:
-                    conn.execute("ALTER TABLE efforts ADD COLUMN stage_at REAL NOT NULL DEFAULT 0")
-                if conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone():
-                    conn.execute("UPDATE efforts SET stage = 'ci' WHERE stage = 'pr'")   # pr became ci
-                conn.commit()
+                pr_migrations = (
+                    ("auto_merge", "TEXT NOT NULL DEFAULT ''"),
+                    ("closed_at", "REAL NOT NULL DEFAULT 0"),
+                    ("review_gate_action_required", "INTEGER NOT NULL DEFAULT 0"),
+                    ("sync_ver", "INTEGER NOT NULL DEFAULT 0"),
+                )
+                eff_migrations = (
+                    ("stage", "TEXT NOT NULL DEFAULT ''"),
+                    ("stage_at", "REAL NOT NULL DEFAULT 0"),
+                )
+                def _missing_core_cols():
+                    missing = []
+                    pcols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
+                    for c, decl in pr_migrations:
+                        if c not in pcols:
+                            missing.append(("prs", c, decl))
+                    ecols = {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
+                    for c, decl in eff_migrations:
+                        if c not in ecols:
+                            missing.append(("efforts", c, decl))
+                    return missing
+                need_pr_stage_fix = bool(
+                    "stage" in {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
+                    and conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone()
+                )
+                if _missing_core_cols() or need_pr_stage_fix:
+                    with _ImmediateTx(conn):
+                        for tbl, c, decl in _missing_core_cols():
+                            conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
+                        if conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone():
+                            conn.execute("UPDATE efforts SET stage = 'ci' WHERE stage = 'pr'")   # pr became ci
+                if hive_tables_exist(conn):
+                    ensure_hive_schema(conn)
                 _db_initialized.add(key)
     return conn
 
@@ -447,10 +466,14 @@ def add_pr(conn, eid, url):
     if not m:
         sys.exit("gj: not a GitHub PR url: %s" % url)
     url = "https://github.com/%s/pull/%s" % (m.group(1), m.group(2))
+    prev = conn.execute("SELECT effort_id FROM prs WHERE url = ?", (url,)).fetchone()
+    prev_eid = prev["effort_id"] if prev else None
     conn.execute(
         "INSERT INTO prs(url, effort_id, repo, number) VALUES (?, ?, ?, ?) "
         "ON CONFLICT(url) DO UPDATE SET effort_id = excluded.effort_id",
         (url, eid, m.group(1), int(m.group(2))))
+    if prev_eid is not None and prev_eid != eid:
+        _bump_effort_swarm_activity(conn, prev_eid)
     _bump_effort_swarm_activity(conn, eid)
     return url
 
@@ -697,65 +720,84 @@ def fetch_pr(url):
 
 
 def sync_prs(conn, urls):
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(fetch_pr, urls))
-    ok = 0
-    started_tx = False
-    prev_iso = conn.isolation_level
-    if not conn.in_transaction:
-        conn.isolation_level = None
-        conn.execute("BEGIN IMMEDIATE")
-        started_tx = True
-    try:
-        for url, d in results:
-            if not d:
-                continue
-            ok += 1
-            prev = conn.execute(
-                "SELECT effort_id, title, state, draft, review, checks, mergeable, auto_merge, "
-                "pr_updated_at, closed_at, review_gate_action_required FROM prs WHERE url = ?",
-                (url,),
-            ).fetchone()
-            title = d["title"]
-            state = d["state"]
-            draft = int(d["isDraft"])
-            review = pr_review_decision(d)
-            rollup_checks = d.get("statusCheckRollup")
-            checks = rollup(rollup_checks)
-            review_gate_ar = int(any(is_review_gate_action_required(c) for c in latest_checks(rollup_checks)))
-            mergeable = d.get("mergeable") or ""
-            auto_merge = (d.get("autoMergeRequest") or {}).get("mergeMethod") or ""
-            pr_updated = parse_ts(d.get("updatedAt"))
-            closed_at = parse_ts(d.get("closedAt"))
-            t = now()
-            conn.execute(
-                "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
-                "auto_merge=?, review_gate_action_required=?, pr_updated_at=?, closed_at=?, synced_at=? WHERE url=?",
-                (title, state, draft, review, checks, mergeable, auto_merge, review_gate_ar,
-                 pr_updated, closed_at, t, url))
-            if prev and (
-                prev["title"], prev["state"], prev["draft"], prev["review"], prev["checks"],
-                prev["mergeable"], prev["auto_merge"], float(prev["pr_updated_at"] or 0),
-                float(prev["closed_at"] or 0), int(prev["review_gate_action_required"] or 0),
-            ) != (
-                title, state, draft, review, checks, mergeable, auto_merge,
-                float(pr_updated or 0), float(closed_at or 0), review_gate_ar,
-            ):
-                log_event(conn, prev["effort_id"], "pr_sync", state, url, {
-                    "draft": draft, "review": review, "checks": checks,
-                    "mergeable": mergeable, "auto_merge": auto_merge,
-                    "review_gate_action_required": review_gate_ar,
-                })
-        if started_tx and conn.in_transaction:
-            conn.execute("COMMIT")
-    except Exception:
-        if started_tx and conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        if started_tx:
-            conn.isolation_level = prev_iso
-    return ok, len(urls)
+    pending = list(dict.fromkeys(urls or ()))
+    if not pending:
+        return 0, 0
+    ok_urls = set()
+    for _attempt in range(3):
+        if not pending:
+            break
+        ph = ",".join("?" * len(pending))
+        base_ver = {
+            r["url"]: int(r["sync_ver"] or 0)
+            for r in conn.execute("SELECT url, sync_ver FROM prs WHERE url IN (%s)" % ph, pending)
+        }
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(fetch_pr, pending))
+        stale = []
+        started_tx = False
+        changed_iso = False
+        prev_iso = conn.isolation_level
+        try:
+            if not conn.in_transaction:
+                conn.isolation_level = None
+                changed_iso = True
+                conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            for url, d in results:
+                if not d:
+                    continue
+                prev = conn.execute(
+                    "SELECT effort_id, title, state, draft, review, checks, mergeable, auto_merge, "
+                    "pr_updated_at, closed_at, review_gate_action_required, sync_ver FROM prs WHERE url = ?",
+                    (url,),
+                ).fetchone()
+                if prev and url in base_ver and int(prev["sync_ver"] or 0) != base_ver[url]:
+                    stale.append(url)
+                    continue
+                ok_urls.add(url)
+                title = d["title"]
+                state = d["state"]
+                draft = int(d["isDraft"])
+                review = pr_review_decision(d)
+                rollup_checks = d.get("statusCheckRollup")
+                checks = rollup(rollup_checks)
+                review_gate_ar = int(any(is_review_gate_action_required(c) for c in latest_checks(rollup_checks)))
+                mergeable = d.get("mergeable") or ""
+                auto_merge = (d.get("autoMergeRequest") or {}).get("mergeMethod") or ""
+                pr_updated = parse_ts(d.get("updatedAt"))
+                closed_at = parse_ts(d.get("closedAt"))
+                t = now()
+                conn.execute(
+                    "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
+                    "auto_merge=?, review_gate_action_required=?, pr_updated_at=?, closed_at=?, "
+                    "synced_at=?, sync_ver=COALESCE(sync_ver, 0) + 1 WHERE url=?",
+                    (title, state, draft, review, checks, mergeable, auto_merge, review_gate_ar,
+                     pr_updated, closed_at, t, url))
+                if prev and (
+                    prev["title"], prev["state"], prev["draft"], prev["review"], prev["checks"],
+                    prev["mergeable"], prev["auto_merge"], float(prev["pr_updated_at"] or 0),
+                    float(prev["closed_at"] or 0), int(prev["review_gate_action_required"] or 0),
+                ) != (
+                    title, state, draft, review, checks, mergeable, auto_merge,
+                    float(pr_updated or 0), float(closed_at or 0), review_gate_ar,
+                ):
+                    log_event(conn, prev["effort_id"], "pr_sync", state, url, {
+                        "draft": draft, "review": review, "checks": checks,
+                        "mergeable": mergeable, "auto_merge": auto_merge,
+                        "review_gate_action_required": review_gate_ar,
+                    })
+            if started_tx and conn.in_transaction:
+                conn.execute("COMMIT")
+        except Exception:
+            if started_tx and conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            if changed_iso:
+                conn.isolation_level = prev_iso
+        pending = stale
+    return len(ok_urls), len(urls)
 
 
 def discover_prs(conn):
@@ -2726,7 +2768,11 @@ class _ImmediateTx:
         if self.conn.in_transaction:
             self.conn.commit()
         self.conn.isolation_level = None
-        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+        except Exception:
+            self.conn.isolation_level = self.prev_iso
+            raise
         return self.conn
 
     def __exit__(self, exc_type, exc, tb):
@@ -2748,7 +2794,11 @@ class _ReadTx:
     def __enter__(self):
         if not self.conn.in_transaction:
             self.conn.isolation_level = None
-            self.conn.execute("BEGIN")
+            try:
+                self.conn.execute("BEGIN")
+            except Exception:
+                self.conn.isolation_level = self.prev_iso
+                raise
             self.started = True
         return self.conn
 
@@ -4511,22 +4561,28 @@ def hive_report_post(conn, kind, author, summary_md, swarm_ref=None, metrics=Non
             "INSERT INTO hive_reports(swarm_id, kind, author, summary_md, metrics_json, snapshot_at, activity_rev, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (sw["id"] if sw else None, kind, (author or "overlord").strip(), summary_md.strip(), mjson, snap, rep_rev, t)).lastrowid
-        if sw and kind == "hourly":
-            conn.execute(
-                "UPDATE hive_swarms SET last_report_at = ?, "
-                "last_report_snapshot_at = CASE WHEN last_report_snapshot_at IS NOT NULL AND last_report_snapshot_at > ? "
-                "THEN last_report_snapshot_at ELSE ? END, "
-                "last_report_activity_rev = CASE WHEN last_report_activity_rev IS NOT NULL AND last_report_activity_rev > ? "
-                "THEN last_report_activity_rev ELSE ? END WHERE id = ?",
-                (t, snap, snap, rep_rev, rep_rev, sw["id"]))
-        elif sw and kind == "meta_2h":
-            conn.execute(
-                "UPDATE hive_swarms SET last_meta_at = ?, "
-                "last_meta_snapshot_at = CASE WHEN last_meta_snapshot_at IS NOT NULL AND last_meta_snapshot_at > ? "
-                "THEN last_meta_snapshot_at ELSE ? END, "
-                "last_meta_activity_rev = CASE WHEN last_meta_activity_rev IS NOT NULL AND last_meta_activity_rev > ? "
-                "THEN last_meta_activity_rev ELSE ? END WHERE id = ?",
-                (t, snap, snap, rep_rev, rep_rev, sw["id"]))
+        if sw and kind in ("hourly", "meta_2h"):
+            pub_col, snap_col, rev_col = (
+                ("last_report_at", "last_report_snapshot_at", "last_report_activity_rev")
+                if kind == "hourly"
+                else ("last_meta_at", "last_meta_snapshot_at", "last_meta_activity_rev")
+            )
+            old_rev = sw.get(rev_col)
+            old_snap = sw.get(snap_col)
+            old_snap_valid = float(old_snap) if (old_snap is not None and float(old_snap) > 0) else None
+            replace_pair = (
+                old_rev is None
+                or rep_rev > int(old_rev)
+                or (rep_rev == int(old_rev) and (old_snap_valid is None or snap >= old_snap_valid))
+            )
+            if replace_pair:
+                conn.execute(
+                    "UPDATE hive_swarms SET %s = ?, %s = ?, %s = ? WHERE id = ?" % (pub_col, snap_col, rev_col),
+                    (t, snap, rep_rev, sw["id"]))
+            else:
+                conn.execute(
+                    "UPDATE hive_swarms SET %s = ? WHERE id = ?" % pub_col,
+                    (t, sw["id"]))
     return dict(conn.execute("SELECT * FROM hive_reports WHERE id = ?", (rid,)).fetchone())
 
 
@@ -4771,7 +4827,7 @@ def _rollback_reservation(conn, tid, token, prev_row, err_msg):
     t = now()
     with _ImmediateTx(conn):
         if prev_row is not None:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE hive_tasks SET title = ?, spec = ?, status = ?, harness = ?, model = ?, "
                 "assignee = ?, session_id = ?, pid = NULL, launch_token = '', launcher_pid = NULL, "
                 "launch_prompt = '', launch_resume = 0, kill_reason = '', repo_root = ?, log_path = ?, "
@@ -4783,8 +4839,13 @@ def _rollback_reservation(conn, tid, token, prev_row, err_msg):
                  prev_row["exit_code"], prev_row["started_at"], prev_row["finished_at"],
                  clip(err_msg, 400) if prev_row["status"] == "blocked" else prev_row["blocker"],
                  t, tid, token))
+            if cur.rowcount > 0:
+                _bump_swarm_activity(conn, prev_row["swarm_id"])
         else:
-            conn.execute("DELETE FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token))
+            row = conn.execute("SELECT swarm_id FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token)).fetchone()
+            cur = conn.execute("DELETE FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token))
+            if cur.rowcount > 0 and row is not None:
+                _bump_swarm_activity(conn, row["swarm_id"])
 
 
 def _sanitize_slug(text, fallback="drone"):
@@ -5330,15 +5391,16 @@ def hive_status_data(conn, swarm_ref=None):
 
 
 def _hive_status_data_tx(conn, swarm_ref=None):
-    snapshot_at = now()
     if not hive_tables_exist(conn):
         return {
-            "now": snapshot_at, "initialized": False,
+            "now": now(), "initialized": False,
             "summary": {"total_supply": 0, "max_supply": 0, "open_decisions": 0,
                         "open_signals": 0, "unread_reports": 0, "merge_gate_prs": 0},
             "swarms": [], "open_decisions": [], "recent_decisions": [],
             "open_signals": [], "reports": [], "ci_failures": [],
         }
+    # Captured immediately after the first read pinned the SQLite read snapshot.
+    snapshot_at = now()
     if swarm_ref:
         swarms = [hive_get_swarm(conn, swarm_ref)]
     else:
@@ -5586,37 +5648,32 @@ def _hive_status_data_tx(conn, swarm_ref=None):
         cur_activity_rev = int(s.get("activity_rev") or 1)
         last_hourly_pub = float(s.get("last_report_at") or 0)
         last_meta_pub = float(s.get("last_meta_at") or 0)
-        raw_h_snap = s.get("last_report_snapshot_at")
-        raw_m_snap = s.get("last_meta_snapshot_at")
-        last_hourly_snap = float(raw_h_snap) if raw_h_snap is not None else (last_hourly_pub if last_hourly_pub > 0 else None)
-        last_meta_snap = float(raw_m_snap) if raw_m_snap is not None else (last_meta_pub if last_meta_pub > 0 else None)
-        raw_h_rev = s.get("last_report_activity_rev")
-        raw_m_rev = s.get("last_meta_activity_rev")
-        last_hourly_rev = int(raw_h_rev) if raw_h_rev is not None else None
-        last_meta_rev = int(raw_m_rev) if raw_m_rev is not None else None
 
-        def _changed_since(snap_val, rev_val):
+        def _report_covers_state(pub_ts, raw_snap, raw_rev):
+            snap_val = float(raw_snap) if (raw_snap is not None and float(raw_snap) > 0) else (pub_ts if pub_ts > 0 else None)
+            rev_val = int(raw_rev) if raw_rev is not None else None
             if snap_val is None and rev_val is None:
-                return True
-            ts_changed = (snap_val is not None) and (last_activity > snap_val)
-            rev_changed = (rev_val is not None) and (cur_activity_rev > rev_val)
-            return ts_changed or rev_changed
+                return False
+            ts_ok = (snap_val is None) or (last_activity <= snap_val)
+            rev_ok = (rev_val is None) or (cur_activity_rev <= rev_val)
+            return ts_ok and rev_ok
 
-        snaps = [v for v in (last_hourly_snap, last_meta_snap) if v is not None]
-        revs = [v for v in (last_hourly_rev, last_meta_rev) if v is not None]
-        last_overlord_snap = max(snaps) if snaps else None
-        last_overlord_rev = max(revs) if revs else None
-        has_overlord_report = (last_overlord_snap is not None) or (last_overlord_rev is not None)
-        changed_since_hourly = _changed_since(last_hourly_snap, last_hourly_rev)
-        changed_since_meta = _changed_since(last_meta_snap, last_meta_rev)
-        changed_since_last_report = _changed_since(last_overlord_snap, last_overlord_rev)
+        hourly_covers = _report_covers_state(
+            last_hourly_pub, s.get("last_report_snapshot_at"), s.get("last_report_activity_rev"),
+        )
+        meta_covers = _report_covers_state(
+            last_meta_pub, s.get("last_meta_snapshot_at"), s.get("last_meta_activity_rev"),
+        )
+        changed_since_hourly = not hourly_covers
+        changed_since_meta = not meta_covers
+        changed_since_last_report = not (hourly_covers or meta_covers)
         if s["status"] != "active":
             skip_hourly = True
             skip_meta = True
             gate_reason = "swarm is %s" % s["status"]
         elif waiting_on_overmind:
-            skip_hourly = has_overlord_report and (not changed_since_last_report)
-            skip_meta = has_overlord_report and (not changed_since_last_report)
+            skip_hourly = not changed_since_last_report
+            skip_meta = not changed_since_last_report
             parts = []
             if decs_awaiting_om:
                 parts.append("%d open decision%s" % (len(decs_awaiting_om), "s" if len(decs_awaiting_om) != 1 else ""))
@@ -5648,14 +5705,20 @@ def _hive_status_data_tx(conn, swarm_ref=None):
             "reason": gate_reason,
         }
 
+    human_gate_sql = (
+        "p.state = 'OPEN' AND p.draft = 0 AND p.checks NOT IN ('fail', 'pending') "
+        "AND p.review != 'CHANGES_REQUESTED' AND p.mergeable != 'CONFLICTING' "
+        "AND NOT (p.review = 'APPROVED' AND p.auto_merge != '' AND COALESCE(p.review_gate_action_required, 0) = 0) "
+        "AND (e.stage IN ('human', 'merge') OR (p.review = 'APPROVED' "
+        "AND (p.auto_merge = '' OR COALESCE(p.review_gate_action_required, 0) = 1)))"
+    )
     if swarm_ref:
         if effort_ids_in_scope:
             eph = ",".join("?" * len(effort_ids_in_scope))
             eparams = sorted(effort_ids_in_scope)
             merge_gate = conn.execute(
                 "SELECT COUNT(DISTINCT p.url) FROM prs p JOIN efforts e ON e.id = p.effort_id "
-                "WHERE p.effort_id IN (%s) AND p.state = 'OPEN' AND p.draft = 0 AND p.checks != 'fail' "
-                "AND (e.stage = 'human' OR (p.review = 'APPROVED' AND p.auto_merge = ''))" % eph,
+                "WHERE p.effort_id IN (%s) AND %s" % (eph, human_gate_sql),
                 eparams).fetchone()[0]
             try:
                 ci_failures = [dict(r) for r in conn.execute(
@@ -5672,8 +5735,7 @@ def _hive_status_data_tx(conn, swarm_ref=None):
     else:
         merge_gate = conn.execute(
             "SELECT COUNT(DISTINCT p.url) FROM prs p JOIN efforts e ON e.id = p.effort_id "
-            "WHERE p.state = 'OPEN' AND p.draft = 0 AND p.checks != 'fail' "
-            "AND (e.stage = 'human' OR (p.review = 'APPROVED' AND p.auto_merge = ''))"
+            "WHERE %s" % human_gate_sql
         ).fetchone()[0]
         try:
             ci_failures = [dict(r) for r in conn.execute(
