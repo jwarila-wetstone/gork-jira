@@ -994,7 +994,8 @@ aside.wide .z-insp-tabs .tab.on, aside.wide .z-insp-tabs .tab.on:hover {
   .z-drone-layout { gap: 8px; }
   .z-rep-filters { margin-left: 0; max-width: 100%; flex-wrap: wrap; overflow-x: auto; }
   .z-topo-wrap { overflow: hidden; }
-  .z-topo-scroll { overflow-x: auto; -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent); mask-image: linear-gradient(90deg, #000 92%, transparent); }
+  .z-topo-scroll { overflow-x: auto; }
+  .z-topo-scroll.z-topo-fade-r { -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent); mask-image: linear-gradient(90deg, #000 92%, transparent); }
   .z-topo-svg { min-width: 520px; }
   .z-ci-bar-row { flex-wrap: wrap; }
   .z-ci-bar-label { flex-basis: 100%; }

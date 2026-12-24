@@ -1822,7 +1822,55 @@ class DroneLog(unittest.TestCase):
                 self.assertTrue(meta_trunc)
                 big_events = gj.parse_drone_log_events(meta_tail, drop_leading_partial=meta_trunc)
                 self.assertEqual(len(big_events), 1)
+                self.assertEqual(big_events[0]["kind"], "meta")
                 self.assertIn("TAIL_MARKER", big_events[0]["title"] + big_events[0]["detail"])
+            # Oversized record (>64 KiB) followed by Codex turn.completed emits neutral meta fallback, not []
+            codex_big = Path(td) / "codex_turn_completed.jsonl"
+            big_msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "error " + ("m" * 70000)}})
+            turn_done = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100}})
+            codex_big.write_text(big_msg + "\n" + turn_done + "\n")
+            c_tail, c_trunc = gj._tail_drone_log_meta(str(codex_big), max_bytes=65536)
+            self.assertTrue(c_trunc)
+            self.assertEqual(len(c_tail.encode("utf-8")), 65536)
+            c_events = gj.parse_drone_log_events(c_tail, drop_leading_partial=c_trunc)
+            self.assertEqual([e["kind"] for e in c_events], ["meta"])
+            self.assertLessEqual(len(c_events[0]["detail"]), 2000)
+            # Concurrent appends between seek(0, 2) and read() cannot exceed max_bytes
+            grow = Path(td) / "growing.jsonl"
+            grow.write_bytes(b"a" * 5000)
+            real_open = open
+            class _GrowingFile:
+                def __init__(self, f, path, append_bytes):
+                    self._f = f
+                    self._path = path
+                    self._append = append_bytes
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return self._f.__exit__(*a)
+                def seek(self, *a):
+                    return self._f.seek(*a)
+                def tell(self):
+                    pos = self._f.tell()
+                    if self._append:
+                        with real_open(self._path, "ab") as w:
+                            w.write(self._append)
+                        self._append = b""
+                    return pos
+                def read(self, n=-1):
+                    return self._f.read(n)
+            for max_b, init_b in ((4096, b"a" * 5000), (8192, b"b" * 3000)):
+                grow.write_bytes(init_b)
+                orig_open = gj.open if hasattr(gj, "open") else None
+                gj.open = lambda path, mode="r", *a, _ab=b"c" * 100000, **kw: _GrowingFile(real_open(path, mode, *a, **kw), path, _ab)
+                try:
+                    bounded_tail, _ = gj._tail_drone_log_meta(str(grow), max_bytes=max_b)
+                finally:
+                    if orig_open is None:
+                        delattr(gj, "open")
+                    else:
+                        gj.open = orig_open
+                self.assertLessEqual(len(bounded_tail.encode("utf-8")), max_b)
 
 
 class Hive(unittest.TestCase):
@@ -2957,13 +3005,14 @@ console.log('OK');
         script = r"""
 const fs = require('fs'), vm = require('vm');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let keydown = null, drawerOpen = false;
+let keydown = null, onScroll = null, onResize = null, drawerOpen = false;
 const sandbox = {
-  window: { HiveHost: { esc, ago: () => '2m' } },
+  window: { HiveHost: { esc, ago: () => '2m' }, addEventListener: (n, fn) => { if (n === 'resize') onResize = fn; } },
   document: {
     activeElement: null,
-    addEventListener: (n, fn) => { if (n === 'keydown') keydown = fn; },
+    addEventListener: (n, fn) => { if (n === 'keydown') keydown = fn; if (n === 'scroll') onScroll = fn; },
     querySelector: (sel) => sel === '#drawer.on' && drawerOpen ? {} : null,
+    querySelectorAll: () => [],
   },
   MouseEvent: function(type, opts) { this.type = type; this.opts = opts; },
 };
@@ -2997,18 +3046,46 @@ const strip = topo.renderSupplyStrip({ id: 2, name: 'hive', max_supply: 10, acti
 if ((strip.match(/class="z-pip /g) || []).length !== 10) throw new Error('expected 10 pips');
 if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
 
-// Horizontal scroll preservation across rerender microtask on the inner .z-topo-scroll container
-let currentScroll = { scrollLeft: 140 };
-const nextScroll = { scrollLeft: 0 };
+// Horizontal scroll preservation & dynamic right-edge fade mask on the inner .z-topo-scroll container
+const mkScroller = (scrollLeft, clientWidth, scrollWidth) => {
+  const classes = new Set(['z-topo-scroll']);
+  return {
+    scrollLeft, clientWidth, scrollWidth,
+    classList: {
+      contains: k => classes.has(k),
+      toggle: (k, b) => { if (b) classes.add(k); else classes.delete(k); },
+    },
+  };
+};
+let currentScroll = mkScroller(140, 330, 520);
+const nextScroll = mkScroller(0, 330, 520);
 const outerWrap = { scrollLeft: 0 };
 sandbox.document.querySelector = (sel) => sel === '#drawer.on' && drawerOpen ? {}
   : sel === '.z-topo-scroll[data-topo-scroll="zt-2"]' ? currentScroll
   : sel === '.z-topo-wrap[data-topo-id="zt-2"]' ? outerWrap : null;
+sandbox.document.querySelectorAll = (sel) => sel === '.z-topo-scroll' ? [nextScroll] : [];
 topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
 currentScroll = nextScroll;
 Promise.resolve().then(() => {
   if (nextScroll.scrollLeft !== 140 || outerWrap.scrollLeft !== 0) {
     console.error('scrollLeft not preserved on inner scroller:', nextScroll.scrollLeft, outerWrap.scrollLeft);
+    process.exit(1);
+  }
+  if (!nextScroll.classList.contains('z-topo-fade-r')) {
+    console.error('expected right fade mask while more content remains to the right');
+    process.exit(1);
+  }
+  nextScroll.scrollLeft = 190; // 190 + 330 === 520 (scrolled to right end)
+  onScroll({ target: nextScroll });
+  if (nextScroll.classList.contains('z-topo-fade-r')) {
+    console.error('right fade mask stayed on at scroll end');
+    process.exit(1);
+  }
+  nextScroll.scrollLeft = 0;
+  nextScroll.clientWidth = 520; // no horizontal overflow after resize
+  onResize();
+  if (nextScroll.classList.contains('z-topo-fade-r')) {
+    console.error('right fade mask stayed on with no overflow');
     process.exit(1);
   }
   console.log('OK');

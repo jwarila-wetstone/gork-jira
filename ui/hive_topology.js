@@ -729,22 +729,27 @@
       || document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`);
   }
 
-  // The Hive view rebuilds #hive every 5s. Preserve horizontal map scroll and the focused map node or
-  // selection slot across the synchronous DOM swap via a microtask.
+  function syncTopoFade(el) {
+    if (!el || !el.classList || typeof el.classList.toggle !== 'function') return;
+    const moreRight = el.scrollWidth > el.clientWidth + 1 && (el.scrollLeft + el.clientWidth) < (el.scrollWidth - 1);
+    el.classList.toggle('z-topo-fade-r', moreRight);
+  }
+
+  // The Hive view rebuilds #hive every 5s. Preserve horizontal map scroll, overflow fade state,
+  // and the focused map node or selection slot across the synchronous DOM swap via a microtask.
   function keepUnitFocus(uid) {
     if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return;
     const prevWrap = findTopoScroller(uid);
     const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
     const prev = document.activeElement;
     const sel = unitSelector(prev);
-    if (!sel && !prevScrollLeft) return;
+    if (!sel && !prevScrollLeft && !uid) return;
     const id = sel ? String(prev.getAttribute('data-id') || '').replace(/["\\]/g, '\\$&') : '';
     const later = typeof queueMicrotask === 'function' ? queueMicrotask : fn => Promise.resolve().then(fn);
     later(() => {
-      if (prevScrollLeft && uid) {
-        const nextWrap = findTopoScroller(uid);
-        if (nextWrap && nextWrap !== prevWrap) nextWrap.scrollLeft = prevScrollLeft;
-      }
+      const nextWrap = uid ? findTopoScroller(uid) : null;
+      if (prevScrollLeft && nextWrap && nextWrap !== prevWrap) nextWrap.scrollLeft = prevScrollLeft;
+      if (nextWrap) syncTopoFade(nextWrap);
       if (!sel || prev.isConnected) return;
       const cur = document.activeElement;
       if (cur && cur !== document.body && cur !== document.documentElement) return;
@@ -767,6 +772,17 @@
       if (ev.repeat || document.querySelector('#drawer.on')) return;
       el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
+    document.addEventListener('scroll', ev => {
+      const t = ev && ev.target;
+      if (t && t.classList && t.classList.contains('z-topo-scroll')) syncTopoFade(t);
+    }, { capture: true, passive: true });
+    if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', () => {
+        if (typeof document.querySelectorAll === 'function') {
+          document.querySelectorAll('.z-topo-scroll').forEach(syncTopoFade);
+        }
+      }, { passive: true });
+    }
   }
 
   HiveUI.topology = { renderHeaderCounts, renderSupplyStrip, renderSwarmMap, freshnessChip };

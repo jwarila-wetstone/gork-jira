@@ -2829,8 +2829,9 @@ def parse_drone_log_events(raw_text, max_events=200, drop_leading_partial=False)
         return (error.get("message") or error) if isinstance(error, dict) else error
 
     lines = raw_text.split("\n")
-    if drop_leading_partial and any(line.strip() for line in lines[1:]):
-        lines = lines[1:]
+    leading = ""
+    if drop_leading_partial and lines:
+        leading, lines = lines[0], lines[1:]
     for raw in lines:
         line = raw.strip()
         if not line:
@@ -2900,6 +2901,8 @@ def parse_drone_log_events(raw_text, max_events=200, drop_leading_partial=False)
                 emit("err", error_message(item) or "Codex error")
         elif typ in ("error", "turn.failed"):
             emit("err", error_message(event) or typ)
+    if drop_leading_partial and not events and max_events > 0 and leading.strip():
+        emit("meta", leading.strip())
     return list(events)
 
 
@@ -2935,10 +2938,10 @@ def _tail_drone_log_meta(log_path, max_bytes=32768):
             size = f.tell()
             if size > max_bytes:
                 f.seek(size - max_bytes - 1)
-                buf = f.read()
+                buf = f.read(max_bytes + 1)
                 return buf[1:].decode("utf-8", "replace"), not buf.startswith(b"\n")
             f.seek(0)
-            return f.read().decode("utf-8", "replace"), False
+            return f.read(size).decode("utf-8", "replace"), False
     except OSError:
         return "", False
 
