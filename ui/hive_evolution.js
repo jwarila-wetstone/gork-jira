@@ -198,9 +198,14 @@
     const sel = selectedOpts[key];
     if (!sel) return null;
     const curRev = dec && dec.proposal_rev != null ? Number(dec.proposal_rev) : null;
-    if (curRev != null && sel.proposalRev != null && Number(sel.proposalRev) !== curRev) {
-      delete selectedOpts[key];
-      return null;
+    if (curRev != null && sel.proposalRev != null) {
+      if (curRev > Number(sel.proposalRev)) {
+        delete selectedOpts[key];
+        return null;
+      }
+      if (curRev < Number(sel.proposalRev)) {
+        return null;
+      }
     }
     return sel;
   }
@@ -676,7 +681,7 @@
     let pendingFocusReply = Boolean(o.focusReply);
 
     function docIdentity(meta) {
-      return meta ? `${meta.display_path || ''}\0${meta.label || ''}` : '';
+      return meta ? `${meta.doc_id || ''}\0${meta.display_path || ''}\0${meta.label || ''}` : '';
     }
 
     function clearDocView() {
@@ -815,9 +820,11 @@
         }
       }
       const resolved = Boolean(incoming.status && incoming.status !== 'open' && incoming.status !== 'discussing');
-      if (revised || resolved) {
-        delete selectedOpts[session.id];
-        if (revised) {
+      const curSel = selectedOpts[session.id];
+      const selOutdated = Boolean(curSel && curSel.proposalRev != null && nextProp > Number(curSel.proposalRev));
+      if (resolved || selOutdated || (revised && !curSel)) {
+        if (resolved || selOutdated) delete selectedOpts[session.id];
+        if (revised && (!curSel || selOutdated)) {
           noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
         } else if (conflictMsg) {
           noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;

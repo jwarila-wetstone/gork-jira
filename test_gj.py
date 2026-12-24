@@ -4254,7 +4254,18 @@ open(out_path, "w").write(msg)
                          [("overmind", "human"), ("overlord:evo", "agent")])
 
         #    (g) Duplicate option IDs deduplicated; updating options_md clears options_json and vice versa;
-        #        oversized options/refs raise ValueError instead of silently truncating
+        #        oversized options/refs, non-boolean recommended, or multiple recommended options raise ValueError
+        self.assertTrue(call("decision_open", {
+            "swarm": "evo", "title": "Bad rec type", "context_md": "ctx",
+            "options": [{"title": "A", "summary": "s", "recommended": "false"}],
+        })["isError"])
+        self.assertTrue(call("decision_open", {
+            "swarm": "evo", "title": "Two recs", "context_md": "ctx",
+            "options": [
+                {"title": "A", "summary": "s", "recommended": True},
+                {"title": "B", "summary": "s", "recommended": True},
+            ],
+        })["isError"])
         self.assertTrue(call("decision_open", {
             "swarm": "evo", "title": "Too long opt", "context_md": "ctx",
             "options": [{"title": "x" * (gj.DECISION_MAX_OPTION_TITLE + 1), "summary": "s"}],
@@ -4287,10 +4298,13 @@ open(out_path, "w").write(msg)
         self.assertEqual(after_json["options_md"], "")
         self.assertEqual(after_json["proposal_rev"], 3)
 
-        #    (h) Stale or missing expected_proposal_rev (when proposal_rev > 1) returns HTTP 409 with code='revision_mismatch'
+        #    (h) Stale or missing expected_proposal_rev (when proposal_rev > 1) returns HTTP 409 for BOTH approved & discussing;
+        #        non-integer/boolean/float IDs & revisions return HTTP 400 or MCP error
         for bad_payload in (
             {"id": d_dup["id"], "status": "approved", "reply": "ok", "expected_proposal_rev": 1},
             {"id": d_dup["id"], "status": "approved", "reply": "ok"},
+            {"id": d_dup["id"], "status": "discussing", "reply": "stale discuss", "expected_proposal_rev": 1},
+            {"id": d_dup["id"], "status": "discussing", "reply": "stale discuss"},
         ):
             req_409 = urllib.request.Request(
                 "http://127.0.0.1:%d/api/decision" % srv.server_port,
@@ -4304,6 +4318,23 @@ open(out_path, "w").write(msg)
             body_409 = json.loads(cctx.exception.read().decode())
             self.assertEqual(body_409["code"], "revision_mismatch")
             self.assertEqual(body_409["decision"]["proposal_rev"], 3)
+        for bad_400 in (
+            {"id": d_dup["id"], "status": "approved", "expected_proposal_rev": True},
+            {"id": d_dup["id"], "status": "approved", "expected_proposal_rev": {}},
+            {"id": 1.5, "status": "approved"},
+        ):
+            req_400 = urllib.request.Request(
+                "http://127.0.0.1:%d/api/decision" % srv.server_port,
+                data=json.dumps(bad_400).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as bctx:
+                urllib.request.urlopen(req_400)
+            self.assertEqual(bctx.exception.code, 400)
+        self.assertTrue(call("decision_update", {
+            "decision_id": float(d_dup["id"]) + 0.7, "comment": "bad float id",
+        })["isError"])
 
         #    (i) Approved decision rejects substantive edits and reopen via decision_update (non-substantive comment allowed);
         #        stale tab reply against an already-approved decision returns HTTP 409 ('already_resolved')
@@ -4490,6 +4521,26 @@ open(out_path, "w").write(msg)
             self.assertTrue({"proposal_rev", "revision", "options_json", "comments_json"}.issubset(cols_after))
         finally:
             lconn.close()
+
+        #    (r) Monotonic decided_at inside _ImmediateTx even when clock returns an equal/earlier timestamp;
+        #        explicit #N PR ref synthesizes canonical GitHub URL from origin remote when absent from local prs DB;
+        #        doc_id changes when swarm repo changes so doc pane invalidates even for identical display_path
+        d_mono = gj.hive_decision_open(conn, "evo", "Monotonic clock", "ctx",
+                                       source_refs=[{"kind": "pr", "ref": "#9123"}])
+        mono_detail = get_json("/api/decision?id=%d" % d_mono["id"])
+        self.assertEqual(len(mono_detail["lineage"]["prs"]), 1)
+        self.assertEqual(mono_detail["lineage"]["prs"][0]["url"],
+                         "https://github.com/org/%s/pull/9123" % self.repo.name)
+        r1 = gj.hive_decision_reply(conn, d_mono["id"], "discussing", reply="first")
+        real_now = gj.now
+        gj.now = lambda: r1["decided_at"] - 10.0
+        try:
+            r2 = gj.hive_decision_reply(conn, d_mono["id"], "discussing", reply="second")
+        finally:
+            gj.now = real_now
+        self.assertGreater(r2["decided_at"], r1["decided_at"])
+        self.assertTrue(detail["lineage"]["docs"][0]["doc_id"])
+        self.assertEqual(loaded_plan["doc_id"], detail["lineage"]["docs"][0]["doc_id"])
 
     def test_hive_evolution_drawer_and_option_parser(self):
         import shutil
@@ -4722,6 +4773,25 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   if (!parts['.z-evo-body'].innerHTML.includes('Origin Swarm')) throw new Error('GET /api/decision reopened user-closed doc pane');
   const docFetchesAfter = fetchCalls.slice(preCount).filter(f => f.url.startsWith('/api/decision/doc'));
   if (docFetchesAfter.length !== 1) throw new Error('expected exactly 1 doc fetch, got ' + docFetchesAfter.length);
+  onCloseFn();
+
+  // Reopening drawer against an older cached proposal (proposal_rev 1) must NOT delete selection made on proposal_rev 2
+  const decRev2 = { ...dec, id: 7, status: 'open', revision: 4, proposal_rev: 2 };
+  const decRev1 = { ...dec, id: 7, status: 'open', revision: 2, proposal_rev: 1 };
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [decRev2], recent_decisions: [] });
+  const pSel = evo.open(7, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => decRev2 });
+  await pSel;
+  listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+  if (evo.selectedReply(7) !== 'Approved Option B: Keep pods') throw new Error('expected Option B selected on rev 2');
+  onCloseFn();
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [decRev1], recent_decisions: [] });
+  const pStaleReopen = evo.open(7, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => decRev2 });
+  await pStaleReopen;
+  if (evo.selectedReply(7) !== 'Approved Option B: Keep pods') {
+    throw new Error('reopening against older cached proposal deleted newer selection');
+  }
   onCloseFn();
 
   // Verify legacy preamble renders cleanly
