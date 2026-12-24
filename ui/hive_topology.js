@@ -333,7 +333,7 @@
       'Click to open the Drone Inspector',
     ].filter(Boolean).join('\n');
     const aria = `Inspect task #${t.id}: ${t.title || 'untitled'}${cond ? ' (' + cond + ')' : ''}`;
-    return `<span class="${classes('z-pip', 'filled', h || 'unknown', cond, lvl)}" data-hive-act="inspect" data-id="${esc(t.id)}" `
+    return `<span class="${classes('z-pip', 'filled', h || 'unknown', cond, lvl)}" data-hive-act="inspect" data-id="${esc(t.id)}" data-v="supply-slot" `
       + `role="button" tabindex="0" title="${esc(tip)}" aria-label="${esc(aria)}">`
       + sc2Img(h || 'unknown', 22, 'z-pip-ico', true) + hp + '</span>';
   }
