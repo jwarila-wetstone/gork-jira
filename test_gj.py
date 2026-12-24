@@ -3253,6 +3253,35 @@ const strip = topo.renderSupplyStrip({ id: 2, name: 'hive', max_supply: 10, acti
 if ((strip.match(/class="z-pip /g) || []).length !== 10) throw new Error('expected 10 pips');
 if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
 
+// Freshness chips pause calmly (no warn/bad overdue alarm) when report_gate skips reports or swarm is non-active
+const oldTs = Math.floor(Date.now() / 1000) - 6 * 3600;
+const pausedStrip = topo.renderSupplyStrip({
+  id: 3, name: 'parked', max_supply: 10, active_supply: 0, status: 'active', tasks: [],
+  last_report_at: oldTs, last_meta_at: 0,
+  report_gate: { waiting_on_overmind: true, skip_hourly: true, skip_meta: true, reason: 'waiting on Overmind (1 open decision); no changes since last report' },
+});
+if (!pausedStrip.includes('chip z-fresh paused') || !pausedStrip.includes('1h report: paused · ') || !pausedStrip.includes('2h meta: paused')) {
+  throw new Error('expected paused freshness chips when report_gate skips: ' + pausedStrip);
+}
+if (pausedStrip.includes('z-fresh bad') || pausedStrip.includes('z-fresh warn')) {
+  throw new Error('paused freshness chip should not alarm warn/bad: ' + pausedStrip);
+}
+const doneStrip = topo.renderSupplyStrip({
+  id: 4, name: 'finished', max_supply: 10, active_supply: 0, status: 'done', tasks: [],
+  last_report_at: oldTs, last_meta_at: oldTs,
+});
+if (!doneStrip.includes('chip z-fresh paused') || doneStrip.includes('z-fresh bad')) {
+  throw new Error('done swarm freshness chip should be paused, not overdue: ' + doneStrip);
+}
+const activeOverdueStrip = topo.renderSupplyStrip({
+  id: 5, name: 'running', max_supply: 10, active_supply: 1, status: 'active', tasks: [tasks[0]],
+  last_report_at: oldTs, last_meta_at: oldTs,
+  report_gate: { waiting_on_overmind: false, skip_hourly: false, skip_meta: false, reason: '' },
+});
+if (!activeOverdueStrip.includes('chip z-fresh bad')) {
+  throw new Error('active overdue swarm should still show bad freshness chip: ' + activeOverdueStrip);
+}
+
 // Horizontal scroll preservation & dynamic right-edge fade mask on the inner .z-topo-scroll container
 const mkScroller = (scrollLeft, clientWidth, scrollWidth) => {
   const classes = new Set(['z-topo-scroll']);
@@ -5068,6 +5097,178 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(p.stdout.strip(), "OK")
+
+    def test_hive_report_gate_quiet_when_waiting_on_overmind(self):
+        conn = gj.db()
+        real_now = gj.now
+        clock = [1000.0]
+
+        def tick(delta=10.0):
+            clock[0] += delta
+            return clock[0]
+
+        gj.now = lambda: clock[0]
+        try:
+            gj.hive_swarm_create(conn, "parked", goal="test quiet gate", repo_root=str(self.repo))
+
+            def gate():
+                return gj.hive_status_data(conn, swarm_ref="parked")["swarms"][0]["report_gate"]
+
+            # 1. Active drone working -> never skipped even with an open decision
+            t_work = gj.hive_task_create(conn, "parked", "Active slice", status="in_progress", harness="gemini")
+            tick()
+            d1 = gj.hive_decision_open(conn, "parked", "Pick strategy", "Need Overmind call.")
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:parked", "Working on slice + decision #1", swarm_ref="parked")
+            g = gate()
+            self.assertFalse(g["waiting_on_overmind"])
+            self.assertFalse(g["skip_hourly"])
+            self.assertFalse(g["skip_meta"])
+
+            # 2. Drone finishes -> parked on unanswered open decision; one catch-up report allowed, then BOTH hourly & meta_2h skipped
+            tick()
+            gj.hive_task_update(conn, t_work["id"], status="done", result_summary="finished")
+            g = gate()
+            self.assertTrue(g["waiting_on_overmind"])
+            self.assertTrue(g["changed_since_last_report"])
+            self.assertFalse(g["skip_hourly"])
+            self.assertFalse(g["skip_meta"])
+
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:parked", "Parked waiting on decision #1", swarm_ref="parked")
+            g = gate()
+            self.assertTrue(g["waiting_on_overmind"])
+            self.assertFalse(g["changed_since_last_report"])
+            self.assertTrue(g["skip_hourly"])
+            self.assertTrue(g["skip_meta"])
+
+            # Queen patrol does NOT un-skip or count as Overlord activity
+            tick()
+            gj.hive_report_post(conn, "queen_patrol", "queen", "All clear", swarm_ref="parked")
+            g = gate()
+            self.assertTrue(g["skip_hourly"])
+            self.assertTrue(g["skip_meta"])
+
+            # 3. Overmind replies via Discuss -> ball returns to Overlord, so waiting_on_overmind flips False immediately
+            tick()
+            gj.hive_decision_reply(conn, d1["id"], "discussing", reply="Can we check option B?")
+            g = gate()
+            self.assertFalse(g["waiting_on_overmind"])
+            self.assertFalse(g["skip_hourly"])
+            self.assertFalse(g["skip_meta"])
+
+            # Overlord answers in thread -> ball back to Overmind, needs 1 report, then quiet again
+            tick()
+            gj.hive_decision_update(conn, d1["id"], comment="Checked option B; ready for your call.")
+            g = gate()
+            self.assertTrue(g["waiting_on_overmind"])
+            self.assertTrue(g["changed_since_last_report"])
+            self.assertFalse(g["skip_hourly"])
+            self.assertFalse(g["skip_meta"])
+
+            tick()
+            gj.hive_report_post(conn, "meta_2h", "overlord:parked", "Answered option B, waiting", swarm_ref="parked")
+            g = gate()
+            self.assertTrue(g["waiting_on_overmind"])
+            self.assertTrue(g["skip_hourly"])
+            self.assertTrue(g["skip_meta"])
+
+            # Substantive decision_update without comment still advances updated_at -> un-skips for one update
+            tick()
+            cur_rev = conn.execute("SELECT revision FROM hive_decisions WHERE id = ?", (d1["id"],)).fetchone()[0]
+            gj.hive_decision_update(conn, d1["id"], summary="Clarified scope", expected_revision=cur_rev)
+            g = gate()
+            self.assertTrue(g["waiting_on_overmind"])
+            self.assertTrue(g["changed_since_last_report"])
+            self.assertFalse(g["skip_hourly"])
+            self.assertFalse(g["skip_meta"])
+
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:parked", "Clarified decision #1", swarm_ref="parked")
+            self.assertTrue(gate()["skip_hourly"])
+
+            # 4. Decision approved + PR parked at human merge gate -> quiet after reporting; routine synced_at bump does NOT un-skip
+            tick()
+            cur_prop = conn.execute("SELECT proposal_rev FROM hive_decisions WHERE id = ?", (d1["id"],)).fetchone()[0]
+            gj.hive_decision_reply(conn, d1["id"], "approved", reply="Ship it", expected_proposal_rev=cur_prop)
+            eid = conn.execute(
+                "INSERT INTO efforts(title, status, stage, stage_at, created_at, updated_at) "
+                "VALUES ('PR slice', 'review', 'human', ?, ?, ?)",
+                (clock[0], clock[0], clock[0]),
+            ).lastrowid
+            t_pr = gj.hive_task_create(conn, "parked", "Merge gate PR", status="pr_open", harness="codex")
+            conn.execute("UPDATE hive_tasks SET effort_id = ?, updated_at = ? WHERE id = ?", (eid, clock[0], t_pr["id"]))
+            conn.execute(
+                "INSERT INTO prs(url, effort_id, repo, number, title, state, draft, review, checks, mergeable, pr_updated_at, synced_at, auto_merge, closed_at) "
+                "VALUES ('https://github.com/o/r/pull/42', ?, 'o/r', 42, 'PR 42', 'OPEN', 0, 'REVIEW_REQUIRED', 'pass', 'MERGEABLE', ?, ?, '', 0)",
+                (eid, clock[0], clock[0]),
+            )
+            conn.commit()
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:parked", "PR #42 waiting at human merge gate", swarm_ref="parked")
+            self.assertTrue(gate()["waiting_on_overmind"])
+            self.assertTrue(gate()["skip_hourly"])
+            self.assertTrue(gate()["skip_meta"])
+
+            # Routine gj sync updates synced_at only -> still skipped
+            tick()
+            conn.execute("UPDATE prs SET synced_at = ? WHERE number = 42", (clock[0],))
+            conn.commit()
+            self.assertTrue(gate()["skip_hourly"])
+            self.assertTrue(gate()["skip_meta"])
+
+            # Real GitHub PR update (pr_updated_at advances) -> un-skips for one report
+            tick()
+            conn.execute("UPDATE prs SET pr_updated_at = ? WHERE number = 42", (clock[0],))
+            conn.commit()
+            self.assertFalse(gate()["skip_hourly"])
+            self.assertFalse(gate()["skip_meta"])
+
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:parked", "Noted PR #42 update", swarm_ref="parked")
+            self.assertTrue(gate()["skip_hourly"])
+
+            # PR failing CI or still in codex stage -> NOT waiting on Overmind
+            conn.execute("UPDATE prs SET checks = 'fail' WHERE number = 42")
+            conn.commit()
+            self.assertFalse(gate()["waiting_on_overmind"])
+            self.assertFalse(gate()["skip_hourly"])
+            conn.execute("UPDATE prs SET checks = 'pass' WHERE number = 42")
+            conn.execute("UPDATE efforts SET stage = 'codex' WHERE id = ?", (eid,))
+            conn.commit()
+            self.assertFalse(gate()["waiting_on_overmind"])
+            conn.execute("UPDATE efforts SET stage = 'human' WHERE id = ?", (eid,))
+            conn.commit()
+            self.assertTrue(gate()["waiting_on_overmind"])
+
+            # Queued task without blocking decision -> NOT waiting on Overmind
+            t_q = gj.hive_task_create(conn, "parked", "Next queued slice", status="queued", harness="claude")
+            self.assertFalse(gate()["waiting_on_overmind"])
+            gj.hive_task_update(conn, t_q["id"], status="done")
+
+            # Overmind escalation signal pauses after report; Overlord-bound signal keeps unpaused
+            tick()
+            sig_om = gj.hive_signal_post(conn, "parked", "overlord", "overmind", "ESCALATE", "Need prod creds")
+            tick()
+            gj.hive_report_post(conn, "hourly", "overlord:parked", "Waiting on prod creds", swarm_ref="parked")
+            self.assertTrue(gate()["waiting_on_overmind"])
+            self.assertTrue(gate()["skip_hourly"])
+            self.assertTrue(gate()["skip_meta"])
+
+            sig_ol = gj.hive_signal_post(conn, "parked", "drone-1", "overlord", "BLOCKED", "Flaky test")
+            self.assertFalse(gate()["waiting_on_overmind"])
+            self.assertFalse(gate()["skip_hourly"])
+            gj.hive_signal_resolve(conn, sig_ol["id"], "handled")
+            gj.hive_signal_resolve(conn, sig_om["id"], "creds added")
+
+            # Non-active swarm always skips hourly & meta
+            gj.hive_swarm_create(conn, "parked", status="done")
+            g = gate()
+            self.assertTrue(g["skip_hourly"])
+            self.assertTrue(g["skip_meta"])
+        finally:
+            gj.now = real_now
+            conn.close()
 
 
 if __name__ == "__main__":
