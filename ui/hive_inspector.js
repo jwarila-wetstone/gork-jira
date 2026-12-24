@@ -9,8 +9,33 @@
     active = null;
   }
 
+  function icon(method, ...args) {
+    try { return HiveUI.icons?.[method]?.(...args) || ''; } catch { return ''; }
+  }
+
   function glyph(name) {
-    return HiveUI.icons?.glyph?.(name, { size: 13, title: '' }) || '';
+    return icon('glyph', name, { size: 14, title: '' });
+  }
+
+  const PORTRAITS = {
+    __proto__: null,
+    claude: '/static/hive/sc2_portrait_drone.gif',
+    codex: '/static/hive/sc2_portrait_hydralisk.gif',
+    gemini: '/static/hive/sc2_portrait_zergling.gif',
+    unknown: '/static/hive/sc2_portrait_larva.gif',
+  };
+
+  function portrait(task, esc) {
+    const kind = PORTRAITS[task.harness] ? task.harness : 'unknown';
+    const live = task.live?.state;
+    const state = task.status === 'blocked' ? 'blocked'
+      : live === 'working' || live === 'stalled' ? live : task.status || 'idle';
+    const cls = `lg ${esc(state)}`;
+    const box = icon('portrait', kind, { size: 64, class: cls, title: '' });
+    if (box) return box;
+    const src = icon('portraitUrl', kind) || PORTRAITS[kind];
+    return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${esc(src)}" width="64" height="64" alt="">
+      <span class="z-portrait-scanline" aria-hidden="true"></span></span>`;
   }
 
   function runtime(task) {
@@ -24,17 +49,22 @@
   }
 
   function header(task, esc) {
-    const caste = HiveUI.icons?.caste?.(esc(task.harness || 'unknown'), { size: 24, title: '' }) || '';
     const status = task.status === 'blocked' ? 'bad' : task.status === 'done' ? 'ok' : '';
-    return `${caste}<span class="title">#${esc(task.id)} ${esc(task.title)}</span>
-      <span class="chip ${status}">${esc(task.status)}</span>
-      ${task.live?.pid_alive ? '<span class="z-live-badge">LIVE</span>' : ''}
+    return `${portrait(task, esc)}
+      <div class="z-insp-title-wrap" style="flex:1;min-width:0;overflow-wrap:anywhere">
+        <span class="title">#${esc(task.id)} ${esc(task.title)}</span>
+        <div class="dacts">
+          <span class="chip ${status}">${esc(task.status)}</span>
+          ${task.live?.pid_alive ? '<span class="z-live-badge">LIVE</span>' : ''}
+          ${task.live?.state === 'stalled' ? '<span class="chip warn">stalled</span>' : ''}
+        </div>
+      </div>
       <button class="x" data-act="close" aria-label="Close inspector" title="Close (Esc)">×</button>`;
   }
 
   function metadata(task, host) {
     const { esc } = host;
-    const label = HiveUI.icons?.label?.(task.harness) || task.harness || 'Unassigned';
+    const label = icon('label', task.harness) || task.harness || 'Unassigned';
     const kv = (key, value) => `<div class="z-insp-kv"><span class="k">${esc(key)}</span>
       <span class="v">${esc(value ?? '—')}</span></div>`;
     const prs = (task.prs || []).map(host.prChip).join('');
@@ -50,10 +80,12 @@
       </div>
       ${prs ? `<div class="prrow">${glyph('pr')} ${prs}</div>` : ''}
       ${task.resume ? `<div class="cmd"><code>${esc(task.resume)}</code>
-        <button class="btn sm" data-hive-act="copy" data-v="${esc(task.resume)}">${glyph('copy')} Copy resume</button></div>` : ''}
+        <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(task.resume)}">${glyph('copy')} Copy resume</button></div>` : ''}
       <div class="dacts">
-        ${task.live?.pid_alive ? `<button class="btn sm bad" data-hive-act="kill" data-id="${esc(task.id)}">${glyph('kill')} Kill</button>` : ''}
-        ${task.status === 'proposed' ? `<button class="btn sm ok" data-hive-act="promote" data-id="${esc(task.id)}">${glyph('promote')} Queue</button>` : ''}
+        ${task.live?.pid_alive ? `<button class="btn sm z-cmd-btn bad" data-hive-act="kill" data-id="${esc(task.id)}">
+          <img class="z-ico z-sc2-ico" src="/static/hive/sc2_explode.png" width="14" height="14" alt=""> Kill</button>` : ''}
+        ${task.status === 'proposed' ? `<button class="btn sm z-cmd-btn ok" data-hive-act="promote" data-id="${esc(task.id)}">
+          <img class="z-ico z-sc2-ico" src="/static/hive/sc2_boost.png" width="14" height="14" alt=""> Queue</button>` : ''}
       </div>`;
   }
 
@@ -138,7 +170,7 @@
       const atBottom = body.scrollHeight - body.clientHeight - top <= 2;
       const follow = Boolean(data && atBottom && task.live?.pid_alive);
       notice.innerHTML = '';
-      // Leave focused buttons and the resume command in place as the clock ticks.
+      // Keep the animated portrait, focused buttons and resume command mounted as the clock ticks.
       const head = header(task, esc);
       const info = metadata(task, host);
       if (head !== lastHeader) drawer.querySelector('.z-insp-head').innerHTML = head;
