@@ -25,12 +25,34 @@
     unknown: '/static/hive/sc2_portrait_larva.gif',
   };
 
+  const STATIC_PORTRAITS = {
+    __proto__: null,
+    claude: '/static/hive/sc2_drone.png',
+    codex: '/static/hive/sc2_hydralisk.png',
+    gemini: '/static/hive/sc2_zergling.png',
+    unknown: '/static/hive/sc2_cocoon.gif',
+  };
+
+  function reducedMotion() {
+    try { return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches); } catch { return false; }
+  }
+
+  function liveStateOf(task) {
+    const terminal = task.status === 'done' || task.status === 'dropped';
+    if (terminal && !task.live?.pid_alive) return '';
+    return task.live?.state || '';
+  }
+
   function portrait(task, esc) {
     const kind = PORTRAITS[task.harness] ? task.harness : 'unknown';
-    const live = task.live?.state;
+    const live = liveStateOf(task);
     const state = task.status === 'blocked' ? 'blocked'
       : live === 'working' || live === 'stalled' ? live : task.status || 'idle';
     const cls = `lg ${esc(state)}`;
+    if (reducedMotion()) {
+      const src = icon('casteUrl', kind) || STATIC_PORTRAITS[kind];
+      return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${esc(src)}" width="64" height="64" alt=""></span>`;
+    }
     const box = icon('portrait', kind, { size: 64, class: cls, title: '' });
     if (box) return box;
     const src = icon('portraitUrl', kind) || PORTRAITS[kind];
@@ -50,13 +72,14 @@
 
   function header(task, esc) {
     const status = task.status === 'blocked' ? 'bad' : task.status === 'done' ? 'ok' : '';
+    const live = liveStateOf(task);
     return `${portrait(task, esc)}
       <div class="z-insp-title-wrap" style="flex:1;min-width:0;overflow-wrap:anywhere">
         <span class="title">#${esc(task.id)} ${esc(task.title)}</span>
         <div class="dacts">
           <span class="chip ${status}">${esc(task.status)}</span>
           ${task.live?.pid_alive ? '<span class="z-live-badge">LIVE</span>' : ''}
-          ${task.live?.state === 'stalled' ? '<span class="chip warn">stalled</span>' : ''}
+          ${live === 'stalled' ? '<span class="chip warn">stalled</span>' : ''}
         </div>
       </div>
       <button class="x" data-act="close" aria-label="Close inspector" title="Close (Esc)">×</button>`;

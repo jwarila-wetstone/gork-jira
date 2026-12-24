@@ -252,6 +252,12 @@
       },
       overlord(state) {
         const cls = `sm ${state}`;
+        let reduced = false;
+        try { reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches); } catch { reduced = false; }
+        if (reduced) {
+          const src = get('casteUrl', 'overlord') || CASTE_URLS.overlord;
+          return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${escHtml(src)}" width="54" height="54" alt=""></span>`;
+        }
         const portrait = get('portrait', 'overlord', {size: 54, class: cls, title: ''});
         if (portrait) return portrait;
         const src = get('portraitUrl', 'overlord') || '/static/hive/sc2_portrait_overlord.gif';
@@ -313,7 +319,7 @@
     const state = t.status === 'blocked' ? 'blocked' : stalled ? 'stalled' : working ? 'working' : t.status;
     const cls = ['drone', t.status, working ? 'working' : '', stalled ? 'stalled' : '', lv.pid_alive ? 'live' : '']
       .filter(Boolean).map(esc).join(' ');
-    const doing = state === 'working' ? (lv.doing || 'Working…') : (t.blocker || t.result_summary || (lv.pid_alive ? lv.doing : '') || '');
+    const doing = state === 'working' ? (lv.doing || 'Working…') : (t.blocker || t.result_summary || ((working || lv.pid_alive) ? lv.doing : '') || '');
     const pulse = !stalled && (working || lv.pid_alive)
       ? `<i class="pulse z-live-pulse" style="margin-top:0" title="${working ? 'Working' : 'Process alive'}"></i>` : '';
     return `<div class="${cls}" data-task-id="${id}">
