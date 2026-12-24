@@ -3772,39 +3772,124 @@ def hive_swarm_create(conn, name, goal=None, repo_root=None, overlord_session=No
     return dict(conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (sid,)).fetchone())
 
 
-def _ops_gate_pr_is_merged_tx(conn, gate_row, task_id):
-    trow = conn.execute("SELECT effort_id FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
+def _parse_github_pr_url(raw):
+    u = _safe_http_url(raw)
+    if not u:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except ValueError:
+        return None
+    if (parsed.hostname or "").lower() not in ("github.com", "www.github.com"):
+        return None
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) >= 4 and parts[2].lower() == "pull" and re.fullmatch(r"[0-9]{1,10}", parts[3]):
+        slug = "%s/%s" % (parts[0], parts[1])
+        if _valid_gh_slug(slug):
+            return slug.lower(), int(parts[3])
+    return None
+
+
+def _extract_explicit_pr_targets(gate_row):
+    """Return ([(repo_lower_or_empty, pr_num), ...], [non_github_pr_url, ...]) declared explicitly on a gate."""
+    targets = []
+    other_urls = []
+    seen_targets = set()
+    refs_src = gate_row["source_refs"] if (isinstance(gate_row, dict) and "source_refs" in gate_row) else (
+        gate_row["source_refs_json"] if "source_refs_json" in gate_row.keys() else "[]"
+    )
+    for ref in _norm_decision_refs(refs_src):
+        if ref["kind"] != "pr":
+            continue
+        gh = _parse_github_pr_url(ref["ref"])
+        if gh:
+            if gh not in seen_targets:
+                seen_targets.add(gh)
+                targets.append(gh)
+            continue
+        u = _safe_http_url(ref["ref"])
+        if u:
+            if u not in other_urls:
+                other_urls.append(u)
+            continue
+        m_num = re.match(r"^(?:PR\s*)?#?([0-9]{1,10})$", ref["ref"].strip(), re.I)
+        num = _parse_ascii_int(m_num.group(1)) if m_num else None
+        if num:
+            key = ("", num)
+            if key not in seen_targets:
+                seen_targets.add(key)
+                targets.append(key)
+    pr_num = _parse_ascii_int(gate_row["pr_number"] if "pr_number" in gate_row.keys() else None)
+    if pr_num:
+        key = ("", pr_num)
+        if key not in seen_targets:
+            seen_targets.add(key)
+            targets.append(key)
+    return targets, other_urls
+
+
+def _ops_gate_pr_is_confirmed_open_tx(conn, gate_row, task_id):
+    trow = conn.execute("SELECT effort_id, repo_root FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
     eid = trow["effort_id"] if trow else None
-    pr_num = _parse_ascii_int(gate_row["pr_number"])
-    if eid is not None:
-        if pr_num is not None:
-            pr = conn.execute(
-                "SELECT state FROM prs WHERE effort_id = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
-                (eid, pr_num),
-            ).fetchone()
-            if pr is not None:
-                return (pr["state"] or "").upper() == "MERGED"
-        else:
-            prs = conn.execute("SELECT state FROM prs WHERE effort_id = ?", (eid,)).fetchall()
-            if prs:
-                states = [(p["state"] or "").upper() for p in prs]
-                return "MERGED" in states and not any(st in ("OPEN", "") for st in states)
-    if pr_num is not None:
+    task_repo = (trow["repo_root"] if trow else "") or ""
+    targets, _ = _extract_explicit_pr_targets(gate_row)
+    if targets:
         sw = conn.execute("SELECT repo_root FROM hive_swarms WHERE id = ?", (gate_row["swarm_id"],)).fetchone()
-        slug = _swarm_github_repo((sw["repo_root"] if sw else "") or "")
-        if slug:
-            pr = conn.execute(
-                "SELECT state FROM prs WHERE LOWER(repo) = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
-                (slug.lower(), pr_num),
-            ).fetchone()
-            if pr is not None:
-                return (pr["state"] or "").upper() == "MERGED"
-    return False
+        task_slug = _swarm_github_repo(task_repo) if task_repo else ""
+        swarm_slug = _swarm_github_repo((sw["repo_root"] if sw else "") or "")
+        for repo_l, num in targets:
+            pr = None
+            if repo_l:
+                pr = conn.execute(
+                    "SELECT state FROM prs WHERE LOWER(repo) = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
+                    (repo_l, num),
+                ).fetchone()
+            else:
+                if eid is not None:
+                    pr = conn.execute(
+                        "SELECT state FROM prs WHERE effort_id = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
+                        (eid, num),
+                    ).fetchone()
+                if pr is None and task_slug:
+                    pr = conn.execute(
+                        "SELECT state FROM prs WHERE LOWER(repo) = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
+                        (task_slug.lower(), num),
+                    ).fetchone()
+                if pr is None and swarm_slug:
+                    pr = conn.execute(
+                        "SELECT state FROM prs WHERE LOWER(repo) = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
+                        (swarm_slug.lower(), num),
+                    ).fetchone()
+            if pr is None or (pr["state"] or "").upper() != "OPEN":
+                return False
+        return True
+    if eid is None:
+        return False
+    prs = conn.execute("SELECT state FROM prs WHERE effort_id = ?", (eid,)).fetchall()
+    if not prs:
+        return False
+    states = [(p["state"] or "").upper() for p in prs]
+    return "OPEN" in states and "MERGED" not in states
+
+
+def _gate_blocks_task_resume_tx(conn, gate_row, task_id):
+    scope = (gate_row["gate_scope"] or "none").strip().lower()
+    if scope == "task":
+        return task_id is not None and gate_row["task_id"] == task_id
+    if scope != "swarm":
+        return False
+    if task_id is not None and gate_row["task_id"] == task_id:
+        timing = (gate_row["ops_timing"] or "").strip().lower()
+        if timing == "pre_merge":
+            return False
+        if timing == "post_merge" and _ops_gate_pr_is_confirmed_open_tx(conn, gate_row, task_id):
+            return False
+    return True
 
 
 def _blocking_ops_gates_tx(conn, swarm_id, task_id=None, is_resume=False):
     rows = conn.execute(
-        "SELECT id, swarm_id, title, gate_scope, ops_timing, ops_state, task_id, pr_number "
+        "SELECT id, swarm_id, title, gate_scope, ops_timing, ops_state, task_id, pr_number, source_refs_json "
         "FROM hive_decisions "
         "WHERE swarm_id = ? AND COALESCE(kind, 'design') = 'ops' "
         "AND COALESCE(ops_state, '') IN ('pending', 'authorized') "
@@ -3814,12 +3899,10 @@ def _blocking_ops_gates_tx(conn, swarm_id, task_id=None, is_resume=False):
     blockers = []
     for r in rows:
         scope = r["gate_scope"] or "none"
-        if scope == "swarm":
-            if is_resume and task_id is not None and r["task_id"] == task_id:
-                if r["ops_timing"] == "pre_merge":
-                    continue
-                if r["ops_timing"] == "post_merge" and not _ops_gate_pr_is_merged_tx(conn, r, task_id):
-                    continue
+        if is_resume and task_id is not None:
+            if _gate_blocks_task_resume_tx(conn, r, task_id):
+                blockers.append(dict(r))
+        elif scope == "swarm":
             blockers.append(dict(r))
         elif scope == "task" and task_id is not None and r["task_id"] == task_id:
             blockers.append(dict(r))
@@ -5114,7 +5197,10 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                     raise ValueError("ops_action='discuss' requires status='discussing'")
                 next_status, next_ops_state, eff_action = "discussing", "pending", "discuss"
             elif status == "approved":
-                next_status, next_ops_state, eff_action = "approved", "completed", "complete"
+                raise ValueError(
+                    "ops gates require explicit ops_action ('authorize' to let Overlord execute, "
+                    "or 'complete' if you already ran and verified it)"
+                )
             elif status == "rejected":
                 next_status, next_ops_state, eff_action = "rejected", "skipped", "skip"
             elif status == "discussing":
@@ -5346,6 +5432,25 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
         if pr_number is not None:
             updates.append("pr_number = ?")
             params.append(_require_pos_int(pr_number, "pr_number"))
+        if row_kind == "ops" and row["task_id"] is not None and (
+            ops_timing is not None or gate_scope is not None or pr_number is not None or source_refs is not None
+        ):
+            before_gate = dict(row)
+            after_gate = dict(row)
+            if ops_timing is not None:
+                after_gate["ops_timing"] = str(ops_timing).strip().lower()
+            if gate_scope is not None:
+                after_gate["gate_scope"] = str(gate_scope).strip().lower()
+            if pr_number is not None:
+                after_gate["pr_number"] = _require_pos_int(pr_number, "pr_number")
+            if source_refs is not None:
+                after_gate["source_refs_json"] = json.dumps(_norm_decision_refs(source_refs, strict=True), ensure_ascii=False)
+            if (_gate_blocks_task_resume_tx(conn, before_gate, row["task_id"])
+                    and not _gate_blocks_task_resume_tx(conn, after_gate, row["task_id"])):
+                raise ValueError(
+                    "cannot update ops gate #%s in a way that exempts blocked task #%s from blocking without Overmind approval"
+                    % (did, row["task_id"])
+                )
         did_reopen = bool(reopen and row["status"] in ("discussing", "revised"))
         if clean_comment or (did_reopen and (row["overmind_reply"] or row["decided_at"] is not None)):
             comments = _parse_json_list(row["comments_json"])
@@ -5695,9 +5800,22 @@ def _rollback_reservation(conn, tid, token, prev_row, err_msg):
                      wseq, t, tid, token))
         else:
             row = conn.execute("SELECT swarm_id FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token)).fetchone()
-            cur = conn.execute("DELETE FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token))
-            if cur.rowcount > 0 and row is not None:
-                _bump_swarm_activity(conn, row["swarm_id"])
+            if row is not None:
+                has_refs = conn.execute(
+                    "SELECT 1 FROM hive_decisions WHERE task_id = ? LIMIT 1", (tid,)
+                ).fetchone() is not None
+                if has_refs:
+                    rev = _bump_swarm_activity(conn, row["swarm_id"])
+                    conn.execute(
+                        "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
+                        "launch_prompt = '', launch_resume = 0, kill_reason = '', status = 'blocked', "
+                        "blocker = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
+                        "WHERE id = ? AND launch_token = ?",
+                        (clip(err_msg, 400), t, rev, t, tid, token))
+                else:
+                    cur = conn.execute("DELETE FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token))
+                    if cur.rowcount > 0:
+                        _bump_swarm_activity(conn, row["swarm_id"])
 
 
 def _sanitize_slug(text, fallback="drone"):
@@ -6072,10 +6190,47 @@ def supervise_drone(task_id, token=""):
                 "resume" if is_resume else "spawn",
                 datetime.now().isoformat(timespec="seconds"), os.getpid()))
             lf.flush()
-            child = subprocess.Popen(
-                cmd, cwd=wt, stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-            )
+            # Hold BEGIN IMMEDIATE across the final blocker re-check and Popen so no concurrent
+            # ops_gate_open can commit between checking gates and spawning the child process.
+            conn_go = db()
+            aborted_pre_exec = False
+            try:
+                with _ImmediateTx(conn_go):
+                    cur_row = conn_go.execute(
+                        "SELECT * FROM hive_tasks WHERE id = ? AND launch_token = ?",
+                        (int(task_id), token)).fetchone()
+                    if not cur_row or cur_row["kill_reason"]:
+                        aborted_pre_exec = True
+                    else:
+                        blockers = _blocking_ops_gates_tx(
+                            conn_go, sw["id"], task_id=task["id"], is_resume=is_resume,
+                        )
+                        if blockers:
+                            g = blockers[0]
+                            msg = (
+                                "blocked by manual ops gate #%d (%s; scope=%s, state=%s)"
+                                % (g["id"], g["title"], g["gate_scope"], g["ops_state"])
+                            )
+                            t_ab = now()
+                            rev_ab = _bump_swarm_activity(conn_go, sw["id"])
+                            conn_go.execute(
+                                "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
+                                "launch_prompt = '', launch_resume = 0, kill_reason = '', status = 'blocked', "
+                                "blocker = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
+                                "WHERE id = ? AND launch_token = ?",
+                                (msg, t_ab, rev_ab, t_ab, int(task_id), token))
+                            lf.write("\n--- launch aborted: %s ---\n" % msg)
+                            lf.flush()
+                            aborted_pre_exec = True
+                        else:
+                            child = subprocess.Popen(
+                                cmd, cwd=wt, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                            )
+            finally:
+                conn_go.close()
+            if aborted_pre_exec or child is None:
+                return
             try:
                 child.stdin.write(task["launch_prompt"] or task["spec"])
                 child.stdin.close()
@@ -6275,7 +6430,8 @@ def _ops_gate_sort_key(g):
     return (state_rank, timing_rank, scope_rank, float(g.get("created_at") or 0), int(g.get("id") or 0))
 
 
-def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_id=None, swarm_repo_by_id=None):
+def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_id=None,
+                             swarm_repo_by_id=None, task_repo_by_id=None):
     if not prs_list:
         return
     for p in prs_list:
@@ -6296,11 +6452,14 @@ def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_
         if not raw_rows:
             return
         t_eff = {}
+        t_repo = {}
         tids = [r["task_id"] for r in raw_rows if r.get("task_id") is not None]
         if tids:
             ph = ",".join("?" * len(tids))
-            for tr in conn.execute("SELECT id, effort_id FROM hive_tasks WHERE id IN (%s)" % ph, tids):
+            for tr in conn.execute("SELECT id, effort_id, repo_root FROM hive_tasks WHERE id IN (%s)" % ph, tids):
                 t_eff[tr["id"]] = tr["effort_id"]
+                if tr["repo_root"]:
+                    t_repo[tr["id"]] = _swarm_github_repo(tr["repo_root"])
         sw_repos = {}
         for r in raw_rows:
             sid = r["swarm_id"]
@@ -6321,9 +6480,17 @@ def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_
     else:
         ops_items = preloaded_ops
         t_eff = task_effort_by_id or {}
+        t_repo = task_repo_by_id or {}
         sw_repos = swarm_repo_by_id or {}
     if not ops_items:
         return
+
+    effort_pr_nums = {}
+    for p in prs_list:
+        peid = p.get("effort_id")
+        pnum = int(p["number"]) if p.get("number") else None
+        if peid is not None and pnum is not None:
+            effort_pr_nums.setdefault(peid, set()).add(pnum)
 
     by_url, by_repo_num, by_effort_num, by_effort = {}, {}, {}, {}
     for g in sorted(ops_items, key=_ops_gate_sort_key):
@@ -6335,32 +6502,25 @@ def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_
             "gate_scope": g.get("gate_scope") or "none",
             "swarm_name": g.get("swarm_name") or "",
         }
-        has_explicit_pr = False
-        slug = sw_repos.get(g.get("swarm_id")) or ""
-        eid = t_eff.get(g["task_id"]) if g.get("task_id") is not None else None
-        for ref in _norm_decision_refs(g.get("source_refs") if "source_refs" in g else g.get("source_refs_json")):
-            if ref["kind"] != "pr":
-                continue
-            u = _safe_http_url(ref["ref"])
-            if u:
-                by_url.setdefault(u, []).append(badge)
-                has_explicit_pr = True
-            else:
-                m_num = re.match(r"^(?:PR\s*)?#?([0-9]{1,10})$", ref["ref"].strip(), re.I)
-                num = _parse_ascii_int(m_num.group(1)) if m_num else None
-                if num:
-                    has_explicit_pr = True
-                    if slug:
-                        by_repo_num.setdefault((slug.lower(), num), []).append(badge)
-                    elif eid is not None:
-                        by_effort_num.setdefault((eid, num), []).append(badge)
-        pr_num = _parse_ascii_int(g.get("pr_number"))
-        if pr_num:
-            has_explicit_pr = True
-            if slug:
-                by_repo_num.setdefault((slug.lower(), pr_num), []).append(badge)
+        tid = g.get("task_id")
+        eid = t_eff.get(tid) if tid is not None else None
+        task_slug = t_repo.get(tid) or "" if tid is not None else ""
+        swarm_slug = sw_repos.get(g.get("swarm_id")) or ""
+        targets, other_urls = _extract_explicit_pr_targets(g)
+        has_explicit_pr = bool(targets or other_urls)
+        for u in other_urls:
+            by_url.setdefault(u, []).append(badge)
+        for repo_l, num in targets:
+            if repo_l:
+                by_repo_num.setdefault((repo_l, num), []).append(badge)
+            elif eid is not None and num in effort_pr_nums.get(eid, ()):
+                by_effort_num.setdefault((eid, num), []).append(badge)
+            elif task_slug:
+                by_repo_num.setdefault((task_slug.lower(), num), []).append(badge)
+            elif swarm_slug:
+                by_repo_num.setdefault((swarm_slug.lower(), num), []).append(badge)
             elif eid is not None:
-                by_effort_num.setdefault((eid, pr_num), []).append(badge)
+                by_effort_num.setdefault((eid, num), []).append(badge)
         if not has_explicit_pr and eid is not None and g.get("ops_timing") in ("pre_merge", "post_merge"):
             by_effort.setdefault(eid, []).append(badge)
 
@@ -6554,12 +6714,20 @@ def _hive_status_data_tx(conn, swarm_ref=None):
         recent_ops_gates = [_enrich_cached(r) for r in raw_recent_ops]
 
     task_effort_by_id = {t["id"]: t.get("effort_id") for t in raw_tasks}
+    task_repo_by_id = {}
+    for t in raw_tasks:
+        trr = t.get("repo_root") or ""
+        if trr:
+            sw_rr = (swarms_by_id.get(t["swarm_id"]) or {}).get("repo_root") or ""
+            if trr != sw_rr:
+                task_repo_by_id[t["id"]] = _swarm_github_repo(trr, [t])
     _attach_ops_gates_to_prs(
         conn,
         [p for t in raw_tasks for p in (t.get("prs") or ())],
         preloaded_ops=all_open_ops,
         task_effort_by_id=task_effort_by_id,
         swarm_repo_by_id=swarm_repo_by_id,
+        task_repo_by_id=task_repo_by_id,
     )
 
     if swarm_ref and swarm_ids:
@@ -6828,6 +6996,29 @@ def _hive_status_data_tx(conn, swarm_ref=None):
     }
 
 
+def _latest_human_event_ts(row):
+    best = float(row["decided_at"] or 0)
+    for c in _parse_json_list(row["comments_json"] if "comments_json" in row.keys() else "[]"):
+        if not isinstance(c, dict):
+            continue
+        is_human = c.get("role") == "human" or (
+            not c.get("role") and str(c.get("author") or "").strip().lower() == "overmind"
+        )
+        if not is_human:
+            continue
+        try:
+            best = max(best, float(c.get("at") or 0))
+        except (TypeError, ValueError):
+            pass
+    return best
+
+
+def _latest_decision_event_ts(row):
+    is_ops = (row["kind"] or "design") == "ops"
+    comp_at = float(row["completed_at"] or 0) if is_ops else 0.0
+    return max(_latest_human_event_ts(row), comp_at)
+
+
 def cmd_decision_wait(args):
     conn = db()
     ensure_hive_schema(conn)
@@ -6842,27 +7033,43 @@ def cmd_decision_wait(args):
         row = conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone()
         if not row:
             sys.exit("gj: decision #%d was deleted" % did)
-        decided = row["decided_at"] or 0
-        comp_at = (row["completed_at"] or 0) if (row["kind"] or "design") == "ops" else 0
-        last_evt = max(float(decided), float(comp_at))
-        if since is not None:
-            moved = last_evt > float(since) or row["status"] not in ("open", "discussing")
+        is_ops = (row["kind"] or "design") == "ops"
+        last_evt = _latest_decision_event_ts(row)
+        if is_ops:
+            ost = (row["ops_state"] or "pending").strip().lower()
+            terminal = ost in ("completed", "skipped")
+            if since is not None:
+                moved = last_evt > float(since) or terminal
+            else:
+                moved = terminal or ost == "authorized" or (row["status"] != "open") or (last_evt > 0)
         else:
-            moved = (row["status"] != "open") if row["status"] != "discussing" else (last_evt > 0)
+            if since is not None:
+                moved = last_evt > float(since) or row["status"] not in ("open", "discussing")
+            else:
+                moved = (row["status"] != "open") if row["status"] != "discussing" else (last_evt > 0)
         if moved:
-            if (row["kind"] or "design") == "ops":
+            reply_txt = row["overmind_reply"]
+            if not reply_txt and row["decided_at"] is None:
+                for c in reversed(_parse_json_list(row["comments_json"])):
+                    if isinstance(c, dict) and (
+                        c.get("role") == "human"
+                        or (not c.get("role") and str(c.get("author") or "").strip().lower() == "overmind")
+                    ):
+                        reply_txt = c.get("body") or ""
+                        break
+            if is_ops:
                 auth_s = int(row["authorized_seq"] or 0)
                 auth_part = (", authorized_seq=%d" % auth_s) if (row["ops_state"] == "authorized" and auth_s > 0) else ""
                 print("Ops gate #%d (%s) -> %s [ops_state=%s%s] (revision=%d, decided_at=%.17g)" % (
                     did, row["title"], row["status"], row["ops_state"] or "pending", auth_part,
                     int(row["revision"] or 1), last_evt))
-                if row["ops_state"] == "completed" and row["ops_evidence"] and not row["overmind_reply"]:
+                if row["ops_state"] == "completed" and row["ops_evidence"]:
                     print("\nVerification evidence:\n%s" % row["ops_evidence"])
             else:
                 print("Decision #%d (%s) -> %s (revision=%d, decided_at=%.17g)" % (
-                    did, row["title"], row["status"], int(row["revision"] or 1), decided))
-            if row["overmind_reply"]:
-                print("\nOvermind reply:\n%s" % row["overmind_reply"])
+                    did, row["title"], row["status"], int(row["revision"] or 1), last_evt))
+            if reply_txt:
+                print("\nOvermind reply:\n%s" % reply_txt)
             return
         if now() > deadline:
             print("gj: decision #%d still open after %d min." % (did, args.timeout))
@@ -6917,13 +7124,23 @@ def cmd_swarm_wait(args):
                     "AND ((resolved_at IS NULL AND created_at > ? AND LOWER(TRIM(to_agent)) IN ('overlord', 'overmind')) "
                     "OR (resolved_at IS NOT NULL AND resolved_at > ? AND LOWER(TRIM(to_agent)) = 'overmind')) "
                     "ORDER BY COALESCE(resolved_at, created_at) ASC", (sw["id"], since, since))]
-                decs = [dict(r) for r in conn.execute(
+                cand_decs = [dict(r) for r in conn.execute(
                     "SELECT * FROM hive_decisions WHERE swarm_id = ? "
                     "AND ((decided_at IS NOT NULL AND decided_at > ?) "
                     "OR (COALESCE(kind, 'design') = 'ops' AND (created_at > ? "
-                    "OR (completed_at IS NOT NULL AND completed_at > ?)))) "
-                    "ORDER BY MAX(COALESCE(decided_at, 0), COALESCE(completed_at, 0), COALESCE(created_at, 0)) ASC, id ASC",
-                    (sw["id"], since, since, since))]
+                    "OR (completed_at IS NOT NULL AND completed_at > ?))) "
+                    "OR (decided_at IS NULL AND status = 'open' AND COALESCE(updated_at, 0) > ? "
+                    "AND json_valid(comments_json) AND json_array_length(comments_json) > 0))",
+                    (sw["id"], since, since, since, since))]
+                decs = [
+                    r for r in cand_decs
+                    if _latest_decision_event_ts(r) > since
+                    or ((r.get("kind") or "design") == "ops" and float(r.get("created_at") or 0) > since)
+                ]
+                decs.sort(key=lambda r: (
+                    max(_latest_decision_event_ts(r), float(r.get("created_at") or 0)),
+                    r["id"],
+                ))
         if tasks or sigs or decs:
             cur = active_supply(conn, sw["id"])
             print("Swarm %s (%d/%d supply) — events since %s:" % (sw["name"], cur, sw["max_supply"], cursor_desc))

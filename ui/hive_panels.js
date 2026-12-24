@@ -452,37 +452,57 @@
   };
   const OPS_STATE_CHIP = {pending: 'bad', authorized: 'ok', completed: 'ok', skipped: 'merged'};
 
-  function parseCommandBlocks(md) {
+  function parseCommandSegments(md) {
     const raw = String(md || '').replace(/\r\n?/g, '\n');
     const lines = raw.split('\n');
-    const blocks = [];
+    const segs = [];
+    let prose = [];
     let fence = null;
+    let sawFence = false;
+    const flushProse = () => {
+      const text = prose.join('\n').trim();
+      prose = [];
+      if (text) segs.push({kind: 'prose', text});
+    };
     for (const line of lines) {
       if (fence) {
         const closeM = line.match(/^\s*(`{3,}|~{3,})\s*$/);
         if (closeM && closeM[1][0] === fence.ch && closeM[1].length >= fence.len) {
           const code = fence.lines.join('\n').trim();
-          if (code) blocks.push({lang: fence.lang, code});
+          if (code) segs.push({kind: 'code', lang: fence.lang, code});
           fence = null;
         } else {
           fence.lines.push(line);
         }
         continue;
       }
-      const openM = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$/);
+      const openM = line.match(/^\s*(`{3,})([^`]*)$/) || line.match(/^\s*(~{3,})(.*)$/);
       if (openM) {
-        fence = {ch: openM[1][0], len: openM[1].length, lang: openM[2] || '', lines: []};
+        sawFence = true;
+        flushProse();
+        const info = (openM[2] || '').trim();
+        const lang = info ? info.split(/\s+/)[0] : '';
+        fence = {ch: openM[1][0], len: openM[1].length, lang, lines: []};
+      } else {
+        prose.push(line);
       }
     }
     if (fence) {
       const code = fence.lines.join('\n').trim();
-      if (code) blocks.push({lang: fence.lang, code});
+      if (code) segs.push({kind: 'code', lang: fence.lang, code});
     }
-    if (!blocks.length && raw.trim()) {
-      blocks.push({lang: '', code: raw.trim()});
+    flushProse();
+    if (!sawFence && raw.trim()) {
+      return [{kind: 'code', lang: '', code: raw.trim()}];
     }
-    return blocks;
+    return segs;
   }
+
+  function parseCommandBlocks(md) {
+    return parseCommandSegments(md).filter(s => s.kind === 'code');
+  }
+
+  HiveUI.parseCommandSegments = parseCommandSegments;
 
   function commandPreviewLines(code, maxLines = 4) {
     const clean = String(code || '').trim();

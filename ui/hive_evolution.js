@@ -188,6 +188,9 @@
   }
 
   function parseCommandSegments(md) {
+    if (typeof HiveUI.parseCommandSegments === 'function') {
+      return HiveUI.parseCommandSegments(md);
+    }
     const raw = String(md || '').replace(/\r\n?/g, '\n');
     const lines = raw.split('\n');
     const segs = [];
@@ -211,11 +214,13 @@
         }
         continue;
       }
-      const openM = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$/);
+      const openM = line.match(/^\s*(`{3,})([^`]*)$/) || line.match(/^\s*(~{3,})(.*)$/);
       if (openM) {
         sawFence = true;
         flushProse();
-        fence = { ch: openM[1][0], len: openM[1].length, lang: openM[2] || '', lines: [] };
+        const info = (openM[2] || '').trim();
+        const lang = info ? info.split(/\s+/)[0] : '';
+        fence = { ch: openM[1][0], len: openM[1].length, lang, lines: [] };
       } else {
         prose.push(line);
       }
@@ -830,7 +835,7 @@
       const selRange = hadFocus ? [taPrev.selectionStart, taPrev.selectionEnd, taPrev.selectionDirection] : null;
       if (taPrev) drafts[session.id] = taPrev.value;
 
-      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.proposal_rev, selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
+      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.revision, d.proposal_rev, selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
       if (force || footSig !== session.lastFootSig) {
         footEl.innerHTML = footerHtml(d, host, sel);
         session.lastFootSig = footSig;

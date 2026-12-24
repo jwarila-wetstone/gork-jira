@@ -6845,6 +6845,251 @@ console.log('OPS_UI_OK');
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
             self.assertIn("OPS_UI_OK", r.stdout)
 
+    def test_manual_ops_gates_round2_races_resolutions_waits_and_fences(self):
+        import contextlib, io, shutil, subprocess
+        conn = gj.db()
+        gj.ensure_hive_schema(conn)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "remote", "add", "origin", "https://github.com/wetstone/drydock.git"],
+            check=True, capture_output=True,
+        )
+        sw = gj.hive_swarm_create(conn, "ops-r2", goal="Round 2 hardening", repo_root=str(self.repo), max_supply=4)
+
+        # 1. `approved` without explicit ops_action is rejected (never silently completes a gate)
+        g0 = gj.hive_ops_gate_open(conn, "ops-r2", "Explicit action required", "Run op", "echo hi", ops_timing="now")
+        with self.assertRaises(ValueError) as no_act:
+            gj.hive_decision_reply(conn, g0["id"], "approved", reply="Please run this for me")
+        self.assertIn("explicit ops_action", str(no_act.exception))
+        gj.hive_decision_reply(conn, g0["id"], "rejected", ops_action="skip", expected_revision=g0["revision"])
+
+        # 2. Cannot weaken blocking via ops_timing='pre_merge' OR task->swarm on pre_merge
+        t_blk = gj.hive_task_create(conn, "ops-r2", "Blocked task", status="queued", harness="codex")
+        g_now = gj.hive_ops_gate_open(conn, "ops-r2", "Now gate", "Hold", "echo 1", ops_timing="now",
+                                      gate_scope="swarm", task_id=t_blk["id"])
+        with self.assertRaises(ValueError) as wk1:
+            gj.hive_decision_update(conn, g_now["id"], ops_timing="pre_merge", expected_revision=g_now["revision"])
+        self.assertIn("exempts blocked task", str(wk1.exception))
+        gj.hive_decision_reply(conn, g_now["id"], "rejected", ops_action="skip", expected_revision=g_now["revision"])
+
+        g_tpre = gj.hive_ops_gate_open(conn, "ops-r2", "Task pre_merge", "Hold", "echo 1", ops_timing="pre_merge",
+                                       gate_scope="task", task_id=t_blk["id"])
+        with self.assertRaises(ValueError) as wk2:
+            gj.hive_decision_update(conn, g_tpre["id"], gate_scope="swarm", expected_revision=g_tpre["revision"])
+        self.assertIn("exempts blocked task", str(wk2.exception))
+        gj.hive_decision_reply(conn, g_tpre["id"], "rejected", ops_action="skip", expected_revision=g_tpre["revision"])
+
+        # 3. post_merge resume checks explicit source_refs URL (including /files?w=1#diff) and unlinked tasks stay blocked
+        g_unlinked = gj.hive_ops_gate_open(conn, "ops-r2", "Unlinked post_merge", "Run after merge", "echo 1",
+                                           ops_timing="post_merge", task_id=t_blk["id"])
+        self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_blk["id"], is_resume=True)],
+                         [g_unlinked["id"]])
+        gj.hive_decision_reply(conn, g_unlinked["id"], "rejected", ops_action="skip", expected_revision=g_unlinked["revision"])
+
+        e_multi = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Multi PR', 'review', 'human', ?, 'codex', 'wetstone/drydock', 'feat/m', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_multi, "https://github.com/wetstone/drydock/pull/500")
+        gj.add_pr(conn, e_multi, "https://github.com/wetstone/drydock/pull/501")
+        conn.execute("UPDATE prs SET state = 'MERGED' WHERE number = 500")
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE number = 501")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_multi, t_blk["id"]))
+        conn.commit()
+        g_ref_merged = gj.hive_ops_gate_open(
+            conn, "ops-r2", "Post-merge for #500", "Delete cron", "kubectl delete cj x",
+            ops_timing="post_merge", task_id=t_blk["id"],
+            source_refs=[{"kind": "pr", "ref": "https://github.com/wetstone/drydock/pull/500/files?w=1#diff-abc"}],
+        )
+        # #500 is MERGED even though #501 on same effort is OPEN -> MUST stay blocked AND badge ONLY #500!
+        self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_blk["id"], is_resume=True)],
+                         [g_ref_merged["id"]])
+        brd_m = {p["number"]: p["ops_gates"] for p in gj.board(conn)["efforts"][0]["prs"]}
+        self.assertEqual([g["id"] for g in brd_m[500]], [g_ref_merged["id"]])
+        self.assertEqual(brd_m[501], [])
+        gj.hive_decision_reply(conn, g_ref_merged["id"], "rejected", ops_action="skip", expected_revision=g_ref_merged["revision"])
+
+        # 4. Drone repo override: task linked to other/repo#501 badges ONLY other/repo#501, NOT wetstone/drydock#501
+        e_ovr = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Override repo', 'review', 'human', ?, 'codex', 'other/repo', 'feat/o', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_ovr, "https://github.com/other/repo/pull/501")
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE url = 'https://github.com/other/repo/pull/501'")
+        t_ovr = gj.hive_task_create(conn, "ops-r2", "Override task", status="pr_open", harness="codex")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_ovr, t_ovr["id"]))
+        conn.commit()
+        g_ovr = gj.hive_ops_gate_open(conn, "ops-r2", "Override pre_merge", "Run op", "echo 1",
+                                      ops_timing="pre_merge", pr_number=501, task_id=t_ovr["id"])
+        brd_by_url = {p["url"]: [x["id"] for x in p["ops_gates"]]
+                      for e in gj.board(conn)["efforts"] for p in e["prs"]}
+        self.assertEqual(brd_by_url["https://github.com/other/repo/pull/501"], [g_ovr["id"]])
+        self.assertEqual(brd_by_url["https://github.com/wetstone/drydock/pull/501"], [])
+        gj.hive_decision_reply(conn, g_ovr["id"], "rejected", ops_action="skip", expected_revision=g_ovr["revision"])
+
+        # 5. Reservation rollback preserves a new task row as 'blocked' if a task-scoped ops gate references it
+        t_new = gj.hive_task_create(conn, "ops-r2", "New reserved", status="in_progress", harness="codex")
+        conn.execute("UPDATE hive_tasks SET launch_token = 'tok-new-1' WHERE id = ?", (t_new["id"],))
+        conn.commit()
+        g_ref_new = gj.hive_ops_gate_open(conn, "ops-r2", "Gate on new task", "Hold", "echo 1",
+                                          ops_timing="now", gate_scope="task", task_id=t_new["id"])
+        gj._rollback_reservation(conn, t_new["id"], "tok-new-1", None, "blocked during worktree prep")
+        t_after = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_new["id"],)).fetchone())
+        g_after = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (g_ref_new["id"],)).fetchone())
+        self.assertEqual(t_after["status"], "blocked")
+        self.assertEqual(t_after["launch_token"], "")
+        self.assertEqual(g_after["task_id"], t_new["id"])
+        gj.hive_decision_reply(conn, g_ref_new["id"], "rejected", ops_action="skip", expected_revision=g_ref_new["revision"])
+
+        # 6. Race test: gate opened DURING verify_worktree inside supervise_drone aborts BEFORE Popen!
+        wt_mid = self.tmp / "wt-mid-race"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "hive/mid-race", str(wt_mid), "HEAD"],
+                       check=True, capture_output=True)
+        mid_marker = self.tmp / "mid_race_ran.txt"
+        fake_mid = self._write_fake_bin("fake_mid_cx", f"from pathlib import Path\nPath({str(mid_marker)!r}).write_text('RAN')\n")
+        prev_cx = os.environ.get("GJ_CODEX_BIN")
+        os.environ["GJ_CODEX_BIN"] = fake_mid
+        self.addCleanup(lambda: os.environ.pop("GJ_CODEX_BIN", None) if prev_cx is None else os.environ.__setitem__("GJ_CODEX_BIN", prev_cx))
+
+        t_mid = gj.hive_task_create(conn, "ops-r2", "Mid-verify race", status="queued", harness="codex",
+                                    assignee="drone-mid", worktree=str(wt_mid), branch="hive/mid-race")
+        conn.execute("UPDATE hive_tasks SET status = 'in_progress', launch_token = 'tok-mid', repo_root = ?, log_path = ? WHERE id = ?",
+                     (str(self.repo), str(self.tmp / "mid.jsonl"), t_mid["id"]))
+        conn.commit()
+        orig_verify = gj.verify_worktree
+        opened_mid = []
+
+        def verify_and_open_gate(repo_r, wt_p, expected_branch=""):
+            res = orig_verify(repo_r, wt_p, expected_branch=expected_branch)
+            c2 = gj.db()
+            try:
+                opened_mid.append(gj.hive_ops_gate_open(c2, "ops-r2", "Mid-verify gate", "Stop launch", "echo stop"))
+            finally:
+                c2.close()
+            return res
+
+        gj.verify_worktree = verify_and_open_gate
+        try:
+            gj.supervise_drone(t_mid["id"], token="tok-mid")
+        finally:
+            gj.verify_worktree = orig_verify
+        self.assertEqual(len(opened_mid), 1)
+        self.assertFalse(mid_marker.exists(), "harness binary MUST NOT run when gate opened during verify_worktree")
+        mid_row = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_mid["id"],)).fetchone())
+        self.assertEqual(mid_row["status"], "blocked")
+        self.assertEqual(mid_row["launch_token"], "")
+        self.assertIsNone(mid_row["pid"])
+        self.assertIn("blocked by manual ops gate #%d" % opened_mid[0]["id"], mid_row["blocker"])
+
+        # 7. decision-wait --since honors active authorized cursor, prints completion evidence alongside Overmind reply,
+        #    and swarm-wait --since wakes on reopen-with-reply where decided_at IS NULL
+        g_w = opened_mid[0]
+        auth_w = gj.hive_decision_reply(conn, g_w["id"], "approved", ops_action="authorize",
+                                        reply="Go run it", expected_revision=g_w["revision"])
+        # decision-wait --since <auth_w.decided_at> MUST time out (exit 2) while unchanged authorized
+        with self.assertRaises(SystemExit) as wait_to:
+            with contextlib.redirect_stdout(io.StringIO()):
+                gj.cmd_decision_wait(type("A", (), {
+                    "decision_id": g_w["id"], "since": auth_w["decided_at"], "timeout": -1, "interval": 0.01,
+                })())
+        self.assertEqual(wait_to.exception.code, 2)
+        # Agent completes -> decision-wait wakes and prints BOTH Verification evidence AND Overmind reply
+        gj.hive_ops_gate_complete(conn, g_w["id"], "Verified 200 OK", expected_authorization_seq=auth_w["authorized_seq"])
+        out_dw = io.StringIO()
+        with contextlib.redirect_stdout(out_dw):
+            gj.cmd_decision_wait(type("A", (), {
+                "decision_id": g_w["id"], "since": auth_w["decided_at"], "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("Verification evidence:\nVerified 200 OK", out_dw.getvalue())
+        self.assertIn("Overmind reply:\nGo run it", out_dw.getvalue())
+
+        # Reopen with reply wakes swarm-wait --since <ts_before_reopen> even though decided_at is NULL
+        g_re = gj.hive_ops_gate_open(conn, "ops-r2", "Reopen wait test", "Check", "echo 1", ops_timing="cleanup")
+        d_disc = gj.hive_decision_reply(conn, g_re["id"], "discussing", ops_action="discuss", reply="Need change",
+                                        expected_revision=g_re["revision"])
+        ts_before_reopen = d_disc["decided_at"]
+        gj.hive_decision_reply(conn, g_re["id"], "open", reply="Reopened with new note",
+                               expected_revision=d_disc["revision"])
+        out_sw_ts = io.StringIO()
+        with contextlib.redirect_stdout(out_sw_ts):
+            gj.cmd_swarm_wait(type("A", (), {
+                "swarm": "ops-r2", "since": ts_before_reopen, "since_rev": None, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("Reopened with new note", out_sw_ts.getvalue())
+
+        # 8. Node VM: multiword fence info strings (`bash title=deploy`) + footSig updates data-dec-rev on comment rev bump
+        if shutil.which("node"):
+            ui_dir = Path(gj.__file__).resolve().parent / "ui"
+            script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const uiDir = process.argv[1];
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const sandbox = { window: {}, document: { activeElement: null, querySelectorAll: () => [] }, console, setTimeout, clearTimeout };
+sandbox.window.HiveUI = {};
+vm.createContext(sandbox);
+for (const f of ['hive_icons.js', 'hive_topology.js', 'hive_panels.js', 'hive_evolution.js']) {
+  vm.runInContext(fs.readFileSync(path.join(uiDir, f), 'utf8'), sandbox, { filename: f });
+}
+const md = "Deploy:\n```bash title=deploy\nkubectl apply -f deploy.yaml\n```\nRollback:\n```bash title=rollback\nkubectl rollout undo deploy/api\n```";
+const segs = sandbox.window.HiveUI.parseCommandSegments(md);
+const codes = segs.filter(s => s.kind === 'code');
+if (codes.length !== 2 || codes[0].code !== 'kubectl apply -f deploy.yaml' || codes[1].code !== 'kubectl rollout undo deploy/api') {
+  throw new Error('multiword fence info string misparsed: ' + JSON.stringify(segs));
+}
+
+// Verify triage card copies ONLY block #1 (deploy), NOT rollback
+const fakeEl = { innerHTML: '', scrollTop: 0, contains: () => false, querySelectorAll: () => [] };
+const host = {
+  $: () => fakeEl, esc, ago: () => 'now', clip: s => s, prChip: () => '', getRepFilter: () => 'all',
+  isDecisionPending: () => false, openDrawerHtml: () => {}, getHiveData: () => null,
+};
+const gate = {
+  id: 88, kind: 'ops', title: 'Multiword fence', summary: 'Run deploy.',
+  ops_timing: 'pre_merge', gate_scope: 'swarm', ops_state: 'pending', status: 'open',
+  revision: 1, proposal_rev: 1, created_at: 1000, commands_md: md, verify_md: 'ok',
+  swarm_name: 'ops-r2', comments: [], lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] },
+};
+sandbox.window.HiveUI.panels.renderHive({
+  swarms: [], open_ops_gates: [gate], recent_ops_gates: [], open_decisions: [], recent_decisions: [],
+  open_signals: [], reports: [], ci_failures: [],
+  summary: { total_supply: 0, max_supply: 4, open_ops_gates: 1, open_decisions: 0, open_signals: 0, unread_reports: 0, merge_gate_prs: 0 },
+}, '', host);
+if (!fakeEl.innerHTML.includes('data-v="kubectl apply -f deploy.yaml"') || fakeEl.innerHTML.includes('data-v="kubectl rollout undo')) {
+  throw new Error('triage card multiword fence copied wrong block: ' + fakeEl.innerHTML);
+}
+
+// Verify drawer footSig updates data-dec-rev when progress comment increments revision (proposal_rev unchanged)
+const drawerEls = {
+  '.z-evo-head': { innerHTML: '' },
+  '.z-evo-notice': { innerHTML: '' },
+  '.z-evo-body': { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] },
+  '.z-evo-foot-wrap': { innerHTML: '', querySelector: () => null },
+};
+const fakeDrawer = { querySelector: sel => drawerEls[sel] || null, addEventListener: () => {} };
+sandbox.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+sandbox.fetch = () => new Promise(() => {});
+sandbox.window.HiveUI.evolution.open(88, Object.assign({}, host, {
+  $: id => id === 'drawer' ? fakeDrawer : fakeEl,
+  getHiveData: () => ({ open_ops_gates: [gate] }),
+}));
+if (!drawerEls['.z-evo-foot-wrap'].innerHTML.includes('data-dec-rev="1"')) {
+  throw new Error('expected initial data-dec-rev="1"');
+}
+// Sync refreshed payload with revision=2, proposal_rev=1 (progress comment added)
+const updatedGate = Object.assign({}, gate, { revision: 2, comments: [{ author: 'overlord', role: 'agent', status: 'comment', body: 'Ready', at: 1005 }] });
+sandbox.window.HiveUI.evolution.sync({ open_ops_gates: [updatedGate] });
+if (!drawerEls['.z-evo-foot-wrap'].innerHTML.includes('data-dec-rev="2"')) {
+  throw new Error('footSig did not refresh data-dec-rev to 2 after comment revision bump: ' + drawerEls['.z-evo-foot-wrap'].innerHTML);
+}
+console.log('ROUND2_UI_OK');
+"""
+            r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertIn("ROUND2_UI_OK", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
