@@ -2861,6 +2861,8 @@ const numBad = icons.glyph('pr', { size: '16" onerror="x', x: 'bad', y: Infinity
 ok(numBad.includes('width="14" height="14"') && !numBad.includes('onerror') && !numBad.includes(' x=') && !numBad.includes(' y=') && !numBad.includes('<script>'), 'numeric sanitization failed: ' + numBad);
 const numGood = icons.glyph('copy', { size: 20, x: 4, y: -2, title: 'Copy <it>' });
 ok(numGood.includes('width="20" height="20" x="4" y="-2"') && numGood.includes('role="img"><title>Copy &lt;it&gt;</title>'), 'valid glyph attrs failed: ' + numGood);
+const rectGlyph = icons.glyph('copy', { size: 19, width: 30, height: 22 });
+ok(rectGlyph.includes('width="30" height="22"'), 'non-square vector glyph failed: ' + rectGlyph);
 
 // Prototype keys never reach Object.prototype through the caste / portrait / glyph / label maps
 for (const pk of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty', 'isPrototypeOf']) {

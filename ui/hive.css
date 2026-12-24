@@ -440,7 +440,7 @@ body.view-hive .chip.z-model { font-family: var(--mono); font-size: 10px; }
 
 .z-supply-strip { display: flex; align-items: center; gap: 5px 8px; flex-wrap: wrap; min-width: 0; }
 .z-pips {
-  display: inline-flex; align-items: center; gap: 3px; padding: 3px;
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 3px; padding: 3px;
   flex: none; max-width: 100%;
   border: 1px solid var(--z-amber-dim);
   border-radius: 4px;
@@ -966,7 +966,6 @@ aside.wide .z-insp-tabs .tab.on, aside.wide .z-insp-tabs .tab.on:hover {
   /* the title takes the first line; the caste icon, label, and status chips wrap beneath it */
   .hive .dtitle { order: -1; flex-basis: 100%; min-width: 0; }
   .z-supply-strip { flex-basis: 100%; }
-  .z-pips { flex-wrap: wrap; }
   .z-pip { width: 24px; height: 28px; }
   .z-pip-ico { width: 18px; height: 18px; }
   .z-swarm-console { gap: 8px; padding: 4px 6px 4px 4px; }

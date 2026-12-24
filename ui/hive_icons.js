@@ -211,10 +211,10 @@
   }
 
   function svg(body, o, cls, defSize, defTitle) {
-    const size = dim(o.size, defSize);
+    const { w, h } = dims(o, defSize);
     const title = titleOf(o, defTitle);
     const a11y = title ? ` role="img"><title>${esc(title)}</title>` : ' aria-hidden="true" focusable="false">';
-    return `<svg class="${tokens(cls, o.class, o.cls)}" width="${size}" height="${size}"${coord('x', o.x)}${coord('y', o.y)}`
+    return `<svg class="${tokens(cls, o.class, o.cls)}" width="${w}" height="${h}"${coord('x', o.x)}${coord('y', o.y)}`
       + ` viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"`
       + `${a11y}${body}</svg>`;
   }
