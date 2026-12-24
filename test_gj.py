@@ -5015,6 +5015,26 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
       throw new Error('pendingDocIdx survived past first valid sync after settled GET');
     }
     onCloseFn();
+
+    const baseFinFocus = { ...freshDocDec, id: 21 };
+    const staleFinFocus = { ...staleDocDec, id: 21, lineage: baseFinFocus.lineage };
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [baseFinFocus], recent_decisions: [] });
+    const pSeed21 = evo.open(21, sandbox.window.HiveHost);
+    pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => baseFinFocus });
+    await pSeed21;
+    listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+    onCloseFn();
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [staleFinFocus], recent_decisions: [] });
+    focusHits = 0;
+    const pFinFocus = evo.open(21, sandbox.window.HiveHost, { focusReply: true });
+    pending[pending.length - 1].reject(new Error('temporary network failure'));
+    await pFinFocus;
+    evo.sync({ open_decisions: [], recent_decisions: [{ ...baseFinFocus, revision: 5, status: 'revised' }] });
+    evo.sync({ open_decisions: [{ ...baseFinFocus, revision: 6, proposal_rev: 3, status: 'open' }], recent_decisions: [] });
+    if (focusHits !== 0) {
+      throw new Error('pendingFocusReply survived past first valid sync after settled GET: ' + focusHits);
+    }
+    onCloseFn();
   }
   footPart.querySelector = () => null;
 
