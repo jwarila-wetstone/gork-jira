@@ -2599,6 +2599,8 @@ HIVE_SCHEMA_STMTS = (
         recommendation    TEXT NOT NULL DEFAULT '',
         source_refs_json  TEXT NOT NULL DEFAULT '[]',
         comments_json     TEXT NOT NULL DEFAULT '[]',
+        revision          INTEGER NOT NULL DEFAULT 1,
+        proposal_rev      INTEGER NOT NULL DEFAULT 1,
         status            TEXT NOT NULL DEFAULT 'open'
                           CHECK(status IN ('open','discussing','approved','rejected','revised')),
         overmind_reply    TEXT NOT NULL DEFAULT '',
@@ -2667,17 +2669,21 @@ def ensure_hive_schema(conn):
                 ("options_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("source_refs_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("comments_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("proposal_rev", "INTEGER NOT NULL DEFAULT 1"),
             )),
         )
-        pending = []
-        for tbl, migrations in table_migrations:
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(%s)" % tbl)}
-            for c, decl in migrations:
-                if c not in cols:
-                    pending.append((tbl, c, decl))
-        if pending:
+        def _missing_cols():
+            out = []
+            for tbl, migrations in table_migrations:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(%s)" % tbl)}
+                for c, decl in migrations:
+                    if c not in cols:
+                        out.append((tbl, c, decl))
+            return out
+        if _missing_cols():
             with _ImmediateTx(conn):
-                for tbl, c, decl in pending:
+                for tbl, c, decl in _missing_cols():
                     conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
         return
     with _ImmediateTx(conn):
@@ -3270,26 +3276,75 @@ def hive_signal_resolve(conn, signal_id, resolution=""):
     return dict(conn.execute("SELECT * FROM hive_signals WHERE id = ?", (int(signal_id),)).fetchone())
 
 
+class DecisionConflictError(ValueError):
+    """Raised when a decision reply targets a stale proposal revision."""
+
+
 DECISION_DOC_EXTS = frozenset({".md", ".markdown", ".txt"})
 DECISION_DOC_MAX_BYTES = 131072
 DECISION_REF_KINDS = ("doc", "pr", "task", "commit", "url")
+DECISION_REPO_ROOTS = None  # optional tuple of Path/str overrides for server-trusted repo parents
+_ASCII_INT_RE = re.compile(r"^[0-9]{1,10}$")
 _DOC_ABS_RE = re.compile(r"(?:/|~/)[^\s`\"'()<>]+\.(?:md|markdown|txt)\b", re.I)
 _DOC_REF_RE = re.compile(r"(?<![A-Za-z0-9_/-])((?:/|~/)?[A-Za-z0-9._/-]+\.(?:md|markdown|txt))\b", re.I)
-_TASK_REF_RE = re.compile(r"\btask\s+#(\d+)\b", re.I)
-_PR_REF_RE = re.compile(r"\bPR\s+#(\d+)\b")
+_TASK_REF_RE = re.compile(r"\btask\s+#([0-9]{1,10})\b", re.I)
+_PR_REF_RE = re.compile(r"\bPR\s+#([0-9]{1,10})\b")
+
+
+def _parse_ascii_int(raw, min_val=1, max_val=2147483647):
+    s = str(raw if raw is not None else "").strip()
+    if not _ASCII_INT_RE.match(s):
+        return None
+    n = int(s)
+    return n if min_val <= n <= max_val else None
+
+
+def _trusted_repo_parents():
+    if DECISION_REPO_ROOTS is not None:
+        raw_parents = list(DECISION_REPO_ROOTS)
+    else:
+        raw_parents = [HOME / "source", Path(__file__).resolve().parent]
+        env_roots = os.environ.get("GJ_DOC_ROOTS", "").strip()
+        if env_roots:
+            raw_parents.extend(p for p in env_roots.split(os.pathsep) if p.strip())
+    roots, seen = [], set()
+    for p in raw_parents:
+        try:
+            real = os.path.realpath(os.path.expanduser(str(p)))
+        except OSError:
+            continue
+        if real in ("/", os.path.realpath(str(HOME))) or real in seen or not os.path.isdir(real):
+            continue
+        seen.add(real)
+        roots.append(real)
+    return roots
+
+
+def _validated_doc_repo(repo_root):
+    if not repo_root:
+        return ""
+    try:
+        real = os.path.realpath(os.path.expanduser(str(repo_root)))
+    except OSError:
+        return ""
+    if real in ("/", os.path.realpath(str(HOME))) or not os.path.isdir(real):
+        return ""
+    if not (Path(real) / ".git").exists():
+        return ""
+    parents = _trusted_repo_parents()
+    if not _path_in_roots(real, parents):
+        return ""
+    return real
 
 
 def decision_doc_roots(repo_root=""):
-    roots = []
-    candidates = []
-    if repo_root:
-        candidates.append(Path(repo_root))
-    candidates.extend((
+    roots, seen = [], set()
+    valid_repo = _validated_doc_repo(repo_root)
+    candidates = ([valid_repo] if valid_repo else []) + [
         HOME / ".codex" / "visualizations",
         HOME / ".gemini" / "antigravity" / "brain",
         HOME / ".claude" / "plans",
-    ))
-    seen = set()
+    ]
     for c in candidates:
         try:
             real = os.path.realpath(os.path.expanduser(str(c)))
@@ -3324,7 +3379,25 @@ def _norm_decision_options(options):
     if options is None:
         return []
     items = _parse_json_list(options) if isinstance(options, str) else (options if isinstance(options, list) else [])
-    out = []
+    out, seen_ids = [], set()
+
+    def _alloc_id(preferred):
+        cand = str(preferred or "").strip()[:16]
+        if cand and cand.upper() not in seen_ids:
+            seen_ids.add(cand.upper())
+            return cand
+        for idx in range(26):
+            letter = chr(65 + idx)
+            if letter not in seen_ids:
+                seen_ids.add(letter)
+                return letter
+        n = 1
+        while ("O%d" % n) in seen_ids:
+            n += 1
+        tag = "O%d" % n
+        seen_ids.add(tag)
+        return tag
+
     for i, item in enumerate(items[:8]):
         if not isinstance(item, dict):
             continue
@@ -3332,7 +3405,7 @@ def _norm_decision_options(options):
         summary = str(item.get("summary") or "").strip()[:1200]
         if not title and not summary:
             continue
-        opt_id = str(item.get("id") or chr(65 + i)).strip()[:16] or chr(65 + i)
+        opt_id = _alloc_id(item.get("id") or chr(65 + i))
         pros = [str(x).strip()[:280] for x in (item.get("pros") or []) if isinstance(x, (str, int, float)) and str(x).strip()][:8]
         cons = [str(x).strip()[:280] for x in (item.get("cons") or []) if isinstance(x, (str, int, float)) and str(x).strip()][:8]
         scope = str(item.get("scope") or "").strip()[:280]
@@ -3379,7 +3452,7 @@ def _norm_decision_refs(source_refs):
                     kind = "url"
                 elif Path(ref).suffix.lower() in DECISION_DOC_EXTS:
                     kind = "doc"
-                elif ref.lstrip("#").isdigit():
+                elif _parse_ascii_int(ref.lstrip("#")) is not None:
                     kind = "task"
                 else:
                     kind = "commit"
@@ -3400,6 +3473,51 @@ def _path_in_roots(real_path, roots):
     return False
 
 
+def _matching_root(real_path, roots):
+    best = ""
+    for root in roots:
+        try:
+            if os.path.commonpath([real_path, root]) == root and len(root) > len(best):
+                best = root
+        except ValueError:
+            continue
+    return best
+
+
+def _open_regular_under_root(root, rel_parts):
+    """Walk from a trusted root dir_fd with O_NOFOLLOW on every segment and O_NONBLOCK on the leaf."""
+    if not rel_parts or any(p in ("", ".", "..") or "/" in p or "\\" in p or "\x00" in p for p in rel_parts):
+        return None
+    if Path(rel_parts[-1]).suffix.lower() not in DECISION_DOC_EXTS:
+        return None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    step_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    leaf_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    cur_fd = None
+    try:
+        cur_fd = os.open(root, dir_flags)
+        for part in rel_parts[:-1]:
+            nxt = os.open(part, step_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt
+        leaf_fd = os.open(rel_parts[-1], leaf_flags, dir_fd=cur_fd)
+        os.close(cur_fd)
+        cur_fd = None
+        try:
+            st = os.fstat(leaf_fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(leaf_fd)
+                return None
+            return leaf_fd
+        except OSError:
+            os.close(leaf_fd)
+            return None
+    except OSError:
+        if cur_fd is not None:
+            os.close(cur_fd)
+        return None
+
+
 def _resolve_doc_candidate(raw_ref, repo_root="", spec_paths=(), roots=None):
     ref = str(raw_ref or "").strip()
     if not ref or "\x00" in ref or Path(ref).suffix.lower() not in DECISION_DOC_EXTS:
@@ -3407,41 +3525,66 @@ def _resolve_doc_candidate(raw_ref, repo_root="", spec_paths=(), roots=None):
     allowed = decision_doc_roots(repo_root) if roots is None else roots
     if not allowed:
         return ""
-    candidates = []
-    if ref.startswith(("/", "~/")):
-        candidates.append(os.path.expanduser(ref))
-    else:
-        if repo_root:
-            candidates.append(os.path.join(repo_root, ref))
-        if ".." not in Path(ref).parts:
-            tail = "/" + ref.lstrip("./")
-            base = Path(ref).name
-            for sp in spec_paths:
-                if sp.endswith(tail) or Path(sp).name == base:
-                    candidates.append(sp)
-    for cand in candidates:
+    valid_repo = _validated_doc_repo(repo_root)
+
+    def _validate(cand):
         try:
             real = os.path.realpath(cand)
             if Path(real).suffix.lower() not in DECISION_DOC_EXTS:
-                continue
-            if not _path_in_roots(real, allowed):
-                continue
-            st = os.stat(real)
-            if stat.S_ISREG(st.st_mode):
-                return real
+                return ""
+            root = _matching_root(real, allowed)
+            if not root:
+                return ""
+            rel_parts = Path(os.path.relpath(real, root)).parts
+            fd = _open_regular_under_root(root, rel_parts)
+            if fd is None:
+                return ""
+            os.close(fd)
+            return real
         except OSError:
-            continue
-    return ""
+            return ""
+
+    if ref.startswith(("/", "~/")):
+        return _validate(os.path.expanduser(ref))
+
+    if valid_repo:
+        found = _validate(os.path.join(valid_repo, ref))
+        if found:
+            return found
+
+    if ".." in Path(ref).parts:
+        return ""
+
+    norm_rel = ref.lstrip("./")
+    if "/" in norm_rel:
+        # Qualified relative path: require exact suffix match in spec_paths (no basename fallback).
+        tail = "/" + norm_rel
+        matches = []
+        for sp in spec_paths:
+            if sp.endswith(tail):
+                v = _validate(sp)
+                if v and v not in matches:
+                    matches.append(v)
+        return matches[0] if len(matches) == 1 else ""
+
+    # Bare filename: resolve only when it uniquely matches one readable spec_path.
+    matches = []
+    for sp in spec_paths:
+        if Path(sp).name == norm_rel:
+            v = _validate(sp)
+            if v and v not in matches:
+                matches.append(v)
+    return matches[0] if len(matches) == 1 else ""
 
 
 def _display_doc_path(real_path, repo_root=""):
     if not real_path:
         return ""
-    if repo_root:
+    valid_repo = _validated_doc_repo(repo_root)
+    if valid_repo:
         try:
-            r_root = os.path.realpath(repo_root)
-            if os.path.commonpath([real_path, r_root]) == r_root:
-                return os.path.relpath(real_path, r_root)
+            if os.path.commonpath([real_path, valid_repo]) == valid_repo:
+                return os.path.relpath(real_path, valid_repo)
         except ValueError:
             pass
     try:
@@ -3463,15 +3606,14 @@ def load_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_MAX_BYTES)
         canon = os.path.realpath(real_path)
     except OSError:
         return None
-    if Path(canon).suffix.lower() not in DECISION_DOC_EXTS or not _path_in_roots(canon, allowed):
+    root = _matching_root(canon, allowed)
+    if not root or Path(canon).suffix.lower() not in DECISION_DOC_EXTS:
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = None
+    rel_parts = Path(os.path.relpath(canon, root)).parts
+    fd = _open_regular_under_root(root, rel_parts)
+    if fd is None:
+        return None
     try:
-        fd = os.open(canon, flags)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
         chunks = []
         remaining = max_bytes + 1
         while remaining > 0:
@@ -3484,8 +3626,7 @@ def load_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_MAX_BYTES)
     except OSError:
         return None
     finally:
-        if fd is not None:
-            os.close(fd)
+        os.close(fd)
     truncated = len(raw) > max_bytes
     if truncated:
         raw = raw[:max_bytes]
@@ -3507,6 +3648,19 @@ def load_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_MAX_BYTES)
     return {"content": text, "truncated": truncated, "bytes": len(raw)}
 
 
+def _swarm_github_repo(repo_root, swarm_tasks=()):
+    for t in (swarm_tasks or ()):
+        for p in (t.get("prs") or ()):
+            if p.get("repo"):
+                return p["repo"]
+    if repo_root and os.path.isdir(repo_root):
+        remote = run(["git", "remote", "get-url", "origin"], cwd=repo_root) or ""
+        m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", remote.strip())
+        if m:
+            return m.group(1)
+    return ""
+
+
 def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=False):
     d = dict(row)
     sw = swarm or {}
@@ -3519,6 +3673,8 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     d["overlord_resume"] = "conversation://%s" % sw["overlord_session"] if sw.get("overlord_session") else ""
     d["summary"] = d.get("summary") or ""
     d["current_md"] = d.get("current_md") or ""
+    d["revision"] = int(d.get("revision") or 1)
+    d["proposal_rev"] = int(d.get("proposal_rev") or 1)
     d["options"] = _norm_decision_options(d.get("options_json"))
     explicit_refs = _norm_decision_refs(d.get("source_refs_json"))
     d["source_refs"] = explicit_refs
@@ -3526,6 +3682,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     if not comments and d.get("overmind_reply"):
         comments = [{
             "author": "overmind",
+            "role": "human",
             "status": d.get("status") or "discussing",
             "body": d["overmind_reply"],
             "at": d.get("decided_at") or d.get("created_at") or 0,
@@ -3533,6 +3690,8 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     d["comments"] = comments
 
     tasks_by_id = {int(t["id"]): t for t in (swarm_tasks or [])}
+    swarm_effort_ids = {int(t["effort_id"]) for t in (swarm_tasks or []) if t.get("effort_id")}
+    swarm_repo_slug = _swarm_github_repo(repo_root, swarm_tasks)
     spec_paths = []
     for t in (swarm_tasks or []):
         for sp in _DOC_ABS_RE.findall(t.get("spec") or ""):
@@ -3548,7 +3707,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     commits_out, seen_commits = [], set()
 
     def add_task(tid, primary=False):
-        if tid in seen_tasks or tid not in tasks_by_id:
+        if tid is None or tid in seen_tasks or tid not in tasks_by_id:
             return
         seen_tasks.add(tid)
         t = tasks_by_id[tid]
@@ -3580,11 +3739,18 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         })
 
     def add_pr_number(num, label_override=""):
-        cands = prs_by_num.get(int(num)) or []
+        if num is None:
+            return
+        cands = prs_by_num.get(num) or []
         if not cands:
             return
-        chosen = next((p for p in cands if repo_name and (p.get("repo") or "").endswith("/" + repo_name)), cands[0])
-        add_pr_row(chosen, label_override=label_override)
+        matches = []
+        if swarm_repo_slug:
+            matches = [p for p in cands if (p.get("repo") or "").lower() == swarm_repo_slug.lower()]
+        if not matches and swarm_effort_ids:
+            matches = [p for p in cands if p.get("effort_id") in swarm_effort_ids]
+        if len(matches) == 1:
+            add_pr_row(matches[0], label_override=label_override)
 
     def add_doc(raw_ref, label="", inferred=False):
         real = _resolve_doc_candidate(raw_ref, repo_root=repo_root, spec_paths=spec_paths, roots=allowed_roots)
@@ -3606,8 +3772,9 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         docs_out.append(entry)
 
     if d.get("task_id"):
-        add_task(int(d["task_id"]), primary=True)
-        primary_t = tasks_by_id.get(int(d["task_id"]))
+        tid0 = _parse_ascii_int(d["task_id"])
+        add_task(tid0, primary=True)
+        primary_t = tasks_by_id.get(tid0) if tid0 is not None else None
         if primary_t:
             for sp in _DOC_ABS_RE.findall(primary_t.get("spec") or ""):
                 add_doc(sp.rstrip(".,;:"), inferred=True)
@@ -3615,15 +3782,13 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     for ref in explicit_refs:
         k, val, lbl = ref["kind"], ref["ref"], ref["label"]
         if k == "task":
-            digits = val.lstrip("#")
-            if digits.isdigit():
-                add_task(int(digits))
+            add_task(_parse_ascii_int(val.lstrip("#")))
         elif k == "pr":
             url = _safe_http_url(val)
             m = PR_RE.search(val)
             if url:
                 if url not in seen_prs:
-                    num = int(m.group(2)) if m else None
+                    num = _parse_ascii_int(m.group(2)) if m else None
                     matched = next((p for p in (prs_by_num.get(num) or []) if p.get("url") == url), None) if num else None
                     if matched:
                         add_pr_row(matched, label_override=lbl if lbl != val else "")
@@ -3631,8 +3796,8 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
                         seen_prs.add(url)
                         prs_out.append({"label": lbl if lbl != val else ("PR #%s" % num if num else val),
                                         "number": num, "repo": m.group(1) if m else "", "state": "", "title": "", "url": url})
-            elif val.lstrip("#").isdigit():
-                add_pr_number(int(val.lstrip("#")), label_override=lbl)
+            else:
+                add_pr_number(_parse_ascii_int(val.lstrip("#")), label_override=lbl)
         elif k == "doc":
             add_doc(val, label=lbl, inferred=False)
         elif k == "url":
@@ -3650,9 +3815,9 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         d.get("options_md"), d.get("recommendation"),
     )))
     for m in _TASK_REF_RE.findall(corpus):
-        add_task(int(m))
+        add_task(_parse_ascii_int(m))
     for m in _PR_REF_RE.findall(corpus):
-        add_pr_number(int(m))
+        add_pr_number(_parse_ascii_int(m))
     for m in _DOC_REF_RE.findall(corpus):
         add_doc(m, inferred=True)
 
@@ -3680,7 +3845,7 @@ def hive_decision_get(conn, decision_id, include_real_paths=False):
         prs_by_effort.setdefault(pd["effort_id"], []).append(pd)
         prs_by_num.setdefault(int(pd["number"]), []).append(pd)
     stasks = []
-    for tr in conn.execute("SELECT * FROM hive_tasks WHERE swarm_id = ? ORDER BY id DESC", (row["swarm_id"],)):
+    for tr in conn.execute("SELECT * FROM hive_tasks WHERE swarm_id = ? ORDER BY priority ASC, id DESC", (row["swarm_id"],)):
         td = dict(tr)
         td["prs"] = prs_by_effort.get(td["effort_id"], []) if td.get("effort_id") else []
         stasks.append(td)
@@ -3700,8 +3865,8 @@ def hive_decision_open(conn, swarm_ref, title, context_md, options_md="", recomm
     t = now()
     did = conn.execute(
         "INSERT INTO hive_decisions(swarm_id, task_id, title, summary, context_md, current_md, "
-        "options_md, options_json, recommendation, source_refs_json, comments_json, status, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'open', ?)",
+        "options_md, options_json, recommendation, source_refs_json, comments_json, revision, proposal_rev, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 1, 1, 'open', ?)",
         (sw["id"], tid, title, (summary or "").strip(), context_md.strip(), (current_md or "").strip(),
          (options_md or "").strip(), json.dumps(norm_opts, ensure_ascii=False),
          (recommendation or "").strip(), json.dumps(norm_refs, ensure_ascii=False), t)).lastrowid
@@ -3709,7 +3874,7 @@ def hive_decision_open(conn, swarm_ref, title, context_md, options_md="", recomm
     return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
 
 
-def hive_decision_reply(conn, decision_id, status, reply="", author="overmind"):
+def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_rev=None):
     ensure_hive_schema(conn)
     if status not in HIVE_DECISION_STATUSES:
         raise ValueError("decision status must be one of: %s" % ", ".join(HIVE_DECISION_STATUSES))
@@ -3719,24 +3884,34 @@ def hive_decision_reply(conn, decision_id, status, reply="", author="overmind"):
         row = conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (int(decision_id),)).fetchone()
         if not row:
             raise ValueError("no decision #%s" % decision_id)
+        cur_prop_rev = int(row["proposal_rev"] or 1)
+        if expected_proposal_rev is not None and int(expected_proposal_rev) != cur_prop_rev:
+            raise DecisionConflictError(
+                "decision #%s was revised (rev %d != %d); reload and review before deciding"
+                % (decision_id, cur_prop_rev, int(expected_proposal_rev))
+            )
         comments = _parse_json_list(row["comments_json"])
         if not comments and row["overmind_reply"]:
             comments.append({
                 "author": "overmind",
+                "role": "human",
                 "status": row["status"],
                 "body": row["overmind_reply"],
                 "at": row["decided_at"] or row["created_at"],
             })
         if clean_reply or status in ("approved", "rejected", "revised"):
             comments.append({
-                "author": (author or "overmind").strip() or "overmind",
+                "author": "overmind",
+                "role": "human",
                 "status": status,
                 "body": clean_reply,
                 "at": t,
             })
+        next_rev = int(row["revision"] or 1) + 1
         conn.execute(
-            "UPDATE hive_decisions SET status = ?, overmind_reply = ?, comments_json = ?, decided_at = ? WHERE id = ?",
-            (status, clean_reply, json.dumps(comments, ensure_ascii=False), t, int(decision_id)))
+            "UPDATE hive_decisions SET status = ?, overmind_reply = ?, comments_json = ?, "
+            "revision = ?, decided_at = ? WHERE id = ?",
+            (status, clean_reply, json.dumps(comments, ensure_ascii=False), next_rev, t, int(decision_id)))
     return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (int(decision_id),)).fetchone())
 
 
@@ -3745,11 +3920,19 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
                          recommendation=None, source_refs=None, reopen=False):
     ensure_hive_schema(conn)
     clean_comment = (comment or "").strip()
+    clean_author = (author or "overlord").strip() or "overlord"
+    if clean_author.lower() == "overmind" or clean_author.lower().startswith("overmind:"):
+        raise ValueError("author 'overmind' is reserved for human replies")
+    substantive = any(v is not None for v in (
+        title, summary, context_md, current_md, options, options_md, recommendation, source_refs,
+    ))
     t = now()
     with _ImmediateTx(conn):
         row = conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (int(decision_id),)).fetchone()
         if not row:
             raise ValueError("no decision #%s" % decision_id)
+        if row["status"] == "approved" and (substantive or reopen):
+            raise ValueError("cannot modify or reopen an approved decision; open a new decision instead")
         updates, params = [], []
         if title is not None:
             clean_title = str(title).strip()
@@ -3769,12 +3952,16 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
         if current_md is not None:
             updates.append("current_md = ?")
             params.append(str(current_md).strip())
-        if options_md is not None:
-            updates.append("options_md = ?")
-            params.append(str(options_md).strip())
         if options is not None:
             updates.append("options_json = ?")
             params.append(json.dumps(_norm_decision_options(options), ensure_ascii=False))
+            if options_md is None:
+                updates.append("options_md = ''")
+        if options_md is not None:
+            updates.append("options_md = ?")
+            params.append(str(options_md).strip())
+            if options is None:
+                updates.append("options_json = '[]'")
         if recommendation is not None:
             updates.append("recommendation = ?")
             params.append(str(recommendation).strip())
@@ -3786,22 +3973,30 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
             if not comments and row["overmind_reply"]:
                 comments.append({
                     "author": "overmind",
+                    "role": "human",
                     "status": row["status"],
                     "body": row["overmind_reply"],
                     "at": row["decided_at"] or row["created_at"],
                 })
             comments.append({
-                "author": (author or "overlord").strip() or "overlord",
+                "author": clean_author,
+                "role": "agent",
                 "status": "comment",
                 "body": clean_comment,
                 "at": t,
             })
             updates.append("comments_json = ?")
             params.append(json.dumps(comments, ensure_ascii=False))
-        if reopen and row["status"] in ("discussing", "revised", "rejected"):
+        did_reopen = bool(reopen and row["status"] in ("discussing", "revised", "rejected"))
+        if did_reopen:
             updates.append("status = 'open'")
         if not updates:
             raise ValueError("provide at least one field or comment to update")
+        updates.append("revision = ?")
+        params.append(int(row["revision"] or 1) + 1)
+        if substantive or did_reopen:
+            updates.append("proposal_rev = ?")
+            params.append(int(row["proposal_rev"] or 1) + 1)
         params.append(int(decision_id))
         conn.execute("UPDATE hive_decisions SET %s WHERE id = ?" % ", ".join(updates), params)
     return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (int(decision_id),)).fetchone())
@@ -6136,7 +6331,13 @@ async function refresh() {
 }
 async function post(path, body) {
   const r = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
-  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+  if (!r.ok) {
+    const payload = await r.json().catch(() => ({}));
+    const err = new Error(payload.error || r.statusText);
+    err.status = r.status;
+    err.body = payload;
+    throw err;
+  }
   return r.json();
 }
 
@@ -6207,11 +6408,24 @@ const pendingDecisions = new Set();
 async function submitDecision(id, status, btn) {
   const key = String(id);
   if (pendingDecisions.has(key)) return;
-  const inp = document.querySelector(`[data-dec-input="${id}"]`);
+  const isQuick = Boolean(btn && btn.dataset && btn.dataset.decQuick === '1');
+  const evoOpen = Boolean(HiveUI.evolution && HiveUI.evolution.isOpenFor && HiveUI.evolution.isOpenFor(id));
+  const inp = isQuick ? null : document.querySelector(`[data-dec-input="${id}"]`);
   const rawReply = inp ? inp.value : '';
-  const selectedReply = !rawReply.trim() && status === 'approved' && HiveUI.evolution && HiveUI.evolution.selectedReply
+  const trimmedReply = rawReply.trim();
+  const selectedReply = !isQuick && evoOpen && status === 'approved' && HiveUI.evolution && HiveUI.evolution.selectedReply
     ? HiveUI.evolution.selectedReply(id) : '';
-  const reply = rawReply || selectedReply;
+  const reply = selectedReply ? (trimmedReply ? `${selectedReply}\n\n${trimmedReply}` : selectedReply) : trimmedReply;
+  const existingBefore = hiveData && Array.isArray(hiveData.open_decisions)
+    ? hiveData.open_decisions.find(x => String(x.id) === key) : null;
+  let expectedProposalRev = null;
+  if (btn && btn.dataset && btn.dataset.propRev && /^[0-9]+$/.test(btn.dataset.propRev)) {
+    expectedProposalRev = +btn.dataset.propRev;
+  } else if (evoOpen && HiveUI.evolution && HiveUI.evolution.currentProposalRev) {
+    expectedProposalRev = HiveUI.evolution.currentProposalRev(id);
+  } else if (existingBefore && existingBefore.proposal_rev != null) {
+    expectedProposalRev = Number(existingBefore.proposal_rev);
+  }
   pendingDecisions.add(key);
   document.querySelectorAll(`[data-dec-act][data-id="${id}"]`).forEach(b => { b.disabled = true; });
   if (btn) btn.disabled = true;
@@ -6219,21 +6433,26 @@ async function submitDecision(id, status, btn) {
   let savedRow = null;
   let wasStale = false;
   try {
-    const saved = await post('/api/decision', {id, status, reply});
+    const payload = {id, status, reply};
+    if (expectedProposalRev != null && status !== 'discussing') payload.expected_proposal_rev = expectedProposalRev;
+    const saved = await post('/api/decision', payload);
     savedRow = saved;
     const existing = hiveData && Array.isArray(hiveData.open_decisions)
       ? hiveData.open_decisions.find(x => String(x.id) === key) : null;
-    const stale = !!(saved && saved.decided_at && existing && existing.decided_at
+    const staleByRev = !!(saved && saved.revision != null && existing && existing.revision != null
+      && Number(existing.revision) > Number(saved.revision));
+    const staleByTime = !!(saved && saved.revision == null && saved.decided_at && existing && existing.decided_at
       && Number(existing.decided_at) > Number(saved.decided_at));
+    const stale = staleByRev || staleByTime;
     wasStale = stale;
     if (!stale) {
       hiveAppliedSeq = ++refreshSeq;
-      const cur = document.querySelector(`[data-dec-input="${id}"]`);
-      if (cur && cur.value === rawReply) cur.value = '';
-      if (inp && inp !== cur && inp.value === rawReply) inp.value = '';
-      if (!cur || cur.value === '') {
-        if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id);
-        if (HiveUI.evolution && HiveUI.evolution.clearDraft) HiveUI.evolution.clearDraft(id);
+      if (!isQuick) {
+        const cur = document.querySelector(`[data-dec-input="${id}"]`);
+        if (cur && cur.value === rawReply) cur.value = '';
+        if (inp && inp !== cur && inp.value === rawReply) inp.value = '';
+        if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id, rawReply);
+        if (HiveUI.evolution && HiveUI.evolution.clearDraft) HiveUI.evolution.clearDraft(id, rawReply, status !== 'discussing');
       }
       if (hiveData && Array.isArray(hiveData.open_decisions)) {
         const nextStatus = (saved && saved.status) || status;
@@ -6246,6 +6465,8 @@ async function submitDecision(id, status, btn) {
               d.overmind_reply = saved && Object.prototype.hasOwnProperty.call(saved, 'overmind_reply') ? saved.overmind_reply : reply;
               if (saved && Array.isArray(saved.comments)) d.comments = saved.comments;
               if (saved && saved.decided_at) d.decided_at = saved.decided_at;
+              if (saved && saved.revision != null) d.revision = saved.revision;
+              if (saved && saved.proposal_rev != null) d.proposal_rev = saved.proposal_rev;
             }
             return list;
           }
@@ -6262,13 +6483,20 @@ async function submitDecision(id, status, btn) {
           hiveData.recent_decisions = [Object.assign({}, existing || {}, saved), ...prev].slice(0, 10);
         }
         if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions);
-    if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(hiveData.open_decisions);
+        if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(hiveData.open_decisions);
       }
     }
     toast(`Decision #${id} → ${status}`);
     ok = true;
   } catch (err) {
-    toast(err.message);
+    if (err && err.status === 409 && err.body && err.body.decision) {
+      const freshDec = err.body.decision;
+      if (HiveUI.evolution && HiveUI.evolution.onConflict) HiveUI.evolution.onConflict(id, freshDec);
+      toast('Proposal was revised — review updated options first');
+      void refresh();
+    } else {
+      toast(err.message);
+    }
   } finally {
     pendingDecisions.delete(key);
     document.querySelectorAll(`[data-dec-act][data-id="${id}"]`).forEach(b => { b.disabled = false; });
@@ -6408,21 +6636,20 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as ex:
                 self.send(404, json.dumps({"error": str(ex)}))
         elif u.path == "/api/decision":
-            did = (q.get("id") or [""])[0]
-            if not did.isdigit():
+            did = _parse_ascii_int((q.get("id") or [""])[0])
+            if did is None:
                 return self.send(404, '{"error":"decision not found"}')
-            dec = hive_decision_get(conn, int(did))
+            dec = hive_decision_get(conn, did)
             if not dec:
                 return self.send(404, '{"error":"decision not found"}')
             self.send(200, json.dumps(dec, default=str))
         elif u.path == "/api/decision/doc":
-            did = (q.get("id") or [""])[0]
-            idx_s = (q.get("idx") or [""])[0]
-            if not did.isdigit() or not idx_s.isdigit():
+            did = _parse_ascii_int((q.get("id") or [""])[0])
+            idx = _parse_ascii_int((q.get("idx") or [""])[0], min_val=0)
+            if did is None or idx is None:
                 return self.send(404, '{"error":"doc not found"}')
-            dec = hive_decision_get(conn, int(did), include_real_paths=True)
+            dec = hive_decision_get(conn, did, include_real_paths=True)
             docs = (dec or {}).get("lineage", {}).get("docs") or []
-            idx = int(idx_s)
             if idx < 0 or idx >= len(docs):
                 return self.send(404, '{"error":"doc not found"}')
             doc_meta = docs[idx]
@@ -6495,8 +6722,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(502, json.dumps({"error": str(ex)}))
                 return self.send(200, json.dumps(dict(row, model=SUMMARY_MODEL)))
             if self.path == "/api/decision":
-                row = hive_decision_reply(conn, int(body["id"]), str(body.get("status", "")),
-                                          reply=str(body.get("reply", "")))
+                exp = body.get("expected_proposal_rev")
+                if exp is not None:
+                    exp = int(exp)
+                try:
+                    row = hive_decision_reply(conn, int(body["id"]), str(body.get("status", "")),
+                                              reply=str(body.get("reply", "")), expected_proposal_rev=exp)
+                except DecisionConflictError as ex:
+                    return self.send(409, json.dumps({
+                        "error": str(ex), "code": "revision_mismatch",
+                        "decision": hive_decision_get(conn, int(body["id"])),
+                    }, default=str))
                 return self.send(200, json.dumps(hive_decision_get(conn, row["id"]) or row, default=str))
             if self.path == "/api/signal/resolve":
                 row = hive_signal_resolve(conn, int(body["id"]), resolution=str(body.get("resolution", "")))

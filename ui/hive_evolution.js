@@ -74,12 +74,23 @@
     if (cur) blocks.push(cur);
     if (blocks.length < 2) return [];
 
-    const recText = String((d && d.recommendation) || '');
-    const recMatch = recText.match(/\bOption\s+([A-Z0-9]{1,4})\b/i);
-    const recId = recMatch ? recMatch[1].toUpperCase() : '';
+    // Explicit affirmative recommendation check: exclude negations ("not recommended") and ambiguous prose.
+    function headerRecommended(h) {
+      if (/\b(?:not|non[-\s]?|un)\s*recommended\b|\bnot\s+rec\b/i.test(h)) return false;
+      return /\b(?:recommended|preferred)\b/i.test(h);
+    }
+    const headerRecIds = blocks.filter(b => headerRecommended(b.headRest)).map(b => b.id);
+    let recId = '';
+    if (headerRecIds.length === 0) {
+      const recText = String((d && d.recommendation) || '').trim();
+      const mentioned = [...new Set([...recText.matchAll(/\bOption\s+([A-Z0-9]{1,4})\b/gi)].map(m => m[1].toUpperCase()))];
+      const leadMatch = recText.match(/^(?:go\s+with\s+|choose\s+|recommend(?:ed|ing)?\s*:?\s*)?Option\s+([A-Z0-9]{1,4})\b/i);
+      const negated = leadMatch && new RegExp(`\\b(?:not|avoid|reject|don't\\s+(?:pick|use|choose))\\s+Option\\s+${leadMatch[1]}\\b`, 'i').test(recText);
+      if (leadMatch && mentioned.length === 1 && !negated) recId = leadMatch[1].toUpperCase();
+    }
     return blocks.map(b => {
       const header = b.headRest;
-      const isRec = /\brecommended\b/i.test(header) || (recId && b.id === recId);
+      const isRec = headerRecIds.length === 1 ? headerRecIds[0] === b.id : (headerRecIds.length === 0 && Boolean(recId && b.id === recId));
       const title = cleanOptionTitle(header.replace(/\s*\*\*\s*$/, '')) || `Option ${b.id}`;
       const bodyParts = [];
       if (b.tail) bodyParts.push(b.tail);
@@ -132,9 +143,47 @@
     active = null;
   }
 
-  function clearDraft(id) {
-    delete drafts[String(id)];
-    delete selectedOpts[String(id)];
+  function clearDraft(id, submittedRaw, clearSelection) {
+    const key = String(id);
+    if (submittedRaw === undefined || drafts[key] === submittedRaw) {
+      delete drafts[key];
+    }
+    if (submittedRaw === undefined || clearSelection) {
+      delete selectedOpts[key];
+    }
+  }
+
+  function getSelection(id, dec) {
+    const key = String(id);
+    const sel = selectedOpts[key];
+    if (!sel) return null;
+    const curRev = dec && dec.proposal_rev != null ? Number(dec.proposal_rev) : null;
+    if (curRev != null && sel.proposalRev != null && Number(sel.proposalRev) !== curRev) {
+      delete selectedOpts[key];
+      return null;
+    }
+    return sel;
+  }
+
+  function isOpenFor(id) {
+    return Boolean(active && active.id === String(id));
+  }
+
+  function currentProposalRev(id) {
+    if (!active || active.id !== String(id) || !active.dec) return null;
+    return active.dec.proposal_rev != null ? Number(active.dec.proposal_rev) : 1;
+  }
+
+  function isNewerOrEqual(incoming, current) {
+    if (!current) return true;
+    if (!incoming) return false;
+    if (incoming.revision != null && current.revision != null) {
+      return Number(incoming.revision) >= Number(current.revision);
+    }
+    if (incoming.decided_at != null && current.decided_at != null) {
+      return Number(incoming.decided_at) >= Number(current.decided_at);
+    }
+    return true;
   }
 
   function pruneDrafts(openDecisions) {
@@ -149,7 +198,9 @@
   }
 
   function selectedReply(id) {
-    const sel = selectedOpts[String(id)];
+    const key = String(id);
+    const dec = active && active.id === key ? active.dec : null;
+    const sel = getSelection(key, dec);
     if (!sel) return '';
     return sel.title ? `Approved Option ${sel.id}: ${sel.title}` : `Approved Option ${sel.id}`;
   }
@@ -226,7 +277,7 @@
     if (!list.length) return '';
     const rows = list.map(c => {
       const who = String(c.author || 'overmind');
-      const isHuman = who.toLowerCase() === 'overmind';
+      const isHuman = c.role === 'human' || (!c.role && who.toLowerCase() === 'overmind');
       const st = String(c.status || '');
       const stCls = STATUS_CHIP[st] || '';
       return `<div class="z-evo-msg ${isHuman ? 'human' : 'agent'}">
@@ -409,6 +460,7 @@
     }
     const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id) ? ' disabled' : '';
     const draft = drafts[String(d.id)] ?? '';
+    const propRev = Number(d.proposal_rev || 1);
     const approveLabel = selectedOpt ? `Approve Option ${selectedOpt.id}` : 'Approve';
     // Leading newline survives the HTML parser's initial textarea newline strip.
     return `<div class="z-evo-foot">
@@ -418,10 +470,10 @@
       </div>` : ''}
       <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to decision #${esc(d.id)}" placeholder="Feedback, conditions, or follow-up question… (⌘/Ctrl+Enter to send as Discuss)">\n${esc(draft)}</textarea>
       <div class="dacts">
-        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-id="${esc(d.id)}"${busy}>${img('/static/hive/sc2_transfusion.png')} ${esc(approveLabel)}</button>
-        <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-id="${esc(d.id)}"${busy}>${img('/static/hive/sc2_neural.png')} Discuss</button>
-        <button class="btn sm z-cmd-btn" data-dec-act="revised" data-id="${esc(d.id)}"${busy}>${img('/static/hive/sc2_evo.png')} Revise</button>
-        <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-id="${esc(d.id)}"${busy}>${img('/static/hive/sc2_explode.png')} Reject</button>
+        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_transfusion.png')} ${esc(approveLabel)}</button>
+        <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_neural.png')} Discuss</button>
+        <button class="btn sm z-cmd-btn" data-dec-act="revised" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_evo.png')} Revise</button>
+        <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_explode.png')} Reject</button>
       </div>
     </div>`;
   }
@@ -469,7 +521,7 @@
     function render(force) {
       if (active !== session || !session.dec) return;
       const d = session.dec;
-      const sel = selectedOpts[session.id] || null;
+      const sel = getSelection(session.id, d);
       const selId = sel ? sel.id : '';
 
       const head = headerHtml(d, host);
@@ -503,7 +555,7 @@
       const selRange = hadFocus ? [taPrev.selectionStart, taPrev.selectionEnd, taPrev.selectionDirection] : null;
       if (taPrev) drafts[session.id] = taPrev.value;
 
-      const footSig = JSON.stringify([d.status, d.decided_at, selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
+      const footSig = JSON.stringify([d.status, d.decided_at, d.proposal_rev, selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
       if (force || footSig !== session.lastFootSig) {
         footEl.innerHTML = footerHtml(d, host, sel);
         session.lastFootSig = footSig;
@@ -586,10 +638,11 @@
       if (optCard && !ev.target.closest('summary, a, button')) {
         const oid = optCard.dataset.evoOpt;
         const otitle = optCard.dataset.evoOptTitle || '';
+        const propRev = Number((session.dec && session.dec.proposal_rev) || 1);
         if (selectedOpts[session.id] && selectedOpts[session.id].id === oid) {
           delete selectedOpts[session.id];
         } else {
-          selectedOpts[session.id] = { id: oid, title: otitle };
+          selectedOpts[session.id] = { id: oid, title: otitle, proposalRev: propRev };
         }
         captureDraft();
         render(true);
@@ -604,6 +657,28 @@
       ev.preventDefault();
       optCard.click();
     }, sigOpt);
+
+    function applyDecision(incoming, force, conflictMsg) {
+      if (active !== session || !incoming) return false;
+      if (!isNewerOrEqual(incoming, session.dec)) return false;
+      const hadDec = Boolean(session.dec);
+      const prevProp = session.dec ? Number(session.dec.proposal_rev || 1) : Number(incoming.proposal_rev || 1);
+      const nextProp = Number(incoming.proposal_rev || 1);
+      const revised = Boolean(session.dec && nextProp > prevProp);
+      if (revised) {
+        delete selectedOpts[session.id];
+        noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
+      } else if (conflictMsg) {
+        noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
+      } else if (!hadDec) {
+        noticeEl.innerHTML = '';
+      }
+      session.dec = incoming;
+      render(Boolean(force || revised));
+      return true;
+    }
+
+    session.applyDecision = applyDecision;
 
     if (cached) {
       render(true);
@@ -625,9 +700,9 @@
       }
       const fresh = await resp.json();
       if (active !== session) return;
-      noticeEl.innerHTML = '';
-      session.dec = fresh;
-      render(true);
+      if (!isNewerOrEqual(fresh, session.dec)) return;
+      if (!session.dec) noticeEl.innerHTML = '';
+      applyDecision(fresh, true);
       if (o.docIdx !== undefined && o.docIdx !== null && !session.docState) loadDoc(o.docIdx);
       if (o.focusReply) {
         const ta = footEl.querySelector('[data-dec-input]');
@@ -643,16 +718,20 @@
     if (!active) return;
     const found = findCached(active.id, hiveData);
     if (!found) return;
-    active.dec = found;
-    active.render(false);
+    active.applyDecision(found, false);
+  }
+
+  function onConflict(id, freshDec) {
+    if (!active || active.id !== String(id) || !freshDec) return;
+    delete selectedOpts[active.id];
+    active.applyDecision(freshDec, true, `Proposal changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated options before approving.`);
   }
 
   function onDecided(id, saved, status) {
     if (!active || active.id !== String(id)) return;
     const nextStatus = (saved && saved.status) || status;
     if (nextStatus === 'discussing') {
-      if (saved && saved.id) active.dec = Object.assign({}, active.dec || {}, saved);
-      active.render(true);
+      if (saved && saved.id) active.applyDecision(Object.assign({}, active.dec || {}, saved), true);
       const drawer = active.host.$('drawer');
       const main = drawer && drawer.querySelector('.z-evo-main');
       if (main) main.scrollTop = main.scrollHeight;
@@ -661,5 +740,8 @@
     if (active.host && typeof active.host.closeDrawer === 'function') active.host.closeDrawer();
   }
 
-  HiveUI.evolution = { open, close, sync, onDecided, clearDraft, pruneDrafts, selectedReply, parseOptions };
+  HiveUI.evolution = {
+    open, close, sync, onDecided, onConflict, clearDraft, pruneDrafts,
+    selectedReply, isOpenFor, currentProposalRev, parseOptions,
+  };
 })();

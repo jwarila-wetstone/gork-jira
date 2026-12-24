@@ -2864,6 +2864,84 @@ const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', '
   sandbox.fetch = origFetch;
   await sandbox.refresh();
 
+  // Delayed Discuss POST when textarea is unmounted (drawer closed) must not clear a newer draft typed later,
+  // and Quick Approve must ignore closed-drawer drafts & selected options while drawer Approve preserves BOTH selection + comment.
+  const postedBodies = [];
+  let finishDiscPost = null;
+  draftEl = { dataset: { decInput: '4' }, value: 'old draft', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  await click('[data-evo-open]', { evoOpen: '4' });
+  // Simulate typing into drawer input listener + selecting Option A
+  sandbox.fetch = (url, opts) => {
+    if (url === '/api/decision') {
+      postedBodies.push(JSON.parse(opts.body));
+      return new Promise(r => { finishDiscPost = () => r({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', revision: 2, proposal_rev: 1, overmind_reply: 'old draft', comments: [{ author: 'overmind', role: 'human', status: 'discussing', body: 'old draft', at: 102 }] }) }); });
+    }
+    return origFetch(url, opts);
+  };
+  const pUnmounted = sandbox.submitDecision(4, 'discussing', null);
+  // While Discuss is pending, textarea updates to a newer draft and then drawer closes (unmounting textarea)
+  draftEl.value = 'newer draft while pending';
+  sandbox.renderHive();
+  sandbox.closeDrawer();
+  draftEl = null;
+  finishDiscPost();
+  await pUnmounted;
+  await click('[data-evo-open]', { evoOpen: '4' });
+  if (footDraft() !== 'newer draft while pending') {
+    throw new Error('delayed unmounted Discuss erased newer draft: ' + JSON.stringify(footDraft()));
+  }
+
+  // Drawer Approve preserves BOTH selected option AND typed comment (and whitespace-only comment still submits selected option)
+  sample.open_decisions[0].options = [
+    { id: 'A', title: 'Unified', summary: 'One path', pros: [], cons: [], scope: '', recommended: true },
+    { id: 'B', title: 'Split', summary: 'Two paths', pros: [], cons: [], scope: '', recommended: false },
+  ];
+  sample.open_decisions[0].proposal_rev = 1;
+  sample.open_decisions[0].revision = 2;
+  const realEvoSel = sandbox.window.HiveUI.evolution.selectedReply;
+  const realEvoOpen = sandbox.window.HiveUI.evolution.isOpenFor;
+  sandbox.window.HiveUI.evolution.selectedReply = () => 'Approved Option A: Unified';
+  sandbox.window.HiveUI.evolution.isOpenFor = () => true;
+  postedBodies.length = 0;
+  sandbox.fetch = (url, opts) => {
+    if (url === '/api/decision') {
+      postedBodies.push(JSON.parse(opts.body));
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', revision: 3, proposal_rev: 1, overmind_reply: JSON.parse(opts.body).reply, comments: [] }) });
+    }
+    return origFetch(url, opts);
+  };
+  draftEl = { dataset: { decInput: '4' }, value: '  cap memory at 16Gi  ', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  await sandbox.submitDecision(4, 'approved', { dataset: { id: '4', decAct: 'approved', propRev: '1' }, disabled: false });
+  if (!postedBodies[0] || postedBodies[0].reply !== 'Approved Option A: Unified\n\ncap memory at 16Gi' || postedBodies[0].expected_proposal_rev !== 1) {
+    throw new Error('drawer approve did not combine selection + comment + expected_proposal_rev: ' + JSON.stringify(postedBodies[0]));
+  }
+  draftEl = { dataset: { decInput: '4' }, value: '   ', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  await sandbox.submitDecision(4, 'approved', { dataset: { id: '4', decAct: 'approved', propRev: '1' }, disabled: false });
+  if (!postedBodies[1] || postedBodies[1].reply !== 'Approved Option A: Unified') {
+    throw new Error('whitespace comment dropped selected option: ' + JSON.stringify(postedBodies[1]));
+  }
+  // Quick Approve ignores drawer draft and selected option
+  draftEl = { dataset: { decInput: '4' }, value: 'do not leak this draft', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  await sandbox.submitDecision(4, 'approved', { dataset: { id: '4', decAct: 'approved', decQuick: '1', propRev: '1' }, disabled: false });
+  if (!postedBodies[2] || postedBodies[2].reply !== '' || postedBodies[2].expected_proposal_rev !== 1) {
+    throw new Error('Quick Approve leaked drawer draft/selection: ' + JSON.stringify(postedBodies[2]));
+  }
+  // 409 conflict invokes onConflict and updates drawer state without closing
+  let conflictSeen = null;
+  const origConflict = sandbox.window.HiveUI.evolution.onConflict;
+  sandbox.window.HiveUI.evolution.onConflict = (id, fresh) => { conflictSeen = { id, fresh }; return origConflict(id, fresh); };
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: false, status: 409, statusText: 'Conflict', json: async () => ({ error: 'revised', code: 'revision_mismatch', decision: { id: 4, status: 'open', revision: 4, proposal_rev: 2, title: 'Decide', context_md: 'Updated' } }) })
+    : origFetch(url);
+  await sandbox.submitDecision(4, 'approved', { dataset: { id: '4', decAct: 'approved', propRev: '1' }, disabled: false });
+  if (!conflictSeen || conflictSeen.fresh.proposal_rev !== 2) {
+    throw new Error('409 revision_mismatch did not trigger onConflict: ' + JSON.stringify(conflictSeen));
+  }
+  sandbox.window.HiveUI.evolution.onConflict = origConflict;
+  sandbox.window.HiveUI.evolution.selectedReply = realEvoSel;
+  sandbox.window.HiveUI.evolution.isOpenFor = realEvoOpen;
+  draftEl = null;
+
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
   await click('[data-view]', { view: 'efforts' });
   if (els.hive.classes.has('on')) throw new Error('#hive still has .on after switching to efforts');
@@ -3861,6 +3939,9 @@ open(out_path, "w").write(msg)
 
         conn = gj.db()
         self.addCleanup(conn.close)
+        prev_roots = gj.DECISION_REPO_ROOTS
+        gj.DECISION_REPO_ROOTS = (self.repo,)
+        self.addCleanup(setattr, gj, "DECISION_REPO_ROOTS", prev_roots)
         call = lambda name, arguments=None: gj.mcp_handle(
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
              "params": {"name": name, "arguments": arguments or {}}})["result"]
@@ -3990,6 +4071,111 @@ open(out_path, "w").write(msg)
         self.assertEqual([p["number"] for p in legacy_detail["lineage"]["prs"]], [4057])
         self.assertEqual([d_item["display_path"] for d_item in legacy_detail["lineage"]["docs"]], ["docs/plan.md"])
 
+        # 4. Security & concurrency regressions:
+        #    (a) Hostile/unlisted swarm repo_root ("/" or unlisted git repo) cannot expose docs
+        unlisted_repo = self.tmp / "unlisted_repo"
+        unlisted_repo.mkdir()
+        (unlisted_repo / ".git").mkdir()
+        (unlisted_repo / "leak.md").write_text("UNLISTED SECRET\n", encoding="utf-8")
+        gj.hive_swarm_create(conn, "hostile-root", goal="bad", repo_root="/")
+        d_root = gj.hive_decision_open(conn, "hostile-root", "Root doc", "ctx",
+                                       source_refs=[{"kind": "doc", "ref": str(outside_doc)}])
+        d_root_detail = get_json("/api/decision?id=%d" % d_root["id"])
+        self.assertFalse(d_root_detail["lineage"]["docs"][0]["readable"])
+        gj.hive_swarm_create(conn, "hostile-unlisted", goal="bad", repo_root=str(unlisted_repo))
+        d_unlisted = gj.hive_decision_open(conn, "hostile-unlisted", "Unlisted doc", "ctx",
+                                           source_refs=[{"kind": "doc", "ref": "leak.md"}])
+        d_unlisted_detail = get_json("/api/decision?id=%d" % d_unlisted["id"])
+        self.assertFalse(d_unlisted_detail["lineage"]["docs"][0]["readable"])
+
+        #    (b) Symlinked parent directory escaping root is blocked both via candidate check & direct _open_regular_under_root
+        outside_dir = self.tmp / "outside_dir"
+        outside_dir.mkdir()
+        (outside_dir / "hidden.md").write_text("OUTSIDE\n", encoding="utf-8")
+        sym_dir = docs_dir / "sym_out"
+        sym_dir.symlink_to(outside_dir)
+        self.assertIsNone(gj._open_regular_under_root(os.path.realpath(str(self.repo)), ("docs", "sym_out", "hidden.md")))
+        self.assertEqual(gj._resolve_doc_candidate("docs/sym_out/hidden.md", repo_root=str(self.repo)), "")
+
+        #    (c) Qualified doc path does not fall back to bare basename; ambiguous bare filename stays unresolved
+        sub1 = docs_dir / "a"
+        sub2 = docs_dir / "b"
+        sub1.mkdir()
+        sub2.mkdir()
+        (sub1 / "shared.md").write_text("A\n", encoding="utf-8")
+        (sub2 / "shared.md").write_text("B\n", encoding="utf-8")
+        self.assertEqual(
+            gj._resolve_doc_candidate("wrong/plan.md", repo_root=str(self.repo), spec_paths=(str(design_doc),)),
+            "",
+        )
+        self.assertEqual(
+            gj._resolve_doc_candidate("shared.md", repo_root=str(self.repo),
+                                       spec_paths=(str(sub1 / "shared.md"), str(sub2 / "shared.md"))),
+            "",
+        )
+
+        #    (d) Cross-repo PR number does not link an unrelated repo's PR
+        other_eid = conn.execute("INSERT INTO efforts(title, created_at, updated_at) VALUES ('other', 1, 1)").lastrowid
+        gj.add_pr(conn, other_eid, "https://github.com/other-org/other-repo/pull/8888")
+        conn.commit()
+        d_pr = gj.hive_decision_open(conn, "evo", "Cross repo PR", "Compare with PR #8888")
+        d_pr_detail = get_json("/api/decision?id=%d" % d_pr["id"])
+        self.assertEqual(d_pr_detail["lineage"]["prs"], [])
+
+        #    (e) Unicode digits (e.g. '²') do not crash /api/hive or /api/decision
+        d_uni = gj.hive_decision_open(conn, "evo", "Unicode ref", "ctx",
+                                      source_refs=[{"kind": "task", "ref": "²"}, {"kind": "pr", "ref": "#²"}])
+        self.assertIsNotNone(get_json("/api/decision?id=%d" % d_uni["id"]))
+        with self.assertRaises(urllib.error.HTTPError) as uctx:
+            urllib.request.urlopen("http://127.0.0.1:%d/api/decision?id=%%C2%%B2" % srv.server_port)
+        self.assertEqual(uctx.exception.code, 404)
+
+        #    (f) author='overmind' / 'overmind:*' rejected via decision_update; role stamped server-side
+        bad_auth = call("decision_update", {"decision_id": dec["id"], "comment": "spoof", "author": "Overmind"})
+        self.assertTrue(bad_auth["isError"])
+        bad_auth2 = call("decision_update", {"decision_id": dec["id"], "comment": "spoof", "author": "overmind:bot"})
+        self.assertTrue(bad_auth2["isError"])
+        self.assertEqual([(c["author"], c["role"]) for c in detail["comments"]],
+                         [("overmind", "human"), ("overlord:evo", "agent")])
+
+        #    (g) Duplicate option IDs deduplicated; updating options_md clears options_json and vice versa
+        d_dup = gj.hive_decision_open(conn, "evo", "Dup opts", "ctx", options=[
+            {"id": "A", "title": "First", "summary": "s1"},
+            {"id": "a", "title": "Second", "summary": "s2"},
+        ])
+        self.assertEqual([o["id"] for o in gj._norm_decision_options(d_dup["options_json"])], ["A", "B"])
+        gj.hive_decision_update(conn, d_dup["id"], options_md="- **Option X**: X\n- **Option Y**: Y")
+        after_md = conn.execute("SELECT options_json, options_md, proposal_rev FROM hive_decisions WHERE id = ?",
+                                (d_dup["id"],)).fetchone()
+        self.assertEqual(after_md["options_json"], "[]")
+        self.assertIn("Option X", after_md["options_md"])
+        self.assertEqual(after_md["proposal_rev"], 2)
+        gj.hive_decision_update(conn, d_dup["id"], options=[{"id": "A", "title": "New", "summary": "s"}])
+        after_json = conn.execute("SELECT options_json, options_md, proposal_rev FROM hive_decisions WHERE id = ?",
+                                  (d_dup["id"],)).fetchone()
+        self.assertEqual(after_json["options_md"], "")
+        self.assertEqual(after_json["proposal_rev"], 3)
+
+        #    (h) Stale expected_proposal_rev returns HTTP 409 with code='revision_mismatch' and fresh decision
+        req_409 = urllib.request.Request(
+            "http://127.0.0.1:%d/api/decision" % srv.server_port,
+            data=json.dumps({"id": d_dup["id"], "status": "approved", "reply": "ok", "expected_proposal_rev": 1}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as cctx:
+            urllib.request.urlopen(req_409)
+        self.assertEqual(cctx.exception.code, 409)
+        body_409 = json.loads(cctx.exception.read().decode())
+        self.assertEqual(body_409["code"], "revision_mismatch")
+        self.assertEqual(body_409["decision"]["proposal_rev"], 3)
+
+        #    (i) Approved decision rejects substantive edits and reopen via decision_update (non-substantive comment allowed)
+        gj.hive_decision_reply(conn, d_dup["id"], "approved", reply="Approved Option A", expected_proposal_rev=3)
+        self.assertTrue(call("decision_update", {"decision_id": d_dup["id"], "title": "Rewrite approved"})["isError"])
+        self.assertTrue(call("decision_update", {"decision_id": d_dup["id"], "reopen": True})["isError"])
+        self.assertFalse(call("decision_update", {"decision_id": d_dup["id"], "comment": "Implemented in PR #99"})["isError"])
+
     def test_hive_evolution_drawer_and_option_parser(self):
         import shutil
         import subprocess
@@ -4028,7 +4214,7 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
 vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);
 const evo = sandbox.window.HiveUI.evolution;
 
-// 1. Legacy Option A/B/C parser extracts cards cleanly with Recommended flag
+// 1. Legacy Option A/B/C parser extracts cards cleanly, ignores negations ("not recommended"), and omits ambiguous rec badges
 const legacyOpts = evo.parseOptions({
   options_md: '- **Option A (Recommended — Unified packing)**:\n  1. **Single graph**: Keep one template.\n  2. **1s probe**: Fast startup.\n- **Option B (Loader DAG)**: Build dynamically.\n- **Option C**: Defer packing.',
   recommendation: 'Option A keeps one pathway.',
@@ -4036,26 +4222,52 @@ const legacyOpts = evo.parseOptions({
 if (legacyOpts.length !== 3 || legacyOpts[0].id !== 'A' || !legacyOpts[0].recommended || legacyOpts[1].recommended) {
   throw new Error('legacy option parse failed: ' + JSON.stringify(legacyOpts));
 }
+const negOpts = evo.parseOptions({
+  options_md: '- **Option A (not recommended)**: Risky.\n- **Option B (Recommended)**: Safe.',
+  recommendation: '',
+});
+if (negOpts[0].recommended || !negOpts[1].recommended) {
+  throw new Error('negated recommendation misclassified: ' + JSON.stringify(negOpts));
+}
+const ambigOpts = evo.parseOptions({
+  options_md: '- **Option A**: Fast.\n- **Option B**: Cheap.',
+  recommendation: 'Option A is faster but Option B is cheaper; pick based on budget.',
+});
+if (ambigOpts.some(o => o.recommended)) {
+  throw new Error('ambiguous recommendation should not badge an option: ' + JSON.stringify(ambigOpts));
+}
 
-// 2. Open decision, verify signal-bound listeners, select option, load doc, and verify XSS escaping
+// 2. Open decision, verify signal-bound listeners, role-based comment badge, select option, proposal_rev invalidation, stale GET rejection, load doc, and XSS escaping
 const dec = {
-  id: 2, title: 'Contract <script>x</script>', status: 'open', swarm_name: 'live pipelines', swarm_repo_name: 'drydock',
+  id: 2, title: 'Contract <script>x</script>', status: 'open', revision: 2, proposal_rev: 1,
+  swarm_name: 'live pipelines', swarm_repo_name: 'drydock',
   swarm_goal: 'Ship fast builds', overlord_resume: 'conversation://abc', created_at: 100,
   summary: 'Pick a packing strategy.', context_md: 'Why now.',
   options: [
     { id: 'A', title: 'Auto-pack', summary: 'Pack small jobs', pros: ['Fast'], cons: ['Estimator'], scope: '2 PRs', recommended: true },
     { id: 'B', title: 'Keep pods', summary: 'No packing', pros: ['Simple'], cons: ['Slow'], scope: '1 PR', recommended: false },
   ],
-  comments: [{ author: 'overmind', status: 'discussing', body: 'Check <b>memory</b>', at: 110 }],
+  comments: [
+    { author: 'overmind', role: 'human', status: 'discussing', body: 'Check <b>memory</b>', at: 110 },
+    { author: 'overmind-helper', role: 'agent', status: 'comment', body: 'Capped at 16Gi', at: 111 },
+  ],
   lineage: { tasks: [{ id: 15, title: 'Audit', status: 'done', assignee: 'zergling' }], prs: [{ label: 'PR #4057', url: 'https://github.com/o/r/pull/4057', state: 'OPEN' }], docs: [{ idx: 0, label: 'plan.md', display_path: 'docs/plan.md', readable: true }], urls: [], commits: [] },
 };
 const pOpen = evo.open(2, sandbox.window.HiveHost);
 if (listeners.length !== 3 || !listeners.every(l => l.opts && l.opts.signal)) {
   throw new Error('drawer listeners must pass AbortSignal to prevent leaks');
 }
+// Sync a newer revision (rev 3) BEFORE the initial GET (rev 2) resolves -> stale GET must NOT overwrite rev 3
+evo.sync({ open_decisions: [{ ...dec, revision: 3, summary: 'Newer synced summary.' }], recent_decisions: [] });
 pending[0].resolve({ ok: true, status: 200, json: async () => dec });
 (async () => {
   await pOpen;
+  if (!parts['.z-evo-body'].innerHTML.includes('Newer synced summary.')) {
+    throw new Error('stale GET /api/decision overwrote newer synced revision');
+  }
+  if (!parts['.z-evo-body'].innerHTML.includes('z-evo-msg human') || !parts['.z-evo-body'].innerHTML.includes('z-evo-msg agent')) {
+    throw new Error('role-based comment styling missing');
+  }
   if (parts['.z-evo-head'].innerHTML.includes('<script>')) throw new Error('XSS in drawer header');
   if (!parts['.z-evo-body'].innerHTML.includes('Origin Swarm') || !parts['.z-evo-body'].innerHTML.includes('plan.md')) {
     throw new Error('missing lineage rail or doc link');
@@ -4066,6 +4278,10 @@ pending[0].resolve({ ok: true, status: 200, json: async () => dec });
   clickFn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'A', evoOptTitle: 'Auto-pack' } } : null }, preventDefault() {} });
   if (evo.selectedReply(2) !== 'Approved Option A: Auto-pack') throw new Error('selectedReply wrong: ' + evo.selectedReply(2));
   if (!parts['.z-evo-foot-wrap'].innerHTML.includes('Approve Option A')) throw new Error('footer did not reflect selected option');
+  // Proposal revision increment invalidates selected option and displays revision notice
+  evo.sync({ open_decisions: [{ ...dec, revision: 4, proposal_rev: 2, summary: 'Revised options.' }], recent_decisions: [] });
+  if (evo.selectedReply(2) !== '') throw new Error('proposal_rev bump did not clear selected option');
+  if (!parts['.z-evo-notice'].innerHTML.includes('Proposal revised')) throw new Error('missing revision notice');
   // Click doc -> loads /api/decision/doc?id=2&idx=0
   clickFn({ target: { closest: sel => sel === '[data-evo-doc]' ? { dataset: { evoDoc: '0' } } : null }, preventDefault() {} });
   if (!fetchCalls[1] || fetchCalls[1].url !== '/api/decision/doc?id=2&idx=0') throw new Error('bad doc fetch url');

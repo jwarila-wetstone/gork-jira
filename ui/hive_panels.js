@@ -477,8 +477,12 @@
     const rec = d.recommendation ? mdPreview(d.recommendation, 130) : '';
     const comments = Array.isArray(d.comments) ? d.comments : [];
     const lastComment = comments.length ? comments[comments.length - 1] : null;
+    const lastAuthor = lastComment
+      ? ((lastComment.role === 'human' || (!lastComment.role && String(lastComment.author || '').toLowerCase() === 'overmind'))
+        ? 'Overmind' : String(lastComment.author || 'agent'))
+      : '';
     const replyPreview = lastComment && lastComment.body
-      ? `${lastComment.author === 'overmind' ? 'Overmind' : lastComment.author}: ${mdPreview(lastComment.body, 110)}`
+      ? `${lastAuthor}: ${mdPreview(lastComment.body, 110)}`
       : (d.overmind_reply ? `Overmind: ${mdPreview(d.overmind_reply, 110)}` : '');
     const optsCount = (HiveUI.evolution && typeof HiveUI.evolution.parseOptions === 'function')
       ? HiveUI.evolution.parseOptions(d).length
@@ -496,7 +500,7 @@
       ${replyPreview ? `<div class="z-evo-triage-reply">${esc(replyPreview)}</div>` : ''}
       <div class="dacts">
         <button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(d.id)}">${icons.caste('evo')} Review &amp; Decide</button>
-        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_transfusion.png')} Quick Approve</button>
+        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-dec-quick="1" data-id="${esc(d.id)}" data-prop-rev="${esc(Number(d.proposal_rev || 1))}"${busy}>${image('/static/hive/sc2_transfusion.png')} Quick Approve</button>
         <button class="btn sm z-cmd-btn" data-evo-open="${esc(d.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Discuss</button>
       </div>
     </div>`;
@@ -737,9 +741,12 @@
     restoreState(h, st);
   }
 
-  function clearDraft(id) {
-    delete decDrafts[id];
-    delete decView[id];
+  function clearDraft(id, submittedRaw) {
+    const key = String(id);
+    if (submittedRaw === undefined || decDrafts[key] === submittedRaw) {
+      delete decDrafts[key];
+      delete decView[key];
+    }
   }
 
   function handleClick(ev, host) {
