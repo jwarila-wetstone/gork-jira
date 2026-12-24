@@ -2758,6 +2758,7 @@ const click = (attr, dataset) => {
         self.assertIn(".hive { flex:1; min-height:0; overflow-y:auto }", inline_css)
 
     def test_hive_icons_escaping_and_sanitization(self):
+        import re
         import shutil
         import subprocess
         node = shutil.which("node")
@@ -2770,39 +2771,106 @@ const sandbox = { window: { HiveHost: { esc } } };
 vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), sandbox);
 const icons = sandbox.window.HiveUI.icons;
 const eq = (a, b, msg) => { if (a !== b) throw new Error(msg + ': got ' + JSON.stringify(a) + ' want ' + JSON.stringify(b)); };
+const ok = (cond, msg) => { if (!cond) throw new Error(msg); };
+eq(Object.keys(icons).sort().join(','), 'caste,casteUrl,glyph,label,portrait,portraitUrl', 'icons API');
 
-// All castes & aliases render valid SVGs with default titles; empty title renders decorative
-for (const k of ['overmind','overlord','hatchery','claude','codex','gemini','queen','defiler','evo','creep','cocoon','unknown','drone','hydralisk','zergling','hourly','meta_2h','queen_patrol','daily_sweep']) {
-  const s = icons.caste(k);
-  if (!s.startsWith('<svg ') || !s.includes('role="img"><title>')) throw new Error('missing title on ' + k);
-  const dec = icons.caste(k, { title: '' });
-  if (!dec.includes('aria-hidden="true" focusable="false">') || dec.includes('<title>') || dec.includes('role="img"')) {
-    throw new Error('empty title not decorative on ' + k + ': ' + dec);
+// Every caste and alias resolves (case/space-insensitively) to its real HotS icon and portrait
+const CASTE_FILES = {
+  overmind: 'sc2_hive.png', overlord: 'sc2_overlord.png', hatchery: 'sc2_hatchery.png', pool: 'sc2_pool.png',
+  claude: 'sc2_drone.png', codex: 'sc2_hydralisk.png', gemini: 'sc2_zergling.png', queen: 'sc2_queen.png',
+  defiler: 'sc2_viper.png', infestor: 'sc2_infestor.png', overseer: 'sc2_overseer.png', evo: 'sc2_evo.png',
+  creep: 'sc2_creep.gif', supply: 'sc2_supply.gif', cocoon: 'sc2_cocoon.gif', crest: 'sc2_zerg_crest.png',
+  unknown: 'sc2_cocoon.gif',
+};
+const ALIASES = {
+  drone: 'claude', hydralisk: 'codex', zergling: 'gemini', larva: 'unknown', evolution: 'evo', evolution_chamber: 'evo',
+  decision: 'evo', tumor: 'creep', creep_tumor: 'creep', spawning_pool: 'pool', viper: 'defiler', zerg: 'crest',
+  swarm: 'crest', hourly: 'overlord', meta_2h: 'overlord', queen_patrol: 'queen', daily_sweep: 'defiler',
+};
+const PORTRAITS = { overlord: 'overlord', claude: 'drone', codex: 'hydralisk', gemini: 'zergling', queen: 'queen',
+  overseer: 'overseer', defiler: 'infestor', infestor: 'infestor' };
+const kinds = Object.assign(Object.fromEntries(Object.keys(CASTE_FILES).map(k => [k, k])), ALIASES);
+for (const [kind, c] of Object.entries(kinds)) {
+  for (const k of [kind, ' ' + kind.toUpperCase() + ' ']) {
+    const url = '/static/hive/' + CASTE_FILES[c];
+    eq(icons.casteUrl(k), url, 'casteUrl ' + k);
+    const t = esc(icons.label(k));
+    eq(icons.caste(k), `<img class="z-ico z-sc2-ico z-caste z-caste-${c}" src="${url}" width="18" height="18" alt="${t}" title="${t}" loading="lazy" decoding="async">`, 'caste ' + k);
+    const dec = icons.caste(k, { title: '' });
+    ok(dec.includes(`src="${url}" width="18" height="18" alt="" aria-hidden="true" loading="lazy"`) && !dec.includes('title='), 'decorative caste ' + k + ': ' + dec);
+    const pu = '/static/hive/sc2_portrait_' + (PORTRAITS[c] || 'larva') + '.gif';
+    eq(icons.portraitUrl(k), pu, 'portraitUrl ' + k);
+    eq(icons.portrait(k), `<span class="z-portrait-box"><img class="z-portrait-img" src="${pu}" width="56" height="56" alt="${t}" title="${t}" decoding="async"><span class="z-portrait-scanline" aria-hidden="true"></span></span>`, 'portrait ' + k);
   }
+}
+
+// Clear labels for castes, aliases, and harness names; unknown kinds read as a Larva
+for (const [k, l] of [['drone', 'Drone · Claude'], ['claude', 'Drone · Claude'], ['hydralisk', 'Hydralisk · Codex'],
+  ['codex', 'Hydralisk · Codex'], ['zergling', 'Zergling · Gemini'], ['gemini', 'Zergling · Gemini'], ['overlord', 'Overlord'],
+  ['overmind', 'Overmind'], ['hatchery', 'Hatchery'], ['pool', 'Spawning Pool'], ['spawning_pool', 'Spawning Pool'],
+  ['queen', 'Queen'], ['defiler', 'Defiler'], ['viper', 'Defiler'], ['infestor', 'Infestor'], ['overseer', 'Overseer'],
+  ['evo', 'Evolution Chamber'], ['decision', 'Evolution Chamber'], ['creep', 'Creep Tumor'], ['supply', 'Supply'],
+  ['cocoon', 'Supply Cocoon'], ['larva', 'Larva'], ['', 'Larva'], [null, 'Larva'], [' Grok ', 'Larva · Grok']]) {
+  eq(icons.label(k), l, 'label ' + k);
 }
 
 // Malicious titles are escaped; malicious class tokens are stripped to [A-Za-z0-9_-]
 const xss = icons.caste('claude', { title: '</title><script>alert(1)</script>"', class: 'ok " onclick="x', cls: 'bad/tok!' });
-if (xss.includes('<script>') || xss.includes('onclick="x')) throw new Error('XSS leaked: ' + xss);
-if (!xss.includes('&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;')) throw new Error('title not escaped: ' + xss);
-if (!xss.includes('class="z-ico z-caste z-caste-claude ok onclickx badtok"')) throw new Error('class sanitization mismatch: ' + xss);
+ok(!xss.includes('<script>') && !xss.includes('onclick="x'), 'XSS leaked: ' + xss);
+ok(xss.includes(' alt="&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;" title="&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;&quot;"'), 'title not escaped: ' + xss);
+ok(xss.startsWith('<img class="z-ico z-sc2-ico z-caste z-caste-claude ok onclickx badtok" '), 'class sanitization mismatch: ' + xss);
 
-// Invalid numeric attributes fall back safely and omit invalid x/y
-const numBad = icons.glyph('pr', { size: '16" onerror="x', x: 'bad', y: Infinity });
-if (!numBad.includes('width="14" height="14"') || numBad.includes('onerror') || numBad.includes(' x=') || numBad.includes(' y=')) {
-  throw new Error('numeric sanitization failed: ' + numBad);
+// Sizes must be positive finite numbers; a bare number is shorthand for { size }
+for (const bad of ['16" onerror="x', -4, 0, NaN, Infinity, 'abc', {}, '']) {
+  const s = icons.caste('codex', { size: bad, width: bad, height: bad });
+  ok(s.includes(' width="18" height="18" ') && !s.includes('onerror'), 'caste size fallback ' + String(bad) + ': ' + s);
 }
-const numGood = icons.glyph('pr', { size: 20, x: 4, y: -2, title: 'Merge Gate' });
-if (!numGood.includes('width="20" height="20" x="4" y="-2"') || !numGood.includes('<title>Merge Gate</title>')) {
-  throw new Error('valid glyph attrs failed: ' + numGood);
-}
+ok(icons.caste('crest', 20).includes(' width="20" height="20" '), 'numeric shorthand');
+ok(icons.caste('codex', { size: 24, width: '30', height: 'x"' }).includes(' width="30" height="24" '), 'width/height override');
 
-// Prototype keys do not collide with CASTES / ALIASES / LABELS / GLYPHS
-for (const pk of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
-  const c = icons.caste(pk);
-  if (!c.includes('z-caste-unknown')) throw new Error('proto key caste collision on ' + pk + ': ' + c);
-  const g = icons.glyph(pk);
-  if (!g.includes('z-glyph-dot')) throw new Error('proto key glyph collision on ' + pk + ': ' + g);
+// Portraits: state classes sanitized, sizes validated, titles escaped, decorative when title is ''
+const pBox = icons.portrait('codex', { size: 64, class: 'lg working" onload="x', title: '<b>"Hydra"</b>' });
+ok(pBox.startsWith('<span class="z-portrait-box lg working onloadx"><img class="z-portrait-img" src="/static/hive/sc2_portrait_hydralisk.gif" width="64" height="64" alt="&lt;b&gt;&quot;Hydra&quot;&lt;/b&gt;"'), 'portrait opts: ' + pBox);
+ok(!pBox.includes('onload="') && !pBox.includes('<b>'), 'portrait XSS leaked: ' + pBox);
+const pDec = icons.portrait('overlord', { size: '54" onerror="x', cls: 'sm stalled', title: '' });
+eq(pDec, '<span class="z-portrait-box sm stalled"><img class="z-portrait-img" src="/static/hive/sc2_portrait_overlord.gif" width="56" height="56" alt="" aria-hidden="true" decoding="async"><span class="z-portrait-scanline" aria-hidden="true"></span></span>', 'decorative portrait');
+
+// SC2 ability glyphs render crisp HotS <img> icons, decorative unless titled
+const ABILITY = { inspect: 'sc2_overseer.png', kill: 'sc2_explode.png', skull: 'sc2_explode.png', promote: 'sc2_boost.png',
+  check: 'sc2_transfusion.png', approve: 'sc2_transfusion.png', burrow: 'sc2_burrow.png', archive: 'sc2_burrow.png',
+  signal: 'sc2_neural.png', topology: 'sc2_gen_creep.png', supply: 'sc2_supply.gif' };
+for (const [g, f] of Object.entries(ABILITY)) {
+  eq(icons.glyph(g), `<img class="z-ico z-sc2-ico z-glyph z-glyph-${g}" src="/static/hive/${f}" width="15" height="15" alt="" aria-hidden="true" loading="lazy" decoding="async">`, 'ability glyph ' + g);
+}
+const kill = icons.glyph('KILL', { size: 13, title: 'Kill <drone>', class: 'x"y' });
+eq(kill, '<img class="z-ico z-sc2-ico z-glyph z-glyph-kill xy" src="/static/hive/sc2_explode.png" width="13" height="13" alt="Kill &lt;drone&gt;" title="Kill &lt;drone&gt;" loading="lazy" decoding="async">', 'titled ability glyph');
+
+// Inside another <svg> (x / y given) icons become SVG <image> elements with sanitized coordinates
+eq(icons.glyph('inspect', { x: 3, y: 'bad', size: 12 }),
+  '<image class="z-ico z-sc2-ico z-glyph z-glyph-inspect" href="/static/hive/sc2_overseer.png" x="3" width="12" height="12" preserveAspectRatio="xMidYMid slice" aria-hidden="true"/>', 'svg ability glyph');
+eq(icons.caste('queen', { x: 1, y: 2, title: 'Queen <3' }),
+  '<image class="z-ico z-sc2-ico z-caste z-caste-queen" href="/static/hive/sc2_queen.png" x="1" y="2" width="18" height="18" preserveAspectRatio="xMidYMid slice" role="img"><title>Queen &lt;3</title></image>', 'svg caste');
+
+// UI glyphs stay crisp inline SVGs; unknown names fall back to a dot
+for (const g of ['pr', 'log', 'raw', 'copy', 'report', 'chevron', 'pulse', 'close']) {
+  const s = icons.glyph(g);
+  ok(s.startsWith(`<svg class="z-ico z-glyph z-glyph-${g}" width="14" height="14" viewBox="0 0 24 24"`) && s.includes(' aria-hidden="true" focusable="false">') && s.endsWith('</svg>'), 'vector glyph ' + g + ': ' + s);
+}
+ok(icons.glyph('nope').startsWith('<svg class="z-ico z-glyph z-glyph-dot"'), 'unknown glyph fallback');
+const numBad = icons.glyph('pr', { size: '16" onerror="x', x: 'bad', y: Infinity, class: '"><script>' });
+ok(numBad.includes('width="14" height="14"') && !numBad.includes('onerror') && !numBad.includes(' x=') && !numBad.includes(' y=') && !numBad.includes('<script>'), 'numeric sanitization failed: ' + numBad);
+const numGood = icons.glyph('copy', { size: 20, x: 4, y: -2, title: 'Copy <it>' });
+ok(numGood.includes('width="20" height="20" x="4" y="-2"') && numGood.includes('role="img"><title>Copy &lt;it&gt;</title>'), 'valid glyph attrs failed: ' + numGood);
+const rectGlyph = icons.glyph('copy', { size: 19, width: 30, height: 22 });
+ok(rectGlyph.includes('width="30" height="22"'), 'non-square vector glyph failed: ' + rectGlyph);
+
+// Prototype keys never reach Object.prototype through the caste / portrait / glyph / label maps
+for (const pk of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty', 'isPrototypeOf']) {
+  eq(icons.casteUrl(pk), '/static/hive/sc2_cocoon.gif', 'proto casteUrl ' + pk);
+  eq(icons.portraitUrl(pk), '/static/hive/sc2_portrait_larva.gif', 'proto portraitUrl ' + pk);
+  ok(icons.caste(pk).includes('z-caste-unknown') && icons.caste(pk).includes('sc2_cocoon.gif'), 'proto caste ' + pk);
+  ok(icons.portrait(pk).includes('sc2_portrait_larva.gif'), 'proto portrait ' + pk);
+  ok(icons.glyph(pk).startsWith('<svg class="z-ico z-glyph z-glyph-dot"'), 'proto glyph ' + pk);
   eq(icons.label(pk), 'Larva · ' + pk, 'proto label ' + pk);
 }
 console.log('OK');
@@ -2811,9 +2879,32 @@ console.log('OK');
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(p.stdout.strip(), "OK")
-        css = (HERE / "ui" / "hive.css").read_text()
+        ui = HERE / "ui"
+        css = (ui / "hive.css").read_text()
         self.assertEqual(css.count("{"), css.count("}"))
         self.assertIn("overflow-wrap: anywhere;", css)
+        # Every HotS asset the icons and theme reference ships under ui/.
+        refs = set(re.findall(r"sc2_[a-z0-9_]+\.(?:png|gif)", (ui / "hive_icons.js").read_text() + css))
+        self.assertGreaterEqual(len(refs), 25)
+        for name in sorted(refs):
+            self.assertTrue((ui / name).is_file(), "missing HotS asset " + name)
+        # Existing --z-* tokens keep their names; the carapace / amber tokens are defined.
+        for tok in ("bg", "surface", "surface-2", "surface-3", "border", "border-glow", "creep", "creep-soft",
+                    "creep-glow", "acid", "acid-2", "acid-soft", "larva", "larva-soft", "blood", "blood-fg",
+                    "blood-soft", "violet", "violet-soft", "fg", "mut", "faint", "faint-hi", "claude", "codex",
+                    "gemini", "carapace", "carapace-hi", "amber", "amber-dim", "amber-glow"):
+            self.assertIn("--z-%s:" % tok, css)
+        # Strict scoping: every selector targets the Hive (or a .z-* class), never the Efforts board.
+        body = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+        body = re.sub(r"@keyframes[^{]*\{[^{}]*\{[^{}]*\}\s*\}", "", body)
+        for group in re.findall(r"([^{};]+)\{", body):
+            group = group.strip()
+            if group.startswith("@"):
+                continue
+            for sel in group.split(","):
+                sel = sel.strip()
+                self.assertTrue(sel.startswith(".hive") or "body.view-hive" in sel or "aside.wide" in sel
+                                or ".z-" in sel, "unscoped selector: " + sel)
 
     def test_hive_topology_rendering_and_keyboard(self):
         import shutil
