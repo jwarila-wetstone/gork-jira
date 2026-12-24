@@ -3835,6 +3835,7 @@ open(out_path, "w").write(msg)
     def test_round3_process_groups_manual_isolation_and_state(self):
         import contextlib
         import io
+        import re
         import signal
         import subprocess
         import sys
@@ -3999,25 +4000,38 @@ open(out_path, "w").write(msg)
             self.assertNotIn(t_hold["id"], calls)
 
             # 12. decision-wait immediately returns a discussing reply received before wait starts,
-            #     and respects --since for subsequent replies
+            #     and its printed decided_at timestamp round-trips cleanly into --since without prematurely waking
             d_fast = gj.hive_decision_open(conn, "r3", "Fast Discuss", "ctx")
             replied = gj.hive_decision_reply(conn, d_fast["id"], "discussing", reply="First question")
+            # Force a sub-millisecond timestamp that %.3f would round down
+            conn.execute("UPDATE hive_decisions SET decided_at = 1798090854.1234999 WHERE id = ?", (d_fast["id"],))
+            conn.commit()
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 gj.cmd_decision_wait(type("A", (), {"decision_id": d_fast["id"], "since": None, "timeout": 1, "interval": 0.05})())
             self.assertIn("First question", out.getvalue())
             self.assertIn("decided_at=", out.getvalue())
-            # Passing --since <prev decided_at> waits for a newer reply
-            replied2 = gj.hive_decision_reply(conn, d_fast["id"], "discussing", reply="Second question")
+            m_ts = re.search(r"decided_at=([0-9.eE+-]+)", out.getvalue())
+            self.assertIsNotNone(m_ts)
+            printed_cursor = float(m_ts.group(1))
+            # Waiting with the exact printed cursor must NOT immediately return the old reply
+            with self.assertRaises(SystemExit) as to_ctx:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gj.cmd_decision_wait(type("A", (), {"decision_id": d_fast["id"], "since": printed_cursor,
+                                                        "timeout": 0, "interval": 0.01})())
+            self.assertEqual(to_ctx.exception.code, 2)
+            # Passing --since <printed_cursor> wakes immediately once a newer reply arrives
+            gj.hive_decision_reply(conn, d_fast["id"], "discussing", reply="Second question")
             out2 = io.StringIO()
             with contextlib.redirect_stdout(out2):
-                gj.cmd_decision_wait(type("A", (), {"decision_id": d_fast["id"], "since": replied["decided_at"],
+                gj.cmd_decision_wait(type("A", (), {"decision_id": d_fast["id"], "since": printed_cursor,
                                                     "timeout": 1, "interval": 0.05})())
             self.assertIn("Second question", out2.getvalue())
         finally:
             conn.close()
 
     def test_evolution_chamber_structured_decisions_and_doc_viewer(self):
+        import sqlite3
         import urllib.error
         import urllib.request
 
@@ -4408,6 +4422,75 @@ open(out_path, "w").write(msg)
         self.assertEqual(len(snap_many["recent_decisions"]), 10)
         self.assertEqual(len(git_calls), 1)
 
+        #    (o) Malformed MCP decision_update (non-array options/source_refs, string reopen="false") fails & leaves row untouched
+        d_mal = gj.hive_decision_open(conn, "evo", "Strict MCP", "ctx",
+                                      options=[{"id": "A", "title": "Keep", "summary": "s"}],
+                                      source_refs=[{"kind": "url", "ref": "https://example.com/a"}])
+        d_mal = gj.hive_decision_reply(conn, d_mal["id"], "revised", reply="revise")
+        before_mal = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (d_mal["id"],)).fetchone())
+        self.assertTrue(call("decision_update", {
+            "decision_id": d_mal["id"], "options": "not-a-list", "expected_revision": d_mal["revision"],
+        })["isError"])
+        self.assertTrue(call("decision_update", {
+            "decision_id": d_mal["id"], "source_refs": "not-a-list", "expected_revision": d_mal["revision"],
+        })["isError"])
+        self.assertTrue(call("decision_update", {
+            "decision_id": d_mal["id"], "reopen": "false", "comment": "should fail",
+            "expected_revision": d_mal["revision"],
+        })["isError"])
+        after_mal = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (d_mal["id"],)).fetchone())
+        self.assertEqual(after_mal, before_mal)
+
+        #    (p) `gj decide ID open` uses reopening semantics: clears decided_at/overmind_reply, bumps proposal_rev, and re-notifies
+        seen_d2, seen_s2 = {(d_mal["id"], 1)}, set()
+        reopened_cli = gj.hive_decision_reply(conn, d_mal["id"], "open", reply="Reopening for round 2")
+        self.assertEqual(reopened_cli["status"], "open")
+        self.assertEqual(reopened_cli["overmind_reply"], "")
+        self.assertIsNone(reopened_cli["decided_at"])
+        self.assertEqual(reopened_cli["proposal_rev"], 2)
+        notified = []
+        gj.hive_notify_once(conn, seen_d2, seen_s2, notify=lambda t, b: notified.append((t, b)) or True)
+        self.assertTrue(any("#%d:" % d_mal["id"] in b for _, b in notified))
+        self.assertIn((d_mal["id"], 2), seen_d2)
+
+        #    (q) Pre-upgrade DB (origin/master hive_decisions without proposal_rev/revision) upgrades cleanly on notify/serve startup
+        legacy_db = self.tmp / "legacy_upgrade.db"
+        lconn = sqlite3.connect(str(legacy_db))
+        lconn.row_factory = sqlite3.Row
+        lconn.executescript("""
+            CREATE TABLE hive_swarms(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, goal TEXT NOT NULL DEFAULT '',
+                repo_root TEXT NOT NULL DEFAULT '', overlord_session TEXT NOT NULL DEFAULT '', max_supply INTEGER NOT NULL DEFAULT 10,
+                status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                last_report_at REAL NOT NULL DEFAULT 0, last_meta_at REAL NOT NULL DEFAULT 0);
+            CREATE TABLE hive_tasks(id INTEGER PRIMARY KEY, swarm_id INTEGER NOT NULL, title TEXT NOT NULL,
+                spec TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'queued', harness TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '', assignee TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 50,
+                worktree TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '',
+                pid INTEGER, effort_id INTEGER, log_path TEXT NOT NULL DEFAULT '', exit_code INTEGER,
+                result_summary TEXT NOT NULL DEFAULT '', blocker TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL, started_at REAL NOT NULL DEFAULT 0, finished_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+            CREATE TABLE hive_signals(id INTEGER PRIMARY KEY, swarm_id INTEGER NOT NULL, task_id INTEGER,
+                from_agent TEXT NOT NULL, to_agent TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+                created_at REAL NOT NULL, resolved_at REAL, resolution TEXT NOT NULL DEFAULT '');
+            CREATE TABLE hive_decisions(id INTEGER PRIMARY KEY, swarm_id INTEGER NOT NULL, task_id INTEGER,
+                title TEXT NOT NULL, context_md TEXT NOT NULL, options_md TEXT NOT NULL DEFAULT '',
+                recommendation TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+                overmind_reply TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, decided_at REAL);
+            CREATE TABLE hive_reports(id INTEGER PRIMARY KEY, swarm_id INTEGER, kind TEXT NOT NULL, author TEXT NOT NULL,
+                summary_md TEXT NOT NULL, metrics_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL, acknowledged_at REAL);
+            INSERT INTO hive_swarms(id, name, created_at, updated_at) VALUES (1, 'oldsw', 1, 1);
+            INSERT INTO hive_decisions(id, swarm_id, title, context_md, status, created_at) VALUES (1, 1, 'Legacy open', 'ctx', 'open', 1);
+        """)
+        lconn.commit()
+        try:
+            seen_up, seen_up_s = set(), set()
+            self.assertEqual(gj.hive_notify_once(lconn, seen_up, seen_up_s, notify=lambda t, b: True), 1)
+            self.assertIn((1, 1), seen_up)
+            cols_after = {r[1] for r in lconn.execute("PRAGMA table_info(hive_decisions)")}
+            self.assertTrue({"proposal_rev", "revision", "options_json", "comments_json"}.issubset(cols_after))
+        finally:
+            lconn.close()
+
     def test_hive_evolution_drawer_and_option_parser(self):
         import shutil
         import subprocess
@@ -4596,9 +4679,36 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   if (!parts['.z-evo-body'].innerHTML.includes('Full Plan') || parts['.z-evo-body'].innerHTML.includes('<script>bad')) {
     throw new Error('doc viewer render or escaping failed');
   }
+  // Delayed HTTP 409 carrying an older revision must NOT clear an option selected on a newer proposal
+  clickFn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+  if (evo.selectedReply(2) !== 'Approved Option B: Keep pods') throw new Error('expected Option B selected');
+  evo.onConflict(2, { ...dec, revision: 3, proposal_rev: 2 }, 'revision_mismatch');
+  if (evo.selectedReply(2) !== 'Approved Option B: Keep pods') {
+    throw new Error('stale 409 cleared option selected on newer revision');
+  }
   // Closing aborts AbortController so all drawer listeners detach
   onCloseFn();
   if (!listeners[listeners.length - 1].opts.signal.aborted) throw new Error('close did not abort drawer listeners');
+
+  // Closing a reopened decision preserves its draft against an older Hive snapshot even after drawer close
+  const reopenedNew = { ...dec, id: 4, status: 'open', revision: 4, proposal_rev: 2 };
+  const olderClosed = { ...dec, id: 4, status: 'revised', revision: 3, proposal_rev: 1 };
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [], recent_decisions: [olderClosed] });
+  const pKeep = evo.open(4, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => reopenedNew });
+  await pKeep;
+  const inputFn = listeners[listeners.length - 3].fn;
+  inputFn({ target: { dataset: { decInput: '4' }, value: 'conditions after close' } });
+  onCloseFn();
+  evo.pruneDrafts([], [olderClosed]);
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [reopenedNew], recent_decisions: [] });
+  const pReopenAfterClose = evo.open(4, sandbox.window.HiveHost);
+  if (!parts['.z-evo-foot-wrap'].innerHTML.includes('conditions after close')) {
+    throw new Error('stale poll erased draft after reopened drawer was closed');
+  }
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => reopenedNew });
+  await pReopenAfterClose;
+  onCloseFn();
 
   // Closing doc before initial GET /api/decision resolves must NOT reopen doc when GET completes
   sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [dec], recent_decisions: [] });

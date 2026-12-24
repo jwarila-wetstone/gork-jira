@@ -3434,12 +3434,14 @@ DECISION_MAX_REF_LABEL = 160
 def _norm_decision_options(options, strict=False):
     if options is None:
         return []
-    if isinstance(options, str):
+    if strict:
+        if not isinstance(options, list):
+            raise ValueError("options must be an array of option objects")
+        items = options
+    elif isinstance(options, str):
         items = _parse_json_list(options)
     elif isinstance(options, list):
         items = options
-    elif strict:
-        raise ValueError("options must be a list of option objects")
     else:
         return []
     if strict and len(items) > DECISION_MAX_OPTIONS:
@@ -3520,12 +3522,14 @@ def _norm_decision_options(options, strict=False):
 def _norm_decision_refs(source_refs, strict=False):
     if source_refs is None:
         return []
-    if isinstance(source_refs, str):
+    if strict:
+        if not isinstance(source_refs, list):
+            raise ValueError("source_refs must be an array")
+        items = source_refs
+    elif isinstance(source_refs, str):
         items = _parse_json_list(source_refs)
     elif isinstance(source_refs, list):
         items = source_refs
-    elif strict:
-        raise ValueError("source_refs must be a list")
     else:
         return []
     if strict and len(items) > DECISION_MAX_REFS:
@@ -4049,18 +4053,62 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
     ensure_hive_schema(conn)
     if status not in HIVE_DECISION_STATUSES:
         raise ValueError("decision status must be one of: %s" % ", ".join(HIVE_DECISION_STATUSES))
+    if isinstance(expected_proposal_rev, bool):
+        raise ValueError("expected_proposal_rev must be an integer")
     clean_reply = (reply or "").strip()
     t = now()
     with _ImmediateTx(conn):
         row = conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (int(decision_id),)).fetchone()
         if not row:
             raise ValueError("no decision #%s" % decision_id)
+        cur_prop_rev = int(row["proposal_rev"] or 1)
+        if status == "open":
+            if row["status"] not in ("discussing", "revised"):
+                raise DecisionConflictError(
+                    "decision #%s has status %r and cannot be reopened" % (decision_id, row["status"]),
+                    code="already_resolved",
+                )
+            if cur_prop_rev > 1 and expected_proposal_rev is None:
+                raise DecisionConflictError(
+                    "decision #%s was revised (rev %d); reload and pass expected_proposal_rev=%d before reopening"
+                    % (decision_id, cur_prop_rev, cur_prop_rev),
+                    code="revision_mismatch",
+                )
+            if expected_proposal_rev is not None and int(expected_proposal_rev) != cur_prop_rev:
+                raise DecisionConflictError(
+                    "decision #%s was revised (rev %d != %d); reload and review before deciding"
+                    % (decision_id, cur_prop_rev, int(expected_proposal_rev)),
+                    code="revision_mismatch",
+                )
+            comments = _parse_json_list(row["comments_json"])
+            if not comments and row["overmind_reply"]:
+                comments.append({
+                    "author": "overmind",
+                    "role": "human",
+                    "status": row["status"],
+                    "body": row["overmind_reply"],
+                    "at": row["decided_at"] or row["created_at"],
+                })
+            if clean_reply:
+                comments.append({
+                    "author": "overmind",
+                    "role": "human",
+                    "status": "open",
+                    "body": clean_reply,
+                    "at": t,
+                })
+            next_rev = int(row["revision"] or 1) + 1
+            conn.execute(
+                "UPDATE hive_decisions SET status = 'open', overmind_reply = '', comments_json = ?, "
+                "revision = ?, proposal_rev = ?, decided_at = NULL WHERE id = ?",
+                (json.dumps(comments, ensure_ascii=False), next_rev, cur_prop_rev + 1, int(decision_id)))
+            saved = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (int(decision_id),)).fetchone())
+            return saved
         if row["status"] not in ("open", "discussing"):
             raise DecisionConflictError(
                 "decision #%s is already %s; reload to see the latest status" % (decision_id, row["status"]),
                 code="already_resolved",
             )
-        cur_prop_rev = int(row["proposal_rev"] or 1)
         if status != "discussing" and cur_prop_rev > 1 and expected_proposal_rev is None:
             raise DecisionConflictError(
                 "decision #%s was revised (rev %d); reload and pass expected_proposal_rev=%d before deciding"
@@ -4102,6 +4150,10 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
                          context_md=None, current_md=None, options=None, options_md=None,
                          recommendation=None, source_refs=None, reopen=False, expected_revision=None):
     ensure_hive_schema(conn)
+    if not isinstance(reopen, bool):
+        raise ValueError("reopen must be a boolean")
+    if isinstance(expected_revision, bool):
+        raise ValueError("expected_revision must be an integer")
     clean_comment = (comment or "").strip()
     clean_author = (author or "overlord").strip() or "overlord"
     if clean_author.lower() == "overmind" or clean_author.lower().startswith("overmind:"):
@@ -5191,7 +5243,7 @@ def cmd_decision_wait(args):
         else:
             moved = (row["status"] != "open") if row["status"] != "discussing" else (decided > 0)
         if moved:
-            print("Decision #%d (%s) -> %s (revision=%d, decided_at=%.3f)" % (
+            print("Decision #%d (%s) -> %s (revision=%d, decided_at=%.17g)" % (
                 did, row["title"], row["status"], int(row["revision"] or 1), decided))
             if row["overmind_reply"]:
                 print("\nOvermind reply:\n%s" % row["overmind_reply"])
@@ -5912,6 +5964,9 @@ def _mcp_hive_call(name, args):
         elif name == "decision_update":
             if args.get("decision_id") is None:
                 raise ValueError("decision_id is required")
+            reopen_val = args.get("reopen", False)
+            if not isinstance(reopen_val, bool):
+                raise ValueError("reopen must be a boolean")
             res = hive_decision_update(
                 conn, args["decision_id"],
                 comment=args.get("comment", ""), author=args.get("author", "overlord"),
@@ -5919,7 +5974,7 @@ def _mcp_hive_call(name, args):
                 context_md=args.get("context_md"), current_md=args.get("current_md"),
                 options=args.get("options"), options_md=args.get("options_md"),
                 recommendation=args.get("recommendation"), source_refs=args.get("source_refs"),
-                reopen=bool(args.get("reopen", False)),
+                reopen=reopen_val,
                 expected_revision=args.get("expected_revision"),
             )
         elif name == "report_post":
@@ -7064,6 +7119,7 @@ def hive_notify_once(conn, seen_dec, seen_sig, notify=_notify_macos):
     """Alert the Overmind only on new open design decisions or escalations (never routine reports)."""
     if not hive_tables_exist(conn):
         return 0
+    ensure_hive_schema(conn)
     sent = 0
     for r in conn.execute(
             "SELECT d.id, d.title, d.proposal_rev, w.name FROM hive_decisions d JOIN hive_swarms w ON w.id = d.swarm_id "
@@ -7085,6 +7141,8 @@ def hive_notify_once(conn, seen_dec, seen_sig, notify=_notify_macos):
 
 def cmd_serve(args):
     conn = db()
+    if hive_tables_exist(conn):
+        ensure_hive_schema(conn)
     if not args.no_sync:
         def loop():
             while True:

@@ -5,6 +5,7 @@
   'use strict';
   const HiveUI = (window.HiveUI = window.HiveUI || {});
   const drafts = Object.create(null);
+  const draftRevs = Object.create(null);
   const selectedOpts = Object.create(null);
   let active = null;
 
@@ -184,9 +185,11 @@
     const key = String(id);
     if (submittedRaw === undefined || drafts[key] === submittedRaw) {
       delete drafts[key];
+      if (!selectedOpts[key] || submittedRaw === undefined || clearSelection) delete draftRevs[key];
     }
     if (submittedRaw === undefined || clearSelection) {
       delete selectedOpts[key];
+      if (drafts[key] === undefined) delete draftRevs[key];
     }
   }
 
@@ -243,13 +246,29 @@
     };
   }
 
+  function recordDraftRev(id, dec) {
+    if (!dec) return;
+    const key = String(id);
+    const rev = dec.revision != null ? Number(dec.revision) : null;
+    const decidedAt = dec.decided_at != null ? Number(dec.decided_at) : null;
+    const prev = draftRevs[key];
+    if (prev && prev.revision != null && rev != null && prev.revision > rev) return;
+    draftRevs[key] = { revision: rev, decided_at: decidedAt };
+  }
+
   function keepActiveOpen(id, recentDecisions) {
-    const ao = activeOpenDecision();
-    if (!ao || ao.id !== String(id)) return false;
-    const closed = Array.isArray(recentDecisions) ? recentDecisions.find(d => String(d.id) === String(id)) : null;
+    const key = String(id);
+    const closed = Array.isArray(recentDecisions) ? recentDecisions.find(d => String(d.id) === key) : null;
     if (!closed) return false;
-    if (closed.revision != null && ao.revision != null) return Number(closed.revision) < ao.revision;
-    if (closed.decided_at != null && ao.decided_at != null) return Number(closed.decided_at) < ao.decided_at;
+    const ao = activeOpenDecision();
+    const candidates = [];
+    if (ao && ao.id === key) candidates.push(ao);
+    if (draftRevs[key]) candidates.push(draftRevs[key]);
+    if (!candidates.length) return false;
+    for (const c of candidates) {
+      if (closed.revision != null && c.revision != null && Number(closed.revision) < c.revision) return true;
+      if (closed.decided_at != null && c.decided_at != null && Number(closed.decided_at) < c.decided_at) return true;
+    }
     return false;
   }
 
@@ -258,6 +277,7 @@
     const keep = id => openIds.has(id) || keepActiveOpen(id, recentDecisions);
     Object.keys(drafts).forEach(id => { if (!keep(id)) delete drafts[id]; });
     Object.keys(selectedOpts).forEach(id => { if (!keep(id)) delete selectedOpts[id]; });
+    Object.keys(draftRevs).forEach(id => { if (!keep(id)) delete draftRevs[id]; });
     if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
       document.querySelectorAll('[data-dec-input]').forEach(el => {
         if (!keep(String(el.dataset.decInput))) el.value = '';
@@ -585,7 +605,10 @@
 
     function captureDraft() {
       const ta = footEl.querySelector('[data-dec-input]');
-      if (ta) drafts[session.id] = ta.value;
+      if (ta) {
+        drafts[session.id] = ta.value;
+        if (ta.value) recordDraftRev(session.id, session.dec);
+      }
     }
 
     function render(force) {
@@ -723,6 +746,7 @@
       if (active !== session) return;
       if (ev.target && ev.target.dataset && ev.target.dataset.decInput === session.id) {
         drafts[session.id] = ev.target.value;
+        recordDraftRev(session.id, session.dec);
       }
     }, sigOpt);
 
@@ -758,6 +782,7 @@
           delete selectedOpts[session.id];
         } else {
           selectedOpts[session.id] = { id: oid, title: otitle, proposalRev: propRev };
+          recordDraftRev(session.id, session.dec);
         }
         captureDraft();
         render(true);
@@ -789,9 +814,14 @@
           docInvalidated = true;
         }
       }
-      if (revised) {
+      const resolved = Boolean(incoming.status && incoming.status !== 'open' && incoming.status !== 'discussing');
+      if (revised || resolved) {
         delete selectedOpts[session.id];
-        noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
+        if (revised) {
+          noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
+        } else if (conflictMsg) {
+          noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
+        }
       } else if (conflictMsg) {
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
       } else if (!hadDec) {
@@ -862,7 +892,6 @@
 
   function onConflict(id, freshDec, code) {
     if (!active || active.id !== String(id) || !freshDec) return;
-    delete selectedOpts[active.id];
     const msg = code === 'already_resolved'
       ? `Decision already ${freshDec.status || 'resolved'} in another tab — showing the latest state.`
       : `Proposal changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated options before approving.`;
