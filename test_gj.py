@@ -4552,23 +4552,41 @@ open(out_path, "w").write(msg)
             gj.now = real_now
         self.assertGreater(r2["decided_at"], r1["decided_at"])
         self.assertGreater(r3["decided_at"], r2["decided_at"])
-        # Legacy empty-reply decision reopened via BOTH decision_update(reopen=True) and decide(status='open') preserves timestamp floor under clock rollback
+        # Legacy empty-reply decision reopened via BOTH decision_update(reopen=True) and decide(status='open')
+        # (including after an intervening agent comment OR pre-existing agent comment) preserves timestamp floor under clock rollback
         for via_cli in (False, True):
-            d_leg_empty = gj.hive_decision_open(conn, "evo", "Legacy empty %s" % via_cli, "ctx")
-            conn.execute("UPDATE hive_decisions SET status = 'revised', overmind_reply = '', comments_json = '[]', "
-                         "decided_at = 2000.0 WHERE id = ?", (d_leg_empty["id"],))
-            conn.commit()
-            gj.now = lambda: 1500.0
-            try:
-                if via_cli:
-                    re_e = gj.hive_decision_reply(conn, d_leg_empty["id"], "open")
-                else:
-                    re_e = gj.hive_decision_update(conn, d_leg_empty["id"], reopen=True, expected_revision=1)
-                r_after = gj.hive_decision_reply(conn, d_leg_empty["id"], "discussing", reply="next",
-                                                 expected_proposal_rev=re_e["proposal_rev"])
-            finally:
-                gj.now = real_now
-            self.assertGreater(r_after["decided_at"], 2000.0)
+            for mode in ("plain", "agent_comment", "preexisting_agent"):
+                d_leg_empty = gj.hive_decision_open(conn, "evo", "Legacy empty %s %s" % (via_cli, mode), "ctx")
+                init_comments = (
+                    json.dumps([{"author": "overlord", "role": "agent", "status": "comment", "body": "pre", "at": 1400.0}])
+                    if mode == "preexisting_agent" else "[]"
+                )
+                conn.execute(
+                    "UPDATE hive_decisions SET status = 'revised', overmind_reply = '', comments_json = ?, "
+                    "decided_at = 2000.0 WHERE id = ?",
+                    (init_comments, d_leg_empty["id"]),
+                )
+                conn.commit()
+                gj.now = lambda: 1500.0
+                try:
+                    cur_rev = 1
+                    if mode == "agent_comment":
+                        upd_c = gj.hive_decision_update(conn, d_leg_empty["id"], comment="agent follow-up")
+                        cur_rev = upd_c["revision"]
+                    if via_cli:
+                        re_e = gj.hive_decision_reply(conn, d_leg_empty["id"], "open")
+                    else:
+                        re_e = gj.hive_decision_update(conn, d_leg_empty["id"], reopen=True, expected_revision=cur_rev)
+                    re_comments = json.loads(re_e["comments_json"])
+                    self.assertEqual(sum(1 for c in re_comments if c.get("role") == "human" and c.get("at") == 2000.0), 1)
+                    if mode != "plain":
+                        self.assertEqual(re_comments[0]["role"], "human")
+                        self.assertEqual(re_comments[1]["role"], "agent")
+                    r_after = gj.hive_decision_reply(conn, d_leg_empty["id"], "discussing", reply="next",
+                                                     expected_proposal_rev=re_e["proposal_rev"])
+                finally:
+                    gj.now = real_now
+                self.assertGreater(r_after["decided_at"], 2000.0)
 
         # Cross-repo doc_id: switching a swarm between two repos with identical docs/plan.md produces distinct doc_id tokens
         repo2 = self.tmp / "repo2"
@@ -4869,6 +4887,48 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   await pMismatchIdx;
   if (fetchCalls.slice(callsBefore10).some(f => f.url.startsWith('/api/decision/doc'))) {
     throw new Error('stale cache docIdx auto-opened a different document identity');
+  }
+  onCloseFn();
+
+  // Newer Hive sync (rev 5) arriving before stale detail GET (rev 4) must still consume pendingDocIdx when doc_id matches (and skip if mismatched)
+  const syncDocMatchLatest = { ...freshDocDec, id: 11 };
+  const syncDocMatchStale = { ...staleDocDec, id: 11, lineage: syncDocMatchLatest.lineage };
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [syncDocMatchLatest], recent_decisions: [] });
+  const pSeed11 = evo.open(11, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => syncDocMatchLatest });
+  await pSeed11;
+  listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+  onCloseFn();
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [syncDocMatchStale], recent_decisions: [] });
+  const callsBefore11 = fetchCalls.length;
+  const pSyncWins = evo.open(11, sandbox.window.HiveHost, { docIdx: 0 });
+  const detailReq11 = pending[pending.length - 1];
+  evo.sync({ open_decisions: [{ ...syncDocMatchLatest, revision: 5, comments: syncDocMatchLatest.comments.concat({ author: 'agent', role: 'agent', status: 'comment', body: 'ok' }) }], recent_decisions: [] });
+  detailReq11.resolve({ ok: true, status: 200, json: async () => syncDocMatchLatest });
+  await pSyncWins;
+  const docCalls11 = fetchCalls.slice(callsBefore11).filter(f => f.url === '/api/decision/doc?id=11&idx=0');
+  if (docCalls11.length !== 1 || evo.activeDecision(11).revision !== 5) {
+    throw new Error('sync rev 5 before GET rev 4 dropped matching pendingDocIdx or lost rev 5: ' + JSON.stringify({ docCalls11, act: evo.activeDecision(11) }));
+  }
+  onCloseFn();
+
+  const syncDocDiffLatest = { ...freshDocDec, id: 12 };
+  const syncDocDiffStale = { ...staleDocDec, id: 12 };
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [syncDocDiffLatest], recent_decisions: [] });
+  const pSeed12 = evo.open(12, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => syncDocDiffLatest });
+  await pSeed12;
+  listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+  onCloseFn();
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [syncDocDiffStale], recent_decisions: [] });
+  const callsBefore12 = fetchCalls.length;
+  const pSyncDiff = evo.open(12, sandbox.window.HiveHost, { docIdx: 0 });
+  const detailReq12 = pending[pending.length - 1];
+  evo.sync({ open_decisions: [{ ...syncDocDiffLatest, revision: 5 }], recent_decisions: [] });
+  detailReq12.resolve({ ok: true, status: 200, json: async () => syncDocDiffLatest });
+  await pSyncDiff;
+  if (fetchCalls.slice(callsBefore12).some(f => f.url.startsWith('/api/decision/doc'))) {
+    throw new Error('sync rev 5 before GET rev 4 opened mismatched doc_id');
   }
   onCloseFn();
 

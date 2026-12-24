@@ -822,6 +822,31 @@
       optCard.click();
     }, sigOpt);
 
+    function consumePendingActions(finalAttempt) {
+      if (active !== session || !session.dec) return;
+      if (pendingDocIdx !== null && !session.docState) {
+        const idxToLoad = pendingDocIdx;
+        const docs = ((session.dec.lineage || {}).docs || []);
+        const meta = docs.find(x => Number(x.idx) === idxToLoad);
+        const idMatches = Boolean(meta && (!pendingDocExpectedId || docIdentity(meta) === pendingDocExpectedId));
+        if (meta && meta.readable && idMatches) {
+          pendingDocIdx = null;
+          loadDoc(idxToLoad);
+        } else if (finalAttempt || (meta && !idMatches)) {
+          pendingDocIdx = null;
+        }
+      }
+      if (pendingFocusReply) {
+        const ta = footEl.querySelector('[data-dec-input]');
+        if (ta) {
+          ta.focus();
+          pendingFocusReply = false;
+        } else if (finalAttempt) {
+          pendingFocusReply = false;
+        }
+      }
+    }
+
     function applyDecision(incoming, force, conflictMsg) {
       if (active !== session || !incoming) return false;
       if (!isNewerOrEqual(incoming, session.dec)) return false;
@@ -851,6 +876,7 @@
       }
       session.dec = incoming;
       render(Boolean(force || revised || selOutdated || docInvalidated));
+      consumePendingActions(true);
       return true;
     }
 
@@ -858,19 +884,7 @@
 
     if (cached) {
       render(true);
-      if (pendingDocIdx !== null) {
-        const docs = ((cached.lineage || {}).docs || []);
-        const meta = docs.find(x => Number(x.idx) === pendingDocIdx);
-        if (meta && meta.readable) {
-          const idxToLoad = pendingDocIdx;
-          pendingDocIdx = null;
-          loadDoc(idxToLoad);
-        }
-      }
-      if (pendingFocusReply) {
-        const ta = footEl.querySelector('[data-dec-input]');
-        if (ta) { ta.focus(); pendingFocusReply = false; }
-      }
+      consumePendingActions(false);
     } else {
       noticeEl.innerHTML = '<div class="wait"><span class="pulse"></span>Loading decision…</div>';
     }
@@ -887,19 +901,6 @@
         if (active !== session) return;
         if (!isNewerOrEqual(fresh, session.dec)) return;
         applyDecision(fresh, true);
-        if (pendingDocIdx !== null && !session.docState) {
-          const idxToLoad = pendingDocIdx;
-          pendingDocIdx = null;
-          const freshDocs = ((fresh.lineage || {}).docs || []);
-          const freshMeta = freshDocs.find(x => Number(x.idx) === idxToLoad);
-          if (freshMeta && freshMeta.readable && (!pendingDocExpectedId || docIdentity(freshMeta) === pendingDocExpectedId)) {
-            loadDoc(idxToLoad);
-          }
-        }
-        if (pendingFocusReply) {
-          const ta = footEl.querySelector('[data-dec-input]');
-          if (ta) { ta.focus(); pendingFocusReply = false; }
-        }
       }).catch(e => {
         if (e && e.name === 'AbortError') return;
         if (active === session) noticeEl.innerHTML = `<div class="txt why">${esc(e.message || 'Failed to load decision')}</div>`;

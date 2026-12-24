@@ -4116,6 +4116,37 @@ def hive_decision_open(conn, swarm_ref, title, context_md, options_md="", recomm
     return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
 
 
+def _preserve_legacy_human_event(comments, row):
+    if not row["overmind_reply"] and row["decided_at"] is None:
+        return False
+    dec_at = row["decided_at"]
+    last_human_idx = -1
+    for i, c in enumerate(comments):
+        if not isinstance(c, dict):
+            continue
+        is_human = c.get("role") == "human" or (
+            not c.get("role") and str(c.get("author") or "").strip().lower() == "overmind"
+        )
+        if not is_human:
+            continue
+        last_human_idx = i
+        if dec_at is None:
+            return False
+        try:
+            if float(c.get("at") or 0) == float(dec_at):
+                return False
+        except (TypeError, ValueError):
+            pass
+    comments.insert(last_human_idx + 1, {
+        "author": "overmind",
+        "role": "human",
+        "status": row["status"],
+        "body": row["overmind_reply"] or "",
+        "at": dec_at if dec_at is not None else row["created_at"],
+    })
+    return True
+
+
 def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_rev=None):
     ensure_hive_schema(conn)
     did = _require_pos_int(decision_id, "decision_id")
@@ -4157,14 +4188,7 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                     % (did, cur_prop_rev, exp_prop),
                     code="revision_mismatch",
                 )
-            if not comments and (row["overmind_reply"] or row["decided_at"]):
-                comments.append({
-                    "author": "overmind",
-                    "role": "human",
-                    "status": row["status"],
-                    "body": row["overmind_reply"] or "",
-                    "at": row["decided_at"] or row["created_at"],
-                })
+            _preserve_legacy_human_event(comments, row)
             if clean_reply:
                 comments.append({
                     "author": "overmind",
@@ -4197,14 +4221,7 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                 % (did, cur_prop_rev, exp_prop),
                 code="revision_mismatch",
             )
-        if not comments and row["overmind_reply"]:
-            comments.append({
-                "author": "overmind",
-                "role": "human",
-                "status": row["status"],
-                "body": row["overmind_reply"],
-                "at": row["decided_at"] or row["created_at"],
-            })
+        _preserve_legacy_human_event(comments, row)
         comments.append({
             "author": "overmind",
             "role": "human",
@@ -4292,18 +4309,9 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
             updates.append("source_refs_json = ?")
             params.append(json.dumps(_norm_decision_refs(source_refs, strict=True), ensure_ascii=False))
         did_reopen = bool(reopen and row["status"] in ("discussing", "revised"))
-        if clean_comment or (did_reopen and (row["overmind_reply"] or row["decided_at"])):
+        if clean_comment or (did_reopen and (row["overmind_reply"] or row["decided_at"] is not None)):
             comments = _parse_json_list(row["comments_json"])
-            comments_changed = False
-            if not comments and (row["overmind_reply"] or (did_reopen and row["decided_at"])):
-                comments.append({
-                    "author": "overmind",
-                    "role": "human",
-                    "status": row["status"],
-                    "body": row["overmind_reply"] or "",
-                    "at": row["decided_at"] or row["created_at"],
-                })
-                comments_changed = True
+            comments_changed = _preserve_legacy_human_event(comments, row)
             if clean_comment:
                 comments.append({
                     "author": clean_author,
