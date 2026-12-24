@@ -171,8 +171,27 @@
     return lead.length > max ? lead.slice(0, max - 1).trimEnd() + '…' : lead;
   }
 
-  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged' };
+  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', skipped: 'merged', pending: 'bad' };
+  const OPS_TIMING_LABEL = {
+    now: 'NOW',
+    pre_merge: 'PRE-MERGE',
+    before_next_wave: 'BEFORE NEXT WAVE',
+    post_merge: 'POST-MERGE',
+    cleanup: 'CLEANUP',
+  };
   const TASK_CHIP = { claimed: 'ok', in_progress: 'ok', blocked: 'bad', done: 'ok', pr_open: 'merged', proposed: 'warn' };
+
+  function isGateOpen(d) {
+    if (!d) return false;
+    if (d.kind === 'ops') return d.ops_state === 'pending' || d.ops_state === 'authorized';
+    return d.status === 'open' || d.status === 'discussing';
+  }
+
+  function copyableCommands(md) {
+    const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = lines.filter(l => !/^\s*(?:`{3,}|~{3,})/.test(l));
+    return out.join('\n').trim() || String(md || '').trim();
+  }
 
   function close() {
     if (!active) return;
@@ -243,7 +262,7 @@
 
   function activeOpenDecision() {
     if (!active || !active.dec) return null;
-    if (active.dec.status !== 'open' && active.dec.status !== 'discussing') return null;
+    if (!isGateOpen(active.dec)) return null;
     return {
       id: active.id,
       revision: active.dec.revision != null ? Number(active.dec.revision) : null,
@@ -301,7 +320,7 @@
   function findCached(id, hiveData) {
     const key = String(id);
     if (!hiveData) return null;
-    for (const list of [hiveData.open_decisions, hiveData.recent_decisions]) {
+    for (const list of [hiveData.open_ops_gates, hiveData.recent_ops_gates, hiveData.open_decisions, hiveData.recent_decisions]) {
       if (!Array.isArray(list)) continue;
       const found = list.find(d => String(d.id) === key);
       if (found) return found;
@@ -311,22 +330,38 @@
 
   function headerHtml(d, host) {
     const { esc, ago } = host;
-    const st = d.status || 'open';
-    const chipCls = STATUS_CHIP[st] || '';
-    const when = st === 'open' || st === 'discussing' ? ago(d.created_at) : ago(d.decided_at || d.created_at);
-    return `${icon('caste', 'evo', { size: 28, title: '' }) || img('/static/hive/sc2_evo.png', 28)}
+    const isOps = d.kind === 'ops';
+    const st = isOps ? (d.ops_state || 'pending') : (d.status || 'open');
+    const chipCls = isOps && d.status === 'discussing' && st === 'pending' ? 'warn' : (STATUS_CHIP[st] || '');
+    const stLabel = isOps
+      ? (st === 'authorized' ? 'authorized · Overlord running'
+        : d.status === 'discussing' && st === 'pending' ? 'discussing' : st)
+      : st;
+    const when = isGateOpen(d) ? ago(d.created_at) : ago(d.updated_at || d.decided_at || d.created_at);
+    const headIco = isOps
+      ? img('/static/hive/sc2_neural.png', 28)
+      : (icon('caste', 'evo', { size: 28, title: '' }) || img('/static/hive/sc2_evo.png', 28));
+    const timingChip = isOps && d.ops_timing
+      ? `<span class="chip ${d.ops_timing === 'cleanup' ? 'warn' : 'bad'}">${esc(OPS_TIMING_LABEL[d.ops_timing] || d.ops_timing)}</span>` : '';
+    const scopeChip = isOps
+      ? (d.gate_scope === 'swarm' ? '<span class="chip bad">BLOCKS SWARM</span>'
+        : d.gate_scope === 'task' ? `<span class="chip warn">BLOCKS TASK${d.task_id ? ' #' + esc(d.task_id) : ''}</span>`
+        : '<span class="chip">ADVISORY</span>') : '';
+    return `${headIco}
       <div class="z-evo-head-meta">
         <div class="z-evo-head-top">
-          <span class="title">#${esc(d.id)} ${esc(d.title || 'Decision')}</span>
+          <span class="title">#${esc(d.id)} ${esc(d.title || (isOps ? 'Manual Ops Gate' : 'Decision'))}</span>
         </div>
         <div class="z-evo-head-chips">
-          <span class="chip ${chipCls}">${esc(st)}</span>
+          ${timingChip}
+          ${scopeChip}
+          <span class="chip ${chipCls}">${esc(stLabel)}</span>
           ${d.swarm_name ? `<span class="chip">${esc(d.swarm_name)}</span>` : ''}
           ${d.swarm_repo_name ? `<span class="chip z-evo-repo">${esc(d.swarm_repo_name)}</span>` : ''}
           ${when ? `<span class="age">${esc(when)}</span>` : ''}
         </div>
       </div>
-      <button class="x" data-act="close" aria-label="Close Evolution Chamber" title="Close (Esc)">×</button>`;
+      <button class="x" data-act="close" aria-label="Close drawer" title="Close (Esc)">×</button>`;
   }
 
   function optionCardHtml(opt, decId, selectable, selectedId, esc) {
@@ -371,15 +406,19 @@
     const rows = list.map(c => {
       const who = String(c.author || 'overmind');
       const isHuman = c.role === 'human' || (!c.role && who.toLowerCase() === 'overmind');
-      const st = String(c.status || '');
-      const stCls = STATUS_CHIP[st] || '';
+      const st = String(c.ops_action || c.ops_state || c.status || '');
+      const stCls = STATUS_CHIP[c.ops_state || c.status || ''] || (c.ops_action === 'authorize' ? 'ok' : '');
+      const stLabel = c.ops_action === 'authorize' ? 'authorized Overlord'
+        : c.ops_action === 'complete' ? 'marked done'
+        : c.ops_action === 'skip' ? 'skipped'
+        : st;
       return `<div class="z-evo-msg ${isHuman ? 'human' : 'agent'}">
         <div class="z-evo-msg-head">
           <b>${esc(isHuman ? 'Overmind' : who)}</b>
-          ${st && st !== 'comment' ? `<span class="chip ${stCls}">${esc(st)}</span>` : ''}
+          ${stLabel && stLabel !== 'comment' ? `<span class="chip ${stCls}">${esc(stLabel)}</span>` : ''}
           ${c.at ? `<span class="age">${esc(ago(c.at))}</span>` : ''}
         </div>
-        ${c.body ? `<div class="md">${renderMd(c.body)}</div>` : `<div class="z-evo-msg-empty">Marked ${esc(st || 'updated')} without comment.</div>`}
+        ${c.body ? `<div class="md">${renderMd(c.body)}</div>` : `<div class="z-evo-msg-empty">Marked ${esc(stLabel || 'updated')} without comment.</div>`}
       </div>`;
     }).join('');
     return `<section class="z-evo-sec z-evo-thread">
@@ -388,9 +427,51 @@
     </section>`;
   }
 
-  function mainColumnHtml(d, host, selectedId) {
+  function opsMainColumnHtml(d, host) {
     const { esc } = host;
-    const isOpen = d.status === 'open' || d.status === 'discussing';
+    const tldr = d.summary || firstSentence(d.context_md, 240);
+    const showFullContext = Boolean(d.context_md && (!tldr || d.context_md.trim() !== tldr.trim()));
+    const cmdRaw = copyableCommands(d.commands_md);
+    const isAuth = d.ops_state === 'authorized';
+    return `<div class="z-evo-main">
+      ${tldr ? `<section class="z-evo-tldr z-ops-tldr">
+        <span class="z-evo-kicker">Manual Cluster / DB Operation</span>
+        <div class="md">${renderMd(tldr)}</div>
+      </section>` : ''}
+      ${isAuth ? `<section class="z-ops-auth-banner">
+        <b>Authorized for Overlord execution.</b> This gate stays blocking until the Overlord finishes executing, verifies live state, and calls <code>ops_gate_complete</code> (or you click <b>I ran it (Done)</b> below).
+      </section>` : ''}
+      ${d.commands_md ? `<section class="z-evo-sec z-ops-commands">
+        <div class="z-evo-sec-head">
+          <h4>Runbook &amp; Commands</h4>
+          <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(cmdRaw)}">${icon('glyph', 'copy', { size: 13, title: '' })} Copy commands</button>
+        </div>
+        <div class="md">${renderMd(d.commands_md)}</div>
+      </section>` : ''}
+      ${d.verify_md ? `<section class="z-evo-sec z-evo-rec">
+        <h4>Post-Op Verification Check</h4>
+        <div class="md">${renderMd(d.verify_md)}</div>
+      </section>` : ''}
+      ${showFullContext ? `<section class="z-evo-sec">
+        <h4>Why Now &amp; Impact</h4>
+        <div class="md">${renderMd(d.context_md)}</div>
+      </section>` : ''}
+      ${d.current_md ? `<section class="z-evo-sec z-evo-current">
+        <h4>Current State / Rollback</h4>
+        <div class="md">${renderMd(d.current_md)}</div>
+      </section>` : ''}
+      ${d.ops_evidence ? `<section class="z-evo-sec z-ops-evidence">
+        <h4>Verification Evidence</h4>
+        <div class="md">${renderMd(d.ops_evidence)}</div>
+      </section>` : ''}
+      ${commentsHtml(d, host)}
+    </div>`;
+  }
+
+  function mainColumnHtml(d, host, selectedId) {
+    if (d.kind === 'ops') return opsMainColumnHtml(d, host);
+    const { esc } = host;
+    const isOpen = isGateOpen(d);
     const tldr = d.summary || firstSentence(d.context_md, 240);
     const showFullContext = Boolean(d.context_md && (!tldr || d.context_md.trim() !== tldr.trim()));
     const parsedOpts = parseOptionsWithPreamble(d);
@@ -499,7 +580,7 @@
         </div>
       </div>
       <div class="z-evo-rail-sec">
-        <h4>Design Docs</h4>
+        <h4>${d.kind === 'ops' ? 'Runbook Docs' : 'Design Docs'}</h4>
         <div class="z-evo-refs">${docItems}</div>
       </div>
       ${taskItems ? `<div class="z-evo-rail-sec"><h4>Related Tasks &amp; Drones</h4><div class="z-evo-refs">${taskItems}</div></div>` : ''}
@@ -545,17 +626,31 @@
 
   function footerHtml(d, host, selectedOpt) {
     const { esc, ago } = host;
-    const isOpen = d.status === 'open' || d.status === 'discussing';
+    const isOps = d.kind === 'ops';
+    const isOpen = isGateOpen(d);
     if (!isOpen) {
-      const cls = STATUS_CHIP[d.status] || '';
+      const st = isOps ? (d.ops_state || d.status) : d.status;
+      const cls = STATUS_CHIP[st] || '';
       return `<div class="z-evo-foot resolved">
-        <span class="chip ${cls}">${esc(d.status)}</span>
-        <span class="z-evo-resolved-note">Resolved ${esc(ago(d.decided_at || d.created_at) || 'recently')}.</span>
+        <span class="chip ${cls}">${esc(st)}</span>
+        <span class="z-evo-resolved-note">Resolved ${esc(ago(d.updated_at || d.decided_at || d.created_at) || 'recently')}.</span>
       </div>`;
     }
     const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id) ? ' disabled' : '';
     const draft = drafts[String(d.id)] ?? '';
     const propRev = Number(d.proposal_rev || 1);
+    if (isOps) {
+      const isAuth = d.ops_state === 'authorized';
+      return `<div class="z-evo-foot z-ops-foot">
+        <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to ops gate #${esc(d.id)}" placeholder="${isAuth ? 'Optional note if completing manually or revoking authorization… (⌘/Ctrl+Enter to Discuss)' : 'Verification output, conditions, or follow-up question… (⌘/Ctrl+Enter to Discuss)'}">\n${esc(draft)}</textarea>
+        <div class="dacts">
+          ${!isAuth ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>` : ''}
+          <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+          <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_neural.png')} ${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
+          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_explode.png')} Defer / Skip</button>
+        </div>
+      </div>`;
+    }
     const approveLabel = selectedOpt ? `Approve Option ${selectedOpt.id}` : 'Approve';
     // Leading newline survives the HTML parser's initial textarea newline strip.
     return `<div class="z-evo-foot">
@@ -676,7 +771,7 @@
       const selRange = hadFocus ? [taPrev.selectionStart, taPrev.selectionEnd, taPrev.selectionDirection] : null;
       if (taPrev) drafts[session.id] = taPrev.value;
 
-      const footSig = JSON.stringify([d.status, d.decided_at, d.proposal_rev, selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
+      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.proposal_rev, selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
       if (force || footSig !== session.lastFootSig) {
         footEl.innerHTML = footerHtml(d, host, sel);
         session.lastFootSig = footSig;
@@ -866,7 +961,7 @@
           docInvalidated = true;
         }
       }
-      const resolved = Boolean(incoming.status && incoming.status !== 'open' && incoming.status !== 'discussing');
+      const resolved = !isGateOpen(incoming);
       const curSel = selectedOpts[session.id];
       const selOutdated = Boolean(curSel && curSel.proposalRev != null && nextProp > Number(curSel.proposalRev));
       if (resolved || selOutdated) delete selectedOpts[session.id];
@@ -923,20 +1018,24 @@
 
   function onConflict(id, freshDec, code) {
     if (!active || active.id !== String(id) || !freshDec) return;
+    const isOps = freshDec.kind === 'ops';
+    const curState = isOps ? (freshDec.ops_state || freshDec.status) : freshDec.status;
     const msg = code === 'already_resolved'
-      ? `Decision already ${freshDec.status || 'resolved'} in another tab — showing the latest state.`
-      : `Proposal changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated options before approving.`;
+      ? `${isOps ? 'Ops gate' : 'Decision'} already ${curState || 'resolved'} in another tab — showing the latest state.`
+      : `${isOps ? 'Runbook' : 'Proposal'} changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated details before replying.`;
     active.applyDecision(freshDec, true, msg);
   }
 
   function onDecided(id, saved, status) {
     if (!active || active.id !== String(id)) return;
-    const nextStatus = (saved && saved.status) || status;
-    if (nextStatus === 'discussing') {
-      if (saved && saved.id) active.applyDecision(Object.assign({}, active.dec || {}, saved), true);
+    const merged = Object.assign({}, active.dec || {}, saved || {});
+    if (!merged.status && status) merged.status = status;
+    const staysOpen = merged.status === 'discussing' || isGateOpen(merged);
+    if (staysOpen) {
+      if (saved && saved.id) active.applyDecision(merged, true);
       const drawer = active.host.$('drawer');
       const main = drawer && drawer.querySelector('.z-evo-main');
-      if (main) main.scrollTop = main.scrollHeight;
+      if (main) main.scrollTop = merged.kind === 'ops' && merged.ops_state === 'authorized' ? 0 : main.scrollHeight;
       return;
     }
     if (active.host && typeof active.host.closeDrawer === 'function') active.host.closeDrawer();

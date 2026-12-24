@@ -237,6 +237,9 @@
     const items = [
       ['working', `${used}/${cap}`, used, 'supply', sc2Img('supply', 14),
         `Supply: ${used} of ${cap} Drone slots in use across active Swarms`],
+      ['bad', num(m.open_ops_gates), num(m.open_ops_gates), 'ops gates',
+        `<img class="z-ico z-sc2-ico" src="${SC2_BASE}sc2_neural.png" width="14" height="14" alt="" aria-hidden="true">`,
+        'Manual Ops Gates (cluster/DB/cutover) waiting on Overmind or Overlord verification'],
       ['you', num(m.open_decisions), num(m.open_decisions), 'evolution', sc2Img('evo', 14),
         'Evolution Chamber design decisions waiting on the Overmind'],
       ['you', num(m.open_signals), num(m.open_signals), 'creep signals', sc2Img('creep', 14),
@@ -598,6 +601,7 @@
     const ol = sw.overlord_live || {};
     const olState = overlordState(sw);
     const olColor = olState === 'working' ? C.acid : olState === 'stalled' ? C.larva : olState === 'idle' ? C.bezel : C.carapace;
+    const opsGates = Array.isArray(sw.open_ops_gates) ? sw.open_ops_gates.length : 0;
     const decisions = Array.isArray(sw.open_decisions) ? sw.open_decisions.length : 0;
     const signals = Array.isArray(sw.open_signals) ? sw.open_signals.length : 0;
     const counts = broodCounts(sup.tasks);
@@ -651,14 +655,19 @@
     }
 
     // Overmind.
-    const omColor = decisions ? C.larva : C.bezel;
-    const omTip = ['Overmind — the human merge gate and design authority',
+    const omColor = opsGates ? C.blood : decisions ? C.larva : C.bezel;
+    const omSub = opsGates
+      ? `${opsGates} ops gate${opsGates === 1 ? '' : 's'}`
+      : decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : 'human gate';
+    const omSubColor = opsGates ? C.bloodFg : decisions ? C.larva : C.faintHi;
+    const omTip = ['Overmind — the human merge gate, ops authority, and design authority',
+      opsGates ? `${opsGates} Manual Ops Gate${opsGates === 1 ? '' : 's'} active` : 'No active ops gates',
       decisions ? `${decisions} Evolution Chamber decision${decisions === 1 ? '' : 's'} waiting` : 'No open decisions',
       signals ? `${signals} open creep signal${signals === 1 ? '' : 's'}` : ''].filter(Boolean).join('\n');
     out.push(`<g class="z-node overmind"><title>${esc(omTip)}</title>`
-      + `<rect x="${OM - OM_S / 2 - 4}" y="${cy - OM_S / 2 - 4}" width="${OM_S + 8}" height="${OM_S + 8}" rx="6" opacity=".14" style="fill:${omColor}"/>`
-      + socket(OM, cy, OM_S, omColor, 'overmind', uid, 1.4)
-      + nodeLabels(OM, cy + LABEL_DY, 'Overmind', decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : 'human gate', decisions ? C.larva : C.faintHi)
+      + `<rect x="${OM - OM_S / 2 - 4}" y="${cy - OM_S / 2 - 4}" width="${OM_S + 8}" height="${OM_S + 8}" rx="6" opacity="${opsGates ? '.24' : '.14'}" style="fill:${omColor}"/>`
+      + socket(OM, cy, OM_S, omColor, 'overmind', uid, opsGates ? 1.8 : 1.4)
+      + nodeLabels(OM, cy + LABEL_DY, 'Overmind', omSub, omSubColor)
       + '</g>');
 
     // Overlord.

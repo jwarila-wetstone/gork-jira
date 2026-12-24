@@ -401,7 +401,18 @@
         </div>`;
       }).join('');
 
-    return `<section class="panel z-swarm" data-swarm-id="${esc(sid)}">
+    const blockers = Array.isArray(s.blocked_by_ops_gates) ? s.blocked_by_ops_gates : [];
+    const opsBanner = blockers.length
+      ? `<div class="z-swarm-ops-banner" role="alert">
+          ${image('/static/hive/sc2_neural.png', 16)}
+          <div class="z-swarm-ops-banner-txt">
+            <b>Swarm paused by Manual Ops Gate${blockers.length > 1 ? 's' : ''}</b>
+            <span>${blockers.map(b => `#${esc(b.id)} ${esc(b.title)} (${esc(b.ops_state === 'authorized' ? 'Overlord executing' : 'needs Overmind')})`).join(' · ')}</span>
+          </div>
+          <button class="btn sm z-cmd-btn z-ops-open-btn" data-evo-open="${esc(blockers[0].id)}">Open Gate #${esc(blockers[0].id)}</button>
+        </div>` : '';
+
+    return `<section class="panel z-swarm${blockers.length ? ' z-swarm-ops-blocked' : ''}" data-swarm-id="${esc(sid)}">
       <div class="z-swarm-console">
         <div class="z-swarm-top">
           ${icons.overlord(olState)}
@@ -409,6 +420,7 @@
             <div class="swarm-head">
               ${icons.caste('crest', 20)}
               <span class="swarm-name">${esc(s.name)}</span>
+              ${blockers.length ? `<span class="chip bad">OPS PAUSED</span>` : ''}
               ${s.overlord_resume ? `<button class="btn sm z-cmd-btn z-ol-link" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">${icons.glyph('copy')} Overlord link</button>` : ''}
             </div>
             ${safeRender(topo.renderSupplyStrip, s)}
@@ -417,6 +429,7 @@
         ${s.goal ? `<div class="goal">${esc(s.goal)}</div>` : ''}
         ${ol.doing ? `<div class="dsub">${olState === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>Overlord: ${esc(ol.doing)}</span></div>` : ''}
       </div>
+      ${opsBanner}
       ${safeRender(topo.renderSwarmMap, s)}
       ${sigs.length ? `<div class="z-signals">
         <div class="phead">${image('/static/hive/sc2_neural.png', 18)}<h3>Creep Signals</h3><span class="z-group-count">${sigs.length}</span></div>
@@ -426,6 +439,120 @@
         <div class="phead" style="margin:10px 0 4px">${icons.caste('pool', 20)}<h3>Spawning Pool</h3><span class="chip">${tasks.length}${tasks.length !== allTasks.length ? ' of ' + allTasks.length : ''} tasks</span></div>
         ${pool}
       </div>
+    </section>`;
+  }
+
+  // ---- Manual Ops Gates (pinned above Evolution Chamber)
+  const OPS_TIMING_LABEL = {
+    now: 'NOW',
+    pre_merge: 'PRE-MERGE',
+    before_next_wave: 'BEFORE NEXT WAVE',
+    post_merge: 'POST-MERGE',
+    cleanup: 'CLEANUP',
+  };
+  const OPS_STATE_CHIP = {pending: 'bad', authorized: 'ok', completed: 'ok', skipped: 'merged'};
+
+  function copyableCommands(md) {
+    const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
+    const out = lines.filter(l => !/^\s*(?:`{3,}|~{3,})/.test(l));
+    return out.join('\n').trim() || String(md || '').trim();
+  }
+
+  function commandPreviewLines(md, maxLines = 4) {
+    const clean = copyableCommands(md);
+    if (!clean) return '';
+    const lines = clean.split('\n');
+    const shown = lines.slice(0, maxLines).join('\n');
+    return lines.length > maxLines ? `${shown}\n… (+${lines.length - maxLines} more lines)` : shown;
+  }
+
+  function opsScopeBadge(g, esc) {
+    if (g.gate_scope === 'swarm') return '<span class="chip bad">BLOCKS SWARM</span>';
+    if (g.gate_scope === 'task') {
+      return `<span class="chip warn">BLOCKS TASK${g.task_id ? ' #' + esc(g.task_id) : ''}</span>`;
+    }
+    return '<span class="chip">ADVISORY</span>';
+  }
+
+  function opsStateBadge(g, esc) {
+    const st = g.ops_state || 'pending';
+    if (st === 'authorized') return '<span class="chip ok"><i class="pulse z-live-pulse" style="margin-top:0"></i> AUTHORIZED · OVERLORD RUNNING</span>';
+    if (g.status === 'discussing') return '<span class="chip warn">DISCUSSING</span>';
+    if (st === 'pending') return '<span class="chip bad">NEEDS OVERMIND</span>';
+    return `<span class="chip ${OPS_STATE_CHIP[st] || ''}">${esc(st.toUpperCase())}</span>`;
+  }
+
+  function opsCardHtml(g, host, icons) {
+    const {esc, ago} = host;
+    const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(g.id) ? ' disabled' : '';
+    const st = g.ops_state || 'pending';
+    const isAuth = st === 'authorized';
+    const timingLbl = OPS_TIMING_LABEL[g.ops_timing] || 'MANUAL OPS';
+    const summary = decisionSummary(g);
+    const cmdRaw = copyableCommands(g.commands_md);
+    const cmdPreview = commandPreviewLines(g.commands_md, 4);
+    const propRev = Number(g.proposal_rev || 1);
+    const acts = isAuth
+      ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
+         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+         <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Revoke &amp; Discuss</button>
+         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`
+      : `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
+         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
+         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+         <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Discuss</button>
+         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`;
+    return `<div class="dec z-dec-triage z-ops-card${isAuth ? ' authorized' : ' pending'}" data-dec-id="${esc(g.id)}">
+      <div class="drow">${image('/static/hive/sc2_neural.png', 16)}
+        <span class="dtitle z-evo-open-link" data-evo-open="${esc(g.id)}" role="button" tabindex="0">#${esc(g.id)} ${esc(g.title)}</span>
+        <span class="chip ${g.ops_timing === 'cleanup' ? 'warn' : 'bad'}">${esc(timingLbl)}</span>
+        ${opsScopeBadge(g, esc)}
+        ${opsStateBadge(g, esc)}
+        <span class="age">${ago(g.created_at)}</span>
+      </div>
+      ${decisionProvenanceHtml(g, host)}
+      ${summary ? `<div class="z-evo-triage-sum md">${renderMarkdown(summary)}</div>` : ''}
+      ${isAuth ? '<div class="z-ops-auth-note">Authorized for Overlord execution. Gate remains blocking until Overlord runs verification and calls <code>ops_gate_complete</code> (or you mark it Done).</div>' : ''}
+      ${cmdPreview ? `<div class="z-ops-cmd-box">
+        <pre><code>${esc(cmdPreview)}</code></pre>
+        <button class="btn sm z-cmd-btn z-ops-copy-btn" data-hive-act="copy" data-v="${esc(cmdRaw)}" title="Copy commands">${icons.glyph('copy')} Copy</button>
+      </div>` : ''}
+      <div class="dacts">${acts}</div>
+    </div>`;
+  }
+
+  function resolvedOpsHtml(g, host) {
+    const {esc, ago} = host;
+    const st = g.ops_state || (g.status === 'rejected' ? 'skipped' : 'completed');
+    const note = g.ops_evidence || g.overmind_reply || '';
+    return `<div class="dec z-dec-resolved ${esc(st === 'completed' ? 'approved' : 'rejected')}" data-evo-open="${esc(g.id)}" role="button" tabindex="0" title="Open ops gate #${esc(g.id)}">
+      <div class="drow"><span class="dtitle">#${esc(g.id)} ${esc(g.title)}</span>
+        ${g.swarm_name ? `<span class="chip">${esc(g.swarm_name)}</span>` : ''}
+        <span class="chip ${OPS_STATE_CHIP[st] || ''}">${esc(st)}</span>
+        <span class="age">${ago(g.updated_at || g.decided_at || g.created_at)}</span></div>
+      ${note ? `<div class="md" style="margin-top:4px"><b>${st === 'completed' ? 'Verified' : 'Note'}</b>: ${esc(mdPreview(note, 160))}</div>` : ''}
+    </div>`;
+  }
+
+  function opsPanel(hiveData, host, icons) {
+    const open = Array.isArray(hiveData.open_ops_gates) ? hiveData.open_ops_gates : [];
+    const recent = Array.isArray(hiveData.recent_ops_gates) ? hiveData.recent_ops_gates : [];
+    if (!open.length && !recent.length) return '';
+    const pendingCount = open.filter(g => (g.ops_state || 'pending') === 'pending').length;
+    const authCount = open.filter(g => g.ops_state === 'authorized').length;
+    const histOpen = isOpen('ops-history', false);
+    const history = recent.length ? `<div class="z-evo-history${histOpen ? '' : ' collapsed'}">
+        ${toggleHead('ops-history', histOpen, `<span class="z-group-label">Recent Ops Gates</span><span class="z-group-count">${recent.length}</span>`, 'z-group-head')}
+        ${histOpen ? `<div class="z-group-body" data-hive-scroll="ops-history">${recent.map(g => resolvedOpsHtml(g, host)).join('')}</div>` : ''}
+      </div>` : '';
+    return `<section class="panel z-ops${open.length ? ' active' : ''}" aria-label="Manual Ops Gates">
+      <div class="phead">${image('/static/hive/sc2_neural.png', 20)}<h3>Manual Ops Gates · Human / Cluster Intervention</h3>
+        ${pendingCount ? `<span class="chip bad">${pendingCount} needs Overmind</span>` : ''}
+        ${authCount ? `<span class="chip ok">${authCount} running</span>` : ''}
+        ${!open.length ? '<span class="chip">0 open</span>' : ''}
+      </div>
+      ${open.length ? open.map(g => opsCardHtml(g, host, icons)).join('') : '<div class="hint">No manual cluster/DB operations awaiting action</div>'}
+      ${history}
     </section>`;
   }
 
@@ -723,10 +850,12 @@
     const icons = iconKit();
     const topo = HiveUI.topology || {};
     const st = captureState(h);
-    // Forget drafts of decisions that were resolved elsewhere (CLI, MCP, another tab).
-    pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
+    const allOpenGates = [...(hiveData.open_decisions || []), ...(hiveData.open_ops_gates || [])];
+    const allRecentGates = [...(hiveData.recent_decisions || []), ...(hiveData.recent_ops_gates || [])];
+    // Forget drafts of decisions/ops gates that were resolved elsewhere (CLI, MCP, another tab).
+    pruneDrafts(allOpenGates, allRecentGates);
     if (HiveUI.evolution && typeof HiveUI.evolution.pruneDrafts === 'function') {
-      HiveUI.evolution.pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
+      HiveUI.evolution.pruneDrafts(allOpenGates, allRecentGates);
     }
 
     const swarms =(hiveData.swarms || []).map(s => swarmHtml(s, q, host, icons, topo)).join('');
@@ -734,7 +863,7 @@
       ? '<section class="panel z-swarm"><div class="hint">No Swarms, Drones, or signals match the search</div></section>'
       : '<section class="panel z-swarm"><div class="hint">No Swarms yet. Start an Overlord session and call <code>swarm_create</code> via <code>gj</code> MCP.</div></section>');
 
-    const html = `<div class="hcol z-main">${evoPanel(hiveData, host, icons)}${swarmsHtml}</div>`
+    const html = `<div class="hcol z-main">${opsPanel(hiveData, host, icons)}${evoPanel(hiveData, host, icons)}${swarmsHtml}</div>`
       + `<div class="hcol z-side">${reportsPanel(hiveData, q, host, icons)}${telemetryPanel(hiveData, host, icons)}</div>`;
 
     // Nothing changed since the last paint: leave the DOM (focus, selection, hover, scroll) untouched.
