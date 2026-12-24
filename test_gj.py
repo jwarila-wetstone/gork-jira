@@ -4322,6 +4322,8 @@ open(out_path, "w").write(msg)
             {"id": d_dup["id"], "status": "approved", "expected_proposal_rev": True},
             {"id": d_dup["id"], "status": "approved", "expected_proposal_rev": {}},
             {"id": 1.5, "status": "approved"},
+            {"id": 9223372036854775808, "status": "approved"},
+            {"id": d_dup["id"], "status": "approved", "expected_proposal_rev": 9223372036854775808},
         ):
             req_400 = urllib.request.Request(
                 "http://127.0.0.1:%d/api/decision" % srv.server_port,
@@ -4522,9 +4524,12 @@ open(out_path, "w").write(msg)
         finally:
             lconn.close()
 
-        #    (r) Monotonic decided_at inside _ImmediateTx even when clock returns an equal/earlier timestamp;
-        #        explicit #N PR ref synthesizes canonical GitHub URL from origin remote when absent from local prs DB;
-        #        doc_id changes when swarm repo changes so doc pane invalidates even for identical display_path
+        #    (r) Monotonic decided_at inside _ImmediateTx across both normal replies and reopen+clock-rollback;
+        #        explicit #N PR ref verifies exact github.com host before synthesizing canonical PR URL;
+        #        cross-repo doc_id changes when swarm switches repos even with identical display_path/label
+        self.assertEqual(gj._parse_github_remote("https://git.corp.example/github.com/tools/infra.git"), "")
+        self.assertEqual(gj._parse_github_remote("https://github.com/org/repo.git"), "org/repo")
+        self.assertEqual(gj._parse_github_remote("git@github.com:org/repo.git"), "org/repo")
         d_mono = gj.hive_decision_open(conn, "evo", "Monotonic clock", "ctx",
                                        source_refs=[{"kind": "pr", "ref": "#9123"}])
         mono_detail = get_json("/api/decision?id=%d" % d_mono["id"])
@@ -4536,11 +4541,34 @@ open(out_path, "w").write(msg)
         gj.now = lambda: r1["decided_at"] - 10.0
         try:
             r2 = gj.hive_decision_reply(conn, d_mono["id"], "discussing", reply="second")
+            reop = gj.hive_decision_update(conn, d_mono["id"], comment="reopened", reopen=True,
+                                           expected_revision=r2["revision"])
+            r3 = gj.hive_decision_reply(conn, d_mono["id"], "discussing", reply="after reopen rollback",
+                                        expected_proposal_rev=reop["proposal_rev"])
         finally:
             gj.now = real_now
         self.assertGreater(r2["decided_at"], r1["decided_at"])
-        self.assertTrue(detail["lineage"]["docs"][0]["doc_id"])
-        self.assertEqual(loaded_plan["doc_id"], detail["lineage"]["docs"][0]["doc_id"])
+        self.assertGreater(r3["decided_at"], r2["decided_at"])
+
+        # Cross-repo doc_id: switching a swarm between two repos with identical docs/plan.md produces distinct doc_id tokens
+        repo2 = self.tmp / "repo2"
+        repo2.mkdir()
+        (repo2 / ".git").mkdir()
+        (repo2 / "docs").mkdir()
+        (repo2 / "docs" / "plan.md").write_text("# Repo 2 Plan\n", encoding="utf-8")
+        gj.DECISION_REPO_ROOTS = (self.repo, repo2)
+        sw_swap = gj.hive_swarm_create(conn, "swap", goal="g", repo_root=str(self.repo))
+        d_swap = gj.hive_decision_open(conn, "swap", "Swap doc", "ctx",
+                                       source_refs=[{"kind": "doc", "label": "Plan", "ref": "docs/plan.md"}])
+        tok1 = get_json("/api/decision?id=%d" % d_swap["id"])["lineage"]["docs"][0]["doc_id"]
+        doc1 = get_json("/api/decision/doc?id=%d&idx=0" % d_swap["id"])
+        self.assertEqual(doc1["doc_id"], tok1)
+        conn.execute("UPDATE hive_swarms SET repo_root = ? WHERE id = ?", (str(repo2), sw_swap["id"]))
+        conn.commit()
+        tok2 = get_json("/api/decision?id=%d" % d_swap["id"])["lineage"]["docs"][0]["doc_id"]
+        doc2 = get_json("/api/decision/doc?id=%d&idx=0" % d_swap["id"])
+        self.assertNotEqual(tok1, tok2)
+        self.assertEqual(doc2["doc_id"], tok2)
 
     def test_hive_evolution_drawer_and_option_parser(self):
         import shutil
@@ -4775,9 +4803,9 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   if (docFetchesAfter.length !== 1) throw new Error('expected exactly 1 doc fetch, got ' + docFetchesAfter.length);
   onCloseFn();
 
-  // Reopening drawer against an older cached proposal (proposal_rev 1) must NOT delete selection made on proposal_rev 2
+  // Reopening drawer against an older cached/revised proposal (proposal_rev 1) must NOT delete selection made on proposal_rev 2
   const decRev2 = { ...dec, id: 7, status: 'open', revision: 4, proposal_rev: 2 };
-  const decRev1 = { ...dec, id: 7, status: 'open', revision: 2, proposal_rev: 1 };
+  const decRev1Revised = { ...dec, id: 7, status: 'revised', revision: 3, proposal_rev: 1 };
   sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [decRev2], recent_decisions: [] });
   const pSel = evo.open(7, sandbox.window.HiveHost);
   pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => decRev2 });
@@ -4785,13 +4813,30 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
   if (evo.selectedReply(7) !== 'Approved Option B: Keep pods') throw new Error('expected Option B selected on rev 2');
   onCloseFn();
-  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [decRev1], recent_decisions: [] });
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [], recent_decisions: [decRev1Revised] });
   const pStaleReopen = evo.open(7, sandbox.window.HiveHost);
+  // Stale revised snapshot via sync must ALSO be rejected before GET resolves
+  evo.sync({ open_decisions: [], recent_decisions: [decRev1Revised] });
   pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => decRev2 });
   await pStaleReopen;
   if (evo.selectedReply(7) !== 'Approved Option B: Keep pods') {
-    throw new Error('reopening against older cached proposal deleted newer selection');
+    throw new Error('reopening against older cached/revised proposal deleted newer selection');
   }
+  onCloseFn();
+
+  // Cross-repo doc_id mismatch (same idx, display_path, label, and proposal_rev) is rejected without rendering stale doc
+  const decDocId = { ...dec, id: 8, revision: 1, proposal_rev: 1, lineage: { ...dec.lineage, docs: [{ idx: 0, doc_id: 'tok-repo-2', label: 'plan.md', display_path: 'docs/plan.md', readable: true }] } };
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [decDocId], recent_decisions: [] });
+  const pDocTok = evo.open(8, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => decDocId });
+  await pDocTok;
+  listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-doc]' ? { dataset: { evoDoc: '0' } } : null }, preventDefault() {} });
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => ({ decision_id: 8, idx: 0, doc_id: 'tok-repo-1', label: 'plan.md', display_path: 'docs/plan.md', content: 'OLD REPO DOC', truncated: false, bytes: 12 }) });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  if (parts['.z-evo-body'].innerHTML.includes('OLD REPO DOC')) throw new Error('cross-repo doc_id mismatch rendered old repo doc');
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => decDocId });
+  await new Promise(r => setImmediate(r));
   onCloseFn();
 
   // Verify legacy preamble renders cleanly

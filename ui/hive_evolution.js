@@ -573,10 +573,25 @@
     </div>`;
   }
 
+  function isOlderThanLocal(id, dec) {
+    if (!dec) return false;
+    const key = String(id);
+    const sel = selectedOpts[key];
+    if (sel && sel.proposalRev != null && dec.proposal_rev != null && Number(dec.proposal_rev) < Number(sel.proposalRev)) {
+      return true;
+    }
+    const dr = draftRevs[key];
+    if (dr && dr.revision != null && dec.revision != null && Number(dec.revision) < dr.revision) {
+      return true;
+    }
+    return false;
+  }
+
   function open(id, host, opts) {
     const o = opts || {};
     const { esc } = host;
-    const cached = findCached(id, typeof host.getHiveData === 'function' ? host.getHiveData() : null);
+    const rawCached = findCached(id, typeof host.getHiveData === 'function' ? host.getHiveData() : null);
+    const cached = isOlderThanLocal(id, rawCached) ? null : rawCached;
 
     host.openDrawerHtml(
       `<div class="dhead z-evo-head"><span class="title">Decision #${esc(id)}</span>
@@ -806,6 +821,7 @@
     function applyDecision(incoming, force, conflictMsg) {
       if (active !== session || !incoming) return false;
       if (!isNewerOrEqual(incoming, session.dec)) return false;
+      if (isOlderThanLocal(session.id, incoming)) return false;
       const hadDec = Boolean(session.dec);
       const prevProp = session.dec ? Number(session.dec.proposal_rev || 1) : Number(incoming.proposal_rev || 1);
       const nextProp = Number(incoming.proposal_rev || 1);

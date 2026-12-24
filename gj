@@ -3298,8 +3298,8 @@ _PR_REF_RE = re.compile(r"\bPR\s+#([0-9]{1,10})\b")
 
 
 def _require_pos_int(val, name):
-    if type(val) is not int or val < 1:
-        raise ValueError("%s must be a positive integer" % name)
+    if type(val) is not int or val < 1 or val > 0x7FFFFFFFFFFFFFFF:
+        raise ValueError("%s must be a positive 64-bit integer" % name)
     return val
 
 
@@ -3813,17 +3813,37 @@ def _reconcile_task_status(task, effort_status):
     return task
 
 
+_GH_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _parse_github_remote(remote):
+    raw = str(remote or "").strip()
+    if not raw:
+        return ""
+    m_scp = re.match(r"^(?:git@)?github\.com:([^/\s]+/[^/\s]+?)(?:\.git)?/?$", raw, re.I)
+    if m_scp:
+        slug = m_scp.group(1)
+        return slug if _GH_SLUG_RE.match(slug) else ""
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme.lower() in ("https", "http", "ssh", "git") and (parsed.hostname or "").lower() == "github.com":
+        path = parsed.path.strip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        return path if _GH_SLUG_RE.match(path) else ""
+    return ""
+
+
 def _swarm_github_repo(repo_root, swarm_tasks=()):
     if repo_root and os.path.isdir(repo_root):
         remote = run(["git", "remote", "get-url", "origin"], cwd=repo_root) or ""
-        m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", remote.strip())
-        if m:
-            return m.group(1)
+        slug = _parse_github_remote(remote)
+        if slug:
+            return slug
     repos = {}
     for t in (swarm_tasks or ()):
         for p in (t.get("prs") or ()):
             r = str(p.get("repo") or "").strip()
-            if r:
+            if r and _GH_SLUG_RE.match(r):
                 repos[r.lower()] = r
     return next(iter(repos.values())) if len(repos) == 1 else ""
 
@@ -4096,10 +4116,17 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
         row = conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone()
         if not row:
             raise ValueError("no decision #%s" % did)
-        prev_decided = float(row["decided_at"] or 0)
+        comments = _parse_json_list(row["comments_json"])
+        prev_floor = float(row["decided_at"] or 0)
+        for c in comments:
+            if isinstance(c, dict) and (c.get("role") == "human" or (not c.get("role") and str(c.get("author") or "").lower() == "overmind")):
+                try:
+                    prev_floor = max(prev_floor, float(c.get("at") or 0))
+                except (TypeError, ValueError):
+                    pass
         t = now()
-        if t <= prev_decided:
-            t = math.nextafter(prev_decided, math.inf)
+        if t <= prev_floor:
+            t = math.nextafter(prev_floor, math.inf)
         cur_prop_rev = int(row["proposal_rev"] or 1)
         if status == "open":
             if row["status"] not in ("discussing", "revised"):
@@ -4119,7 +4146,6 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                     % (did, cur_prop_rev, exp_prop),
                     code="revision_mismatch",
                 )
-            comments = _parse_json_list(row["comments_json"])
             if not comments and row["overmind_reply"]:
                 comments.append({
                     "author": "overmind",
@@ -4160,7 +4186,6 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                 % (did, cur_prop_rev, exp_prop),
                 code="revision_mismatch",
             )
-        comments = _parse_json_list(row["comments_json"])
         if not comments and row["overmind_reply"]:
             comments.append({
                 "author": "overmind",
