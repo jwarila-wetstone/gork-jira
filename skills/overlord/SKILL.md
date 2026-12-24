@@ -50,13 +50,13 @@ Treat these as starting defaults and refine from experience over time, **except 
    schedule(
      CronExpression="0 * * * *",
      IsDaemon=true,
-     Prompt="[overlord-tick] Run hourly report (and 2h meta-analysis on even hours) for this Swarm."
+     Prompt="[overlord-tick] Check hive_status for this Swarm. Post hourly report (and 2h meta-analysis on even hours) ONLY if report_gate allows it (Drones active or state changed since last report); skip silently if parked waiting on an unanswered Overmind question/gate with no changes."
    )
    ```
 4. Launch your initial Drones and stay hands-on with reviews, verification, and any implementation or integration work you take directly.
-5. When parking to wait on external `codex`/`claude` Drones or Overmind replies, capture the watermark from `hive_status` (`now` field, or before launching Drones) and run one background shell (`WaitMsBeforeAsync: 500`):
-   `gj swarm-wait <swarm-name> --since <watermark>`
-   Passing `--since` ensures events between launch/inspection and starting the wait are never missed; it costs zero tokens while waiting.
+5. When parking to wait on external `codex`/`claude` Drones or Overmind replies, capture the Swarm's `activity_rev` cursor from `hive_status` (`swarms[i].activity_rev` / `report_gate.activity_rev`, captured before launching Drones) and run one background shell (`WaitMsBeforeAsync: 500`):
+   `gj swarm-wait <swarm-name> --since-rev <activity_rev>`
+   Passing `--since-rev` uses the transactional per-Swarm event sequence so concurrent commits are never missed; it costs zero tokens while waiting.
 
 ## Every Drone Brief Must Include
 
@@ -71,18 +71,25 @@ Internal agent comms (`task_create` specs, Drone `BLOCKED` signals) optimize for
 - **Plain English, short sentences, active voice.** No 100-word run-on sentences packed with inline backticks, raw flag names, or internal command chatter.
 - **Lead with the ask and why it matters.** A human scanning for 15 seconds should immediately know what needs their call, what changes for the system, and what happens if they say yes or no.
 - **Put deep technical detail in linked docs, not inline prose.** Link the full design doc, plan `.md`, or PR via `source_refs` so the Overmind can open it inside the Evolution Chamber when they want details.
+- **Never spam "unchanged" updates while waiting on the Overmind.** If the Swarm is parked at `0` active supply waiting on an unanswered Evolution Chamber question, an `overmind` escalation, or human merge-gate PRs, and nothing material changed since the last report (`report_gate.skip_hourly` / `report_gate.skip_meta`), skip both the hourly update and the 2-hour meta-analysis silently until the Overmind replies or Swarm state changes.
 
 ## Hourly Report (Triggered by `[overlord-tick]` Cron)
 
-Runs automatically on every `0 * * * *` `[overlord-tick]` wake. Call `hive_status(swarm="<name>")`, then publish via `report_post(kind="hourly", swarm="<name>", author="overlord:<name>", summary_md=...)` for a **human reader**:
+Runs automatically on every `0 * * * *` `[overlord-tick]` wake. Call `hive_status(swarm="<name>")` first:
 
-- **Needs Overmind**: PR links waiting at `human` stage + open Evolution Chamber decisions (1 line each).
-- **Progress (`N/10` supply)**: short plain-English bullets on what active Drones are delivering and what shipped last hour.
-- **Risks / Blockers**: only real blockers or friction the human should know about (omit routine agent plumbing).
+- **Quiet rule (mandatory)**: If `report_gate.skip_hourly` is `true` — i.e., the Swarm has `0` active Drones, is waiting on an unanswered Overmind decision/escalation/merge gate, and nothing material changed since your last report (no Overmind reply, no task/signal/PR/CI change) — **do NOT call `report_post`**. Re-arm `gj swarm-wait` / `gj decision-wait` if needed and stay silent. Never post "unchanged" or "still waiting" repeat reports.
+- Otherwise, publish via `report_post(kind="hourly", swarm="<name>", author="overlord:<name>", summary_md=..., snapshot_at=<report_gate.snapshot_at>, activity_rev=<report_gate.activity_rev>)` for a **human reader**:
+
+  - **Needs Overmind**: PR links waiting at `human` stage + open Evolution Chamber decisions (1 line each).
+  - **Progress (`N/10` supply)**: short plain-English bullets on what active Drones are delivering and what shipped last hour.
+  - **Risks / Blockers**: only real blockers or friction the human should know about (omit routine agent plumbing).
 
 ## 2-Hour Meta-Analysis (Even-Hour `[overlord-tick]` Cron)
 
-Runs automatically alongside the hourly report on even-hour `[overlord-tick]` wakes. Step back from execution and answer all 5 questions concisely in plain English for the **human Overmind** via `report_post(kind="meta_2h", swarm="<name>", author="overlord:<name>", summary_md=...)`:
+Runs automatically alongside the hourly report on even-hour `[overlord-tick]` wakes.
+
+- **Quiet rule (mandatory)**: Apply the same rule as hourly updates — if `report_gate.skip_meta` is `true` (parked waiting on an unanswered Overmind decision/escalation/merge gate with no material changes since the last report), **skip the 2-hour meta-analysis silently**. Never post "unchanged" meta-reviews.
+- Otherwise, step back from execution and answer all 5 questions concisely in plain English for the **human Overmind** via `report_post(kind="meta_2h", swarm="<name>", author="overlord:<name>", summary_md=..., snapshot_at=<report_gate.snapshot_at>, activity_rev=<report_gate.activity_rev>)`:
 
 1. **Goal alignment**: Are current slices still the shortest path to the Overmind's actual objective, or did we drift into yak-shaving?
 2. **Sunk-cost check**: Is any Drone spinning (>45m without progress, >2 CI failures, >2 Codex rounds)? Kill, re-scope, or take over hands-on now.

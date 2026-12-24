@@ -253,9 +253,15 @@
 
   /* ---------- supply strip: SC2 unit selection grid ---------- */
 
-  function freshnessChip(ts, label, warnMins) {
+  function freshnessChip(ts, label, warnMins, pausedReason) {
     const { esc } = host();
     const warn = num(warnMins) || 60;
+    if (pausedReason) {
+      const ago = ts ? agoText(ts) : '';
+      const text = ago ? `${label}: paused · ${ago}` : `${label}: paused`;
+      const tip = `${label}: paused (${pausedReason})${ago ? ' · last posted ' + ago : ''}`;
+      return `<span class="chip z-fresh paused" title="${esc(tip)}">${esc(text)}</span>`;
+    }
     if (!ts) {
       return `<span class="chip z-fresh warn" title="${esc(label + ': none posted yet')}">${gauge(0)}${esc(label)}: never</span>`;
     }
@@ -354,11 +360,15 @@
     const c = broodCounts(sup.tasks);
     const supplyTip = `${sup.used} of ${sup.cap} supply slots filled`
       + (sup.level === 'full' ? ' — at cap, no new Drones can hatch' : sup.level === 'warn' ? ' — nearing cap' : '');
+    const rg = (sw.report_gate && typeof sw.report_gate === 'object') ? sw.report_gate : null;
+    const inactiveReason = sw.status && sw.status !== 'active' ? `swarm ${sw.status}` : '';
+    const hourlyPaused = inactiveReason || (rg && rg.skip_hourly ? (rg.reason || 'waiting on Overmind') : '');
+    const metaPaused = inactiveReason || (rg && rg.skip_meta ? (rg.reason || 'waiting on Overmind') : '');
     const vitals = [
       swarmStatusChip(sw),
       overlordChip(sw),
-      freshnessChip(sw.last_report_at, '1h report', 70),
-      freshnessChip(sw.last_meta_at, '2h meta', 130),
+      freshnessChip(sw.last_report_at, '1h report', 70, hourlyPaused),
+      freshnessChip(sw.last_meta_at, '2h meta', 130, metaPaused),
       broodChip(c.working, 'working', 'ok', 'Drones claimed, in progress, or with a live process'),
       broodChip(c.pr_open, 'PR open', 'merged', 'Tasks with a PR open'),
       broodChip(c.blocked, 'blocked', 'bad', 'Blocked tasks that need the Overlord'),

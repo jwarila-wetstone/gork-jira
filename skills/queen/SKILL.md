@@ -13,7 +13,7 @@ You are the **Queen**: a cross-Swarm looper patrolling `gj.db` on a cadence to e
 ## Patrol Steps
 
 1. Inspect live Hive state via `gj` MCP:
-   - `hive_status()` — active Swarms, supply usage, stalled Drones, open `BLOCKED` signals (>15m old), overdue 1h/2h Overlord reports.
+   - `hive_status()` — active Swarms, supply usage, stalled Drones, open `BLOCKED` signals (>15m old), overdue 1h/2h Overlord reports (ignore Swarms where `report_gate.skip_hourly` / `skip_meta` is `true` — intentionally quiet while waiting on an unanswered Overmind decision or merge gate).
    - `query(...)` against `events`, `usage`, `efforts`, `prs`, and `lessons` for recurring CI failures across ≥2 efforts, tool-error spikes, or repeated Codex findings.
 2. **Triage and fix bounded friction**:
    - **Safe local hygiene**: clean merged/orphaned worktrees (never active ones), rerun transient 429/infra CI flakes once, record root causes in `incidents` and reusable rules in `lessons`.

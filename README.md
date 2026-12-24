@@ -130,7 +130,7 @@ gj resume-drone TASK_ID PROMPT [--model ..]    # continue a finished codex/claud
 gj kill-drone TASK_ID [--reason ..]            # stop a running codex/claude Drone process group
 gj decide DECISION_ID STATUS [--reply ..]      # Overmind reply to an Evolution Chamber decision
 gj decision-wait DECISION_ID [--timeout 1440]  # zero-token wait for Overmind decision reply
-gj swarm-wait SWARM [--since TS] [--timeout 120]  # zero-token wait for Drone/signal/decision event
+gj swarm-wait SWARM [--since-rev REV] [--timeout 120]  # zero-token wait for Drone/signal/decision event
 gj summary daily|weekly [--digest]   # --digest prints Claude's input without calling it
 gj history [--id N]                  # stages, Codex/CI rounds, tokens, and pushback for an effort
 gj scan [--force]                    # read transcripts now (--force: even sessions still running)
