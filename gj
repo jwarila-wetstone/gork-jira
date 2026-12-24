@@ -2860,6 +2860,7 @@ HIVE_SCHEMA_STMTS = (
         ops_state         TEXT NOT NULL DEFAULT '',
         ops_evidence      TEXT NOT NULL DEFAULT '',
         pr_number         INTEGER,
+        pr_targets_json   TEXT NOT NULL DEFAULT '',
         opened_seq        INTEGER NOT NULL DEFAULT 0,
         authorized_seq    INTEGER NOT NULL DEFAULT 0,
         completed_seq     INTEGER NOT NULL DEFAULT 0,
@@ -3055,6 +3056,7 @@ HIVE_TRIGGERS = (
          OR COALESCE(NEW.ops_state, '') != COALESCE(OLD.ops_state, '')
          OR COALESCE(NEW.ops_evidence, '') != COALESCE(OLD.ops_evidence, '')
          OR COALESCE(NEW.pr_number, 0) != COALESCE(OLD.pr_number, 0)
+         OR COALESCE(NEW.pr_targets_json, '') != COALESCE(OLD.pr_targets_json, '')
      )
     BEGIN
         UPDATE hive_swarms SET activity_rev = COALESCE(activity_rev, 1) + 1 WHERE id = NEW.swarm_id;
@@ -3167,6 +3169,7 @@ def ensure_hive_schema(conn):
                 ("ops_state", "TEXT NOT NULL DEFAULT ''"),
                 ("ops_evidence", "TEXT NOT NULL DEFAULT ''"),
                 ("pr_number", "INTEGER"),
+                ("pr_targets_json", "TEXT NOT NULL DEFAULT ''"),
                 ("opened_seq", "INTEGER NOT NULL DEFAULT 0"),
                 ("authorized_seq", "INTEGER NOT NULL DEFAULT 0"),
                 ("completed_seq", "INTEGER NOT NULL DEFAULT 0"),
@@ -3792,10 +3795,63 @@ def _parse_github_pr_url(raw):
     return None
 
 
+class OpsGateBlockedError(ValueError):
+    def __init__(self, msg, gate_id=None):
+        super().__init__(msg)
+        self.gate_id = gate_id
+
+
+_GH_PR_SHORT_RE = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([0-9]{1,10})$")
+
+
+def _parse_pr_ref(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return ("invalid", "")
+    gh = _parse_github_pr_url(s)
+    if gh:
+        return ("gh", gh[0], gh[1])
+    m_short = _GH_PR_SHORT_RE.match(s)
+    if m_short and _valid_gh_slug(m_short.group(1)):
+        num = _parse_ascii_int(m_short.group(2))
+        if num:
+            return ("gh", m_short.group(1).lower(), num)
+    u = _safe_http_url(s)
+    if u:
+        return ("url", u)
+    m_num = re.match(r"^(?:PR\s*)?#?([0-9]{1,10})$", s, re.I)
+    num = _parse_ascii_int(m_num.group(1)) if m_num else None
+    if num:
+        return ("num", num)
+    return ("invalid", s)
+
+
+def _validate_ops_pr_refs(norm_refs):
+    for ref in (norm_refs or ()):
+        if ref.get("kind") != "pr":
+            continue
+        parsed = _parse_pr_ref(ref.get("ref"))
+        if parsed[0] == "invalid":
+            raise ValueError(
+                "unsupported PR reference %r; use a PR URL, owner/repo#N, or #N" % (ref.get("ref") or "")
+            )
+
+
+def _pr_refs_signature(pr_number, norm_refs):
+    pr_num = _parse_ascii_int(pr_number)
+    parsed_refs = []
+    for ref in (norm_refs or ()):
+        if ref.get("kind") == "pr":
+            parsed_refs.append(_parse_pr_ref(ref.get("ref")))
+    parsed_refs.sort()
+    return (pr_num, tuple(parsed_refs))
+
+
 def _extract_explicit_pr_targets(gate_row):
-    """Return ([(repo_lower_or_empty, pr_num), ...], [non_github_pr_url, ...]) declared explicitly on a gate."""
+    """Return ([(repo_lower_or_empty, pr_num), ...], [non_github_pr_url, ...], [invalid_ref, ...])."""
     targets = []
     other_urls = []
+    invalid_refs = []
     seen_targets = set()
     refs_src = gate_row["source_refs"] if (isinstance(gate_row, dict) and "source_refs" in gate_row) else (
         gate_row["source_refs_json"] if "source_refs_json" in gate_row.keys() else "[]"
@@ -3803,31 +3859,29 @@ def _extract_explicit_pr_targets(gate_row):
     for ref in _norm_decision_refs(refs_src):
         if ref["kind"] != "pr":
             continue
-        gh = _parse_github_pr_url(ref["ref"])
-        if gh:
-            if gh not in seen_targets:
-                seen_targets.add(gh)
-                targets.append(gh)
-            continue
-        u = _safe_http_url(ref["ref"])
-        if u:
-            if u not in other_urls:
-                other_urls.append(u)
-            continue
-        m_num = re.match(r"^(?:PR\s*)?#?([0-9]{1,10})$", ref["ref"].strip(), re.I)
-        num = _parse_ascii_int(m_num.group(1)) if m_num else None
-        if num:
-            key = ("", num)
+        parsed = _parse_pr_ref(ref["ref"])
+        if parsed[0] == "gh":
+            key = (parsed[1], parsed[2])
             if key not in seen_targets:
                 seen_targets.add(key)
                 targets.append(key)
+        elif parsed[0] == "url":
+            if parsed[1] not in other_urls:
+                other_urls.append(parsed[1])
+        elif parsed[0] == "num":
+            key = ("", parsed[1])
+            if key not in seen_targets:
+                seen_targets.add(key)
+                targets.append(key)
+        else:
+            invalid_refs.append(parsed[1])
     pr_num = _parse_ascii_int(gate_row["pr_number"] if "pr_number" in gate_row.keys() else None)
-    if pr_num:
+    if pr_num and not any(r and n == pr_num for r, n in targets):
         key = ("", pr_num)
         if key not in seen_targets:
             seen_targets.add(key)
             targets.append(key)
-    return targets, other_urls
+    return targets, other_urls, invalid_refs
 
 
 def _cached_github_repo(repo_root, cache=None):
@@ -3842,6 +3896,14 @@ def _cached_github_repo(repo_root, cache=None):
     return val
 
 
+def _repo_roots_differ(task_repo_root, swarm_repo_root):
+    if not task_repo_root:
+        return False
+    tr_real = os.path.realpath(task_repo_root) if os.path.exists(task_repo_root) else task_repo_root
+    sr_real = os.path.realpath(swarm_repo_root) if (swarm_repo_root and os.path.exists(swarm_repo_root)) else swarm_repo_root
+    return tr_real != sr_real
+
+
 def _resolve_gate_canonical_repo_tx(conn, gate_row, task_id=None, eid=None, task_repo_root="", swarm_repo_root="",
                                     repo_cache=None):
     """Resolve one canonical GitHub repo slug (lowercase) for bare pr_number resolution; '' when ambiguous/unknown."""
@@ -3851,14 +3913,11 @@ def _resolve_gate_canonical_repo_tx(conn, gate_row, task_id=None, eid=None, task
             if eid is None:
                 eid = trow["effort_id"]
             task_repo_root = trow["repo_root"] or ""
-    if not swarm_repo_root and gate_row["swarm_id"]:
+    if not swarm_repo_root and gate_row and gate_row["swarm_id"]:
         sw = conn.execute("SELECT repo_root FROM hive_swarms WHERE id = ?", (gate_row["swarm_id"],)).fetchone()
         if sw:
             swarm_repo_root = sw["repo_root"] or ""
-    # If task explicitly overrides repo_root (different from swarm), NEVER fall back to swarm's repo_root.
-    tr_real = os.path.realpath(task_repo_root) if (task_repo_root and os.path.isdir(task_repo_root)) else task_repo_root
-    sr_real = os.path.realpath(swarm_repo_root) if (swarm_repo_root and os.path.isdir(swarm_repo_root)) else swarm_repo_root
-    if task_repo_root and tr_real != sr_real:
+    if _repo_roots_differ(task_repo_root, swarm_repo_root):
         slug = _cached_github_repo(task_repo_root, repo_cache)
         if slug:
             return slug.lower()
@@ -3875,11 +3934,162 @@ def _resolve_gate_canonical_repo_tx(conn, gate_row, task_id=None, eid=None, task
     return slug.lower() if slug else ""
 
 
+def _build_ops_pr_targets_tx(conn, sw, task_id, pr_number, norm_refs, ops_timing=""):
+    """Compute immutable canonical PR targets persisted on an ops gate at creation time."""
+    repo_cache = {}
+    targets = []
+    seen = set()
+
+    def _add(entry):
+        key = tuple(sorted(entry.items()))
+        if key not in seen:
+            seen.add(key)
+            targets.append(entry)
+
+    bare_nums = []
+    explicit_gh_nums = set()
+    for ref in (norm_refs or ()):
+        if ref.get("kind") != "pr":
+            continue
+        parsed = _parse_pr_ref(ref.get("ref"))
+        if parsed[0] == "gh":
+            _add({"kind": "gh", "repo": parsed[1], "number": parsed[2]})
+            explicit_gh_nums.add(parsed[2])
+        elif parsed[0] == "url":
+            _add({"kind": "url", "url": parsed[1]})
+        elif parsed[0] == "num":
+            if parsed[1] not in bare_nums:
+                bare_nums.append(parsed[1])
+        else:
+            _add({"kind": "unresolved", "ref": parsed[1]})
+
+    if pr_number is not None and pr_number not in explicit_gh_nums and pr_number not in bare_nums:
+        bare_nums.append(int(pr_number))
+
+    trow = None
+    if task_id is not None:
+        trow = conn.execute("SELECT effort_id, repo_root FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
+    eid = trow["effort_id"] if trow else None
+    task_rr = (trow["repo_root"] if trow else "") or ""
+    swarm_rr = (sw["repo_root"] if sw else "") or ""
+    has_override = _repo_roots_differ(task_rr, swarm_rr)
+
+    if bare_nums:
+        canon_repo = _resolve_gate_canonical_repo_tx(
+            conn, {"swarm_id": sw["id"] if sw else None},
+            task_id=task_id, eid=eid, task_repo_root=task_rr, swarm_repo_root=swarm_rr, repo_cache=repo_cache,
+        )
+        for num in bare_nums:
+            resolved = False
+            if has_override:
+                tr_slug = _cached_github_repo(task_rr, repo_cache)
+                if tr_slug:
+                    _add({"kind": "gh", "repo": tr_slug.lower(), "number": num})
+                    resolved = True
+            if not resolved and eid is not None:
+                erows = conn.execute(
+                    "SELECT repo, url FROM prs WHERE effort_id = ? AND number = ?",
+                    (eid, num),
+                ).fetchall()
+                if erows:
+                    distinct_repos = {(r["repo"] or "").lower() for r in erows if _valid_gh_slug(r["repo"] or "")}
+                    if len(distinct_repos) == 1:
+                        _add({"kind": "gh", "repo": next(iter(distinct_repos)), "number": num})
+                        resolved = True
+                    elif len(distinct_repos) > 1:
+                        _add({"kind": "unresolved", "ref": "#%d" % num})
+                        resolved = True
+                    else:
+                        _add({"kind": "effort_pr", "effort_id": int(eid), "number": num})
+                        resolved = True
+            if not resolved and canon_repo:
+                _add({"kind": "gh", "repo": canon_repo, "number": num})
+                resolved = True
+            if not resolved and eid is not None:
+                _add({"kind": "effort_pr", "effort_id": int(eid), "number": num})
+                resolved = True
+            if not resolved:
+                _add({"kind": "unresolved", "ref": "#%d" % num})
+
+    if not targets and task_id is not None:
+        if eid is not None:
+            pr_rows = conn.execute("SELECT repo, number, url FROM prs WHERE effort_id = ? ORDER BY rowid ASC", (eid,)).fetchall()
+            if pr_rows and ops_timing != "pre_merge":
+                for pr in pr_rows:
+                    if _valid_gh_slug(pr["repo"] or "") and pr["number"]:
+                        _add({"kind": "gh", "repo": pr["repo"].lower(), "number": int(pr["number"])})
+                    elif _safe_http_url(pr["url"]):
+                        _add({"kind": "url", "url": _safe_http_url(pr["url"])})
+                if not targets:
+                    _add({"kind": "effort", "effort_id": int(eid)})
+            else:
+                _add({"kind": "effort", "effort_id": int(eid)})
+        else:
+            _add({"kind": "unlinked"})
+
+    return targets
+
+
 def _ops_gate_pr_is_confirmed_open_tx(conn, gate_row, task_id):
+    raw_pt = gate_row["pr_targets_json"] if "pr_targets_json" in gate_row.keys() else ""
+    if raw_pt:
+        pt = _parse_json_list(raw_pt)
+        if not pt:
+            return False
+        for item in pt:
+            if not isinstance(item, dict):
+                return False
+            kind = item.get("kind")
+            if kind == "gh":
+                repo_l = str(item.get("repo") or "").lower()
+                num = _parse_ascii_int(item.get("number"))
+                if not repo_l or not num:
+                    return False
+                rows = conn.execute(
+                    "SELECT state FROM prs WHERE LOWER(repo) = ? AND number = ?",
+                    (repo_l, num),
+                ).fetchall()
+                if not rows or not all((r["state"] or "").upper() == "OPEN" for r in rows):
+                    return False
+            elif kind == "url":
+                u = _safe_http_url(item.get("url"))
+                if not u:
+                    return False
+                pr = conn.execute("SELECT state FROM prs WHERE url = ? ORDER BY rowid DESC LIMIT 1", (u,)).fetchone()
+                if pr is None or (pr["state"] or "").upper() != "OPEN":
+                    return False
+            elif kind == "effort_pr":
+                eid_p = _parse_ascii_int(item.get("effort_id"))
+                num = _parse_ascii_int(item.get("number"))
+                if not eid_p or not num:
+                    return False
+                erows = conn.execute(
+                    "SELECT repo, state FROM prs WHERE effort_id = ? AND number = ?",
+                    (eid_p, num),
+                ).fetchall()
+                distinct_repos = {(r["repo"] or "").lower() for r in erows}
+                if not erows or len(distinct_repos) != 1 or not all((r["state"] or "").upper() == "OPEN" for r in erows):
+                    return False
+            elif kind == "effort":
+                eid_p = _parse_ascii_int(item.get("effort_id"))
+                if not eid_p:
+                    return False
+                prs = conn.execute("SELECT state FROM prs WHERE effort_id = ?", (eid_p,)).fetchall()
+                if not prs:
+                    return False
+                states = [(p["state"] or "").upper() for p in prs]
+                if not ("OPEN" in states and "MERGED" not in states):
+                    return False
+            else:
+                return False
+        return True
+
     trow = conn.execute("SELECT effort_id, repo_root FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
     eid = trow["effort_id"] if trow else None
     task_repo = (trow["repo_root"] if trow else "") or ""
-    targets, other_urls = _extract_explicit_pr_targets(gate_row)
+    targets, other_urls, invalid_refs = _extract_explicit_pr_targets(gate_row)
+    if invalid_refs:
+        return False
     if targets or other_urls:
         for u in other_urls:
             pr = conn.execute("SELECT state FROM prs WHERE url = ? ORDER BY rowid DESC LIMIT 1", (u,)).fetchone()
@@ -3949,7 +4159,7 @@ def _gate_blocks_task_resume_tx(conn, gate_row, task_id):
 
 def _blocking_ops_gates_tx(conn, swarm_id, task_id=None, is_resume=False):
     rows = conn.execute(
-        "SELECT id, swarm_id, title, gate_scope, ops_timing, ops_state, task_id, pr_number, source_refs_json "
+        "SELECT id, swarm_id, title, gate_scope, ops_timing, ops_state, task_id, pr_number, source_refs_json, pr_targets_json "
         "FROM hive_decisions "
         "WHERE swarm_id = ? AND COALESCE(kind, 'design') = 'ops' "
         "AND COALESCE(ops_state, '') IN ('pending', 'authorized') "
@@ -3973,10 +4183,11 @@ def _assert_not_ops_blocked_tx(conn, sw, task_id=None, is_resume=False):
     blockers = _blocking_ops_gates_tx(conn, sw["id"], task_id=task_id, is_resume=is_resume)
     if blockers:
         g = blockers[0]
-        raise ValueError(
+        raise OpsGateBlockedError(
             "swarm %r is blocked by manual ops gate #%d (%s; scope=%s, state=%s). "
             "Complete or skip it before launching work."
-            % (sw["name"], g["id"], g["title"], g["gate_scope"], g["ops_state"])
+            % (sw["name"], g["id"], g["title"], g["gate_scope"], g["ops_state"]),
+            gate_id=g["id"],
         )
 
 
@@ -4261,34 +4472,31 @@ def _validated_doc_repo(repo_root):
     return entry[2] if entry else ""
 
 
-def _validated_task_worktree_entry(repo_root, worktree):
-    """Return (anchor, sub_parts, wt_real) if worktree is a trusted git worktree of repo_root, else None."""
+def _validated_task_worktree_entry(repo_root, worktree, expected_branch=""):
+    """Return (anchor, sub_parts, wt_real) if worktree is a trusted git worktree of repo_root on expected_branch."""
     if not worktree:
         return None
     entry = _validated_doc_repo_entry(worktree)
     if not entry:
         return None
     wt_real = entry[2]
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=wt_real)
+    if not top or os.path.realpath(top) != wt_real:
+        return None
     if repo_root:
         repo_common = _repo_git_dir(repo_root, repo_root)
         wt_common = _repo_git_dir("", wt_real)
         if not repo_common or wt_common != repo_common:
             return None
+    if expected_branch:
+        cur_branch = run(["git", "branch", "--show-current"], cwd=wt_real) or ""
+        if cur_branch != expected_branch:
+            return None
     return entry
 
 
-def decision_doc_entries(repo_root="", extra_roots=()):
-    """Return trusted (anchor, sub_parts, root_real) doc root entries without following symlinks."""
+def _non_repo_doc_entries():
     entries, seen = [], set()
-    for er in (extra_roots or ()):
-        wt_entry = _validated_task_worktree_entry(repo_root, er)
-        if wt_entry and wt_entry[2] not in seen:
-            entries.append(wt_entry)
-            seen.add(wt_entry[2])
-    repo_entry = _validated_doc_repo_entry(repo_root)
-    if repo_entry and repo_entry[2] not in seen:
-        entries.append(repo_entry)
-        seen.add(repo_entry[2])
     home_anchor = os.path.realpath(str(HOME))
     for parts in (
         (".codex", "visualizations"),
@@ -4303,6 +4511,26 @@ def decision_doc_entries(repo_root="", extra_roots=()):
         if root_real not in seen:
             seen.add(root_real)
             entries.append((home_anchor, parts, root_real))
+    return entries
+
+
+def decision_doc_entries(repo_root="", extra_roots=(), worktree_repo_root="", worktree_branch=""):
+    """Return trusted (anchor, sub_parts, root_real) doc root entries without following symlinks."""
+    entries, seen = [], set()
+    wt_base = worktree_repo_root or repo_root
+    for er in (extra_roots or ()):
+        wt_entry = _validated_task_worktree_entry(wt_base, er, expected_branch=worktree_branch)
+        if wt_entry and wt_entry[2] not in seen:
+            entries.append(wt_entry)
+            seen.add(wt_entry[2])
+    repo_entry = _validated_doc_repo_entry(repo_root)
+    if repo_entry and repo_entry[2] not in seen:
+        entries.append(repo_entry)
+        seen.add(repo_entry[2])
+    for ent in _non_repo_doc_entries():
+        if ent[2] not in seen:
+            entries.append(ent)
+            seen.add(ent[2])
     return entries
 
 
@@ -4564,14 +4792,15 @@ def _open_regular_under_root(anchor, rel_parts):
         return None
 
 
-def _resolve_doc_candidate(raw_ref, repo_root="", spec_paths=(), entries=None, preferred_roots=()):
+def _resolve_doc_candidate(raw_ref, repo_root="", spec_paths=(), entries=None, preferred_roots=(),
+                           fallback_to_repo=True):
     ref = str(raw_ref or "").strip()
     if not ref or "\x00" in ref or Path(ref).suffix.lower() not in DECISION_DOC_EXTS:
         return ""
     allowed = decision_doc_entries(repo_root, extra_roots=preferred_roots) if entries is None else entries
     if not allowed:
         return ""
-    valid_repo = _validated_doc_repo(repo_root) if repo_root else ""
+    valid_repo = _validated_doc_repo(repo_root) if (fallback_to_repo and repo_root) else ""
 
     def _validate(cand):
         try:
@@ -4658,7 +4887,8 @@ def _display_doc_path(real_path, repo_root="", valid_repo=None, extra_roots=()):
     return real_path
 
 
-def load_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_MAX_BYTES, extra_roots=()):
+def load_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_MAX_BYTES, extra_roots=(),
+                      worktree_repo_root="", worktree_branch=""):
     if not real_path or "\x00" in real_path or max_bytes <= 0:
         return None
     if not os.path.isabs(real_path) or ".." in Path(real_path).parts:
@@ -4666,7 +4896,10 @@ def load_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_MAX_BYTES,
     norm = os.path.normpath(real_path)
     if Path(norm).suffix.lower() not in DECISION_DOC_EXTS:
         return None
-    allowed = decision_doc_entries(repo_root, extra_roots=extra_roots)
+    allowed = decision_doc_entries(
+        repo_root, extra_roots=extra_roots,
+        worktree_repo_root=worktree_repo_root, worktree_branch=worktree_branch,
+    )
     entry = _matching_entry(norm, allowed)
     if not entry:
         return None
@@ -4779,6 +5012,7 @@ def _build_swarm_decision_ctx(swarm, swarm_tasks):
                 spec_paths.append(expanded)
     allowed_entries = decision_doc_entries(repo_root)
     valid_repo = _validated_doc_repo(repo_root)
+    non_repo_entries = _non_repo_doc_entries()
     return {
         "repo_root": repo_root,
         "repo_name": repo_name,
@@ -4788,6 +5022,8 @@ def _build_swarm_decision_ctx(swarm, swarm_tasks):
         "swarm_effort_ids": swarm_effort_ids,
         "spec_paths": spec_paths,
         "allowed_entries": allowed_entries,
+        "non_repo_entries": non_repo_entries,
+        "repo_slug_cache": {},
     }
 
 
@@ -4847,6 +5083,29 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     swarm_repo_slug = ctx["swarm_repo_slug"]
     spec_paths = ctx["spec_paths"]
     allowed_entries = ctx["allowed_entries"]
+    non_repo_entries = ctx.get("non_repo_entries") if ctx.get("non_repo_entries") is not None else _non_repo_doc_entries()
+    repo_slug_cache = ctx.setdefault("repo_slug_cache", {})
+
+    tid_pre = _parse_ascii_int(d["task_id"]) if d.get("task_id") else None
+    pt_pre = tasks_by_id.get(tid_pre) if tid_pre is not None else None
+    task_rr = (pt_pre.get("repo_root") or "") if pt_pre else ""
+    has_repo_override = _repo_roots_differ(task_rr, repo_root)
+    eff_repo_root = task_rr if has_repo_override else repo_root
+    task_wt = (pt_pre.get("worktree") or "") if pt_pre else ""
+    task_branch = (pt_pre.get("branch") or "") if pt_pre else ""
+    if has_repo_override:
+        eff_repo_slug = _cached_github_repo(eff_repo_root, repo_slug_cache)
+        if not eff_repo_slug:
+            eff_repo_slug = _swarm_github_repo("", [pt_pre]) if pt_pre else ""
+        eff_effort_ids = {int(pt_pre["effort_id"])} if (pt_pre and pt_pre.get("effort_id")) else set()
+        eff_spec_paths = [
+            os.path.expanduser(sp.rstrip(".,;:"))
+            for sp in _DOC_ABS_RE.findall((pt_pre.get("spec") or "") if pt_pre else "")
+        ]
+    else:
+        eff_repo_slug = swarm_repo_slug
+        eff_effort_ids = swarm_effort_ids
+        eff_spec_paths = spec_paths
 
     tasks_out, seen_tasks = [], set()
     prs_out, seen_prs = [], set()
@@ -4886,48 +5145,82 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
             "url": url,
         })
 
-    def add_pr_number(num, label_override="", explicit=False):
-        if num is None:
+    def add_pr_repo_num(repo_slug, num, label_override="", explicit=False):
+        if not repo_slug or num is None:
             return
         cands = prs_by_num.get(num) or []
-        matches = []
-        if swarm_repo_slug:
-            matches = [p for p in cands if (p.get("repo") or "").lower() == swarm_repo_slug.lower()]
-        elif swarm_effort_ids:
-            matches = [p for p in cands if p.get("effort_id") in swarm_effort_ids]
+        matches = [p for p in cands if (p.get("repo") or "").lower() == repo_slug.lower()]
         if len(matches) == 1:
             add_pr_row(matches[0], label_override=label_override)
-        elif explicit and not matches and swarm_repo_slug:
-            url = "https://github.com/%s/pull/%d" % (swarm_repo_slug, num)
+        elif explicit and not matches:
+            url = "https://github.com/%s/pull/%d" % (repo_slug, num)
             if url not in seen_prs:
                 seen_prs.add(url)
                 prs_out.append({
                     "label": label_override or ("PR #%d" % num),
                     "number": num,
-                    "repo": swarm_repo_slug,
+                    "repo": repo_slug,
                     "state": "",
                     "title": "",
                     "url": url,
                 })
 
+    def add_pr_number(num, label_override="", explicit=False):
+        if num is None:
+            return
+        cands = prs_by_num.get(num) or []
+        matches = []
+        if eff_repo_slug:
+            matches = [p for p in cands if (p.get("repo") or "").lower() == eff_repo_slug.lower()]
+        elif eff_effort_ids:
+            matches = [p for p in cands if p.get("effort_id") in eff_effort_ids]
+        if len(matches) == 1:
+            add_pr_row(matches[0], label_override=label_override)
+        elif explicit and not matches and eff_repo_slug:
+            add_pr_repo_num(eff_repo_slug, num, label_override=label_override, explicit=True)
+
     primary_doc_roots = []
-    doc_entries = allowed_entries
-    if d.get("task_id"):
-        tid_pre = _parse_ascii_int(d["task_id"])
-        pt_pre = tasks_by_id.get(tid_pre) if tid_pre is not None else None
-        if pt_pre and pt_pre.get("worktree"):
-            wt_entry = _validated_task_worktree_entry(repo_root, pt_pre["worktree"])
-            if wt_entry:
-                primary_doc_roots = [wt_entry[2]]
-                if not any(e[2] == wt_entry[2] for e in allowed_entries):
-                    doc_entries = [wt_entry] + list(allowed_entries)
+    doc_fallback_to_repo = True
+    doc_repo_for_load = eff_repo_root
+    if task_wt:
+        wt_entry = _validated_task_worktree_entry(eff_repo_root, task_wt, expected_branch=task_branch)
+        if wt_entry:
+            primary_doc_roots = [wt_entry[2]]
+            eff_valid_repo = ""
+            doc_repo_for_load = ""
+            doc_fallback_to_repo = False
+            doc_entries = [wt_entry] + list(non_repo_entries)
+        else:
+            # Fail closed on worktree repo/branch mismatch: never fall back to primary or swarm checkout.
+            eff_valid_repo = ""
+            doc_repo_for_load = ""
+            doc_fallback_to_repo = False
+            doc_entries = list(non_repo_entries)
+            eff_spec_paths = []
+    elif has_repo_override:
+        eff_repo_entry = _validated_doc_repo_entry(eff_repo_root)
+        if eff_repo_entry:
+            eff_valid_repo = eff_repo_entry[2]
+            doc_entries = [eff_repo_entry] + list(non_repo_entries)
+        else:
+            eff_valid_repo = ""
+            doc_repo_for_load = ""
+            doc_fallback_to_repo = False
+            doc_entries = list(non_repo_entries)
+            eff_spec_paths = []
+    else:
+        eff_valid_repo = valid_repo
+        doc_entries = allowed_entries
     if include_real_paths:
         d["_doc_roots"] = list(primary_doc_roots)
+        d["_doc_repo_root"] = doc_repo_for_load
+        d["_doc_wt_repo"] = eff_repo_root
+        d["_doc_wt_branch"] = task_branch
 
     def add_doc(raw_ref, label="", inferred=False):
         real = _resolve_doc_candidate(
-            raw_ref, repo_root=repo_root, spec_paths=spec_paths,
-            entries=doc_entries, preferred_roots=primary_doc_roots,
+            raw_ref, repo_root=eff_repo_root if doc_fallback_to_repo else "", spec_paths=eff_spec_paths,
+            entries=doc_entries, preferred_roots=primary_doc_roots, fallback_to_repo=doc_fallback_to_repo,
         )
         if not real and inferred:
             return
@@ -4937,9 +5230,9 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         seen_docs.add(dedupe)
         entry = {
             "idx": len(docs_out),
-            "doc_id": _doc_token(primary_doc_roots[0] if primary_doc_roots else (valid_repo or repo_root), real) if real else "",
+            "doc_id": _doc_token(primary_doc_roots[0] if primary_doc_roots else (eff_valid_repo or eff_repo_root), real) if real else "",
             "label": label or Path(real or raw_ref).name,
-            "display_path": _display_doc_path(real, repo_root=repo_root, valid_repo=valid_repo, extra_roots=primary_doc_roots) if real else raw_ref,
+            "display_path": _display_doc_path(real, repo_root=eff_repo_root, valid_repo=eff_valid_repo, extra_roots=primary_doc_roots) if real else raw_ref,
             "readable": bool(real),
             "inferred": inferred,
         }
@@ -4973,9 +5266,11 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
                         prs_out.append({"label": lbl if lbl != val else ("PR #%s" % num if num else val),
                                         "number": num, "repo": m.group(1) if m else "", "state": "", "title": "", "url": url})
             else:
-                m_num = re.match(r"^(?:PR\s*)?#?([0-9]{1,10})$", val.strip(), re.I)
-                num = _parse_ascii_int(m_num.group(1)) if m_num else None
-                add_pr_number(num, label_override="" if lbl == val else lbl, explicit=True)
+                parsed_pr = _parse_pr_ref(val)
+                if parsed_pr[0] == "gh":
+                    add_pr_repo_num(parsed_pr[1], parsed_pr[2], label_override="" if lbl == val else lbl, explicit=True)
+                elif parsed_pr[0] == "num":
+                    add_pr_number(parsed_pr[1], label_override="" if lbl == val else lbl, explicit=True)
         elif k == "doc":
             add_doc(val, label=lbl, inferred=False)
         elif k == "url":
@@ -4988,7 +5283,33 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
                 seen_commits.add(val)
                 commits_out.append({"label": lbl or val, "ref": val})
 
-    if d.get("pr_number"):
+    persisted_pt = _parse_json_list(d.get("pr_targets_json")) if (d["kind"] == "ops" and d.get("pr_targets_json")) else None
+    if persisted_pt is not None:
+        for item in persisted_pt:
+            if not isinstance(item, dict):
+                continue
+            tk = item.get("kind")
+            if tk == "gh":
+                add_pr_repo_num(item.get("repo"), _parse_ascii_int(item.get("number")), explicit=True)
+            elif tk == "url":
+                u = _safe_http_url(item.get("url"))
+                if u and u not in seen_prs:
+                    seen_prs.add(u)
+                    prs_out.append({"label": u, "number": None, "repo": "", "state": "", "title": "", "url": u})
+            elif tk == "effort_pr":
+                eid_p = _parse_ascii_int(item.get("effort_id"))
+                num = _parse_ascii_int(item.get("number"))
+                matches = [p for p in (prs_by_num.get(num) or []) if p.get("effort_id") == eid_p] if (eid_p and num) else []
+                if len(matches) == 1:
+                    add_pr_row(matches[0])
+            elif tk == "effort":
+                eid_p = _parse_ascii_int(item.get("effort_id"))
+                if eid_p:
+                    for plist in prs_by_num.values():
+                        for p in plist:
+                            if p.get("effort_id") == eid_p:
+                                add_pr_row(p)
+    elif d.get("pr_number"):
         add_pr_number(d["pr_number"], explicit=True)
 
     corpus = "\n".join(filter(None, (
@@ -5114,22 +5435,24 @@ def hive_ops_gate_open(conn, swarm_ref, title, summary, commands_md, ops_timing=
     pr_num = _require_pos_int(pr_number, "pr_number") if pr_number is not None else None
     clean_context = (context_md or "").strip() or clean_summary
     norm_refs = _norm_decision_refs(source_refs, strict=True)
+    _validate_ops_pr_refs(norm_refs)
     with _ImmediateTx(conn):
         sw = hive_get_swarm(conn, swarm_ref)
         tid = _resolve_task_id(conn, sw, task_id)
         if scope == "task" and tid is None:
             raise ValueError("gate_scope='task' requires task_id")
+        pr_targets = _build_ops_pr_targets_tx(conn, sw, tid, pr_num, norm_refs, ops_timing=timing)
         t = now()
         rev = _bump_swarm_activity(conn, sw["id"])
         did = conn.execute(
             "INSERT INTO hive_decisions(swarm_id, task_id, title, summary, context_md, current_md, "
             "options_md, options_json, recommendation, source_refs_json, comments_json, revision, proposal_rev, "
             "status, kind, gate_scope, ops_timing, commands_md, verify_md, ops_state, ops_evidence, pr_number, "
-            "opened_seq, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, '', '[]', '', ?, '[]', 1, 1, 'open', 'ops', ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?)",
+            "pr_targets_json, opened_seq, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '', '[]', '', ?, '[]', 1, 1, 'open', 'ops', ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?)",
             (sw["id"], tid, clean_title, clean_summary, clean_context, (current_md or "").strip(),
              json.dumps(norm_refs, ensure_ascii=False), scope, timing, clean_commands,
-             (verify_md or "").strip(), pr_num, rev, t, t)).lastrowid
+             (verify_md or "").strip(), pr_num, json.dumps(pr_targets, ensure_ascii=False), rev, t, t)).lastrowid
     return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
 
 
@@ -5515,8 +5838,11 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
             updates.append("recommendation = ?")
             params.append(str(recommendation).strip())
         if source_refs is not None:
+            norm_refs_upd = _norm_decision_refs(source_refs, strict=True)
+            if row_kind == "ops":
+                _validate_ops_pr_refs(norm_refs_upd)
             updates.append("source_refs_json = ?")
-            params.append(json.dumps(_norm_decision_refs(source_refs, strict=True), ensure_ascii=False))
+            params.append(json.dumps(norm_refs_upd, ensure_ascii=False))
         if commands_md is not None:
             clean_cmd = str(commands_md).strip()
             if not clean_cmd:
@@ -5549,6 +5875,15 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
         if pr_number is not None:
             updates.append("pr_number = ?")
             params.append(_require_pos_int(pr_number, "pr_number"))
+        if row_kind == "ops" and (pr_number is not None or source_refs is not None):
+            cur_refs_parsed = _norm_decision_refs(row["source_refs_json"])
+            next_refs_parsed = norm_refs_upd if source_refs is not None else cur_refs_parsed
+            next_pr_num = _require_pos_int(pr_number, "pr_number") if pr_number is not None else row["pr_number"]
+            if _pr_refs_signature(row["pr_number"], cur_refs_parsed) != _pr_refs_signature(next_pr_num, next_refs_parsed):
+                raise ValueError(
+                    "cannot replace PR targets on ops gate #%s without Overmind approval; open a new ops gate instead"
+                    % did
+                )
         if row_kind == "ops" and row["task_id"] is not None and (
             ops_timing is not None or gate_scope is not None or pr_number is not None or source_refs is not None
         ):
@@ -5565,10 +5900,6 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
                 )
             before_gate = dict(row)
             after_gate = dict(row, gate_scope=next_scope_eff, ops_timing=next_timing_eff)
-            if pr_number is not None:
-                after_gate["pr_number"] = _require_pos_int(pr_number, "pr_number")
-            if source_refs is not None:
-                after_gate["source_refs_json"] = json.dumps(_norm_decision_refs(source_refs, strict=True), ensure_ascii=False)
             if (_gate_blocks_task_resume_tx(conn, before_gate, row["task_id"])
                     and not _gate_blocks_task_resume_tx(conn, after_gate, row["task_id"])):
                 raise ValueError(
@@ -5903,7 +6234,7 @@ def _launch_supervisor(task_id, launch_token, env):
     return int(r.stdout.strip())
 
 
-def _rollback_reservation(conn, tid, token, prev_row, err_msg):
+def _rollback_reservation(conn, tid, token, prev_row, err_msg, ops_gate_id=None):
     t = now()
     with _ImmediateTx(conn):
         if prev_row is not None:
@@ -5915,31 +6246,28 @@ def _rollback_reservation(conn, tid, token, prev_row, err_msg):
                     "assignee = ?, session_id = ?, pid = NULL, launch_token = '', launcher_pid = NULL, "
                     "launch_prompt = '', launch_resume = 0, kill_reason = '', repo_root = ?, log_path = ?, "
                     "worktree = ?, branch = ?, exit_code = ?, started_at = ?, finished_at = ?, "
-                    "blocker = ?, wait_seq = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
+                    "blocker = ?, blocked_by_ops_gate_id = ?, wait_seq = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
                     (prev_row["title"], prev_row["spec"], prev_row["status"], prev_row["harness"],
                      prev_row["model"], prev_row["assignee"], prev_row["session_id"],
                      prev_row["repo_root"], prev_row["log_path"], prev_row["worktree"], prev_row["branch"],
                      prev_row["exit_code"], prev_row["started_at"], prev_row["finished_at"],
                      clip(err_msg, 400) if prev_row["status"] == "blocked" else prev_row["blocker"],
+                     ops_gate_id if (prev_row["status"] == "blocked" and ops_gate_id is not None) else prev_row.get("blocked_by_ops_gate_id"),
                      wseq, t, tid, token))
         else:
             row = conn.execute("SELECT swarm_id FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token)).fetchone()
             if row is not None:
-                blk_gate = conn.execute(
-                    "SELECT id FROM hive_decisions WHERE task_id = ? AND COALESCE(kind, 'design') = 'ops' "
-                    "AND COALESCE(ops_state, '') IN ('pending', 'authorized') ORDER BY id ASC LIMIT 1", (tid,)
-                ).fetchone()
-                has_refs = blk_gate is not None or conn.execute(
+                has_refs = conn.execute(
                     "SELECT 1 FROM hive_decisions WHERE task_id = ? LIMIT 1", (tid,)
                 ).fetchone() is not None
-                if has_refs:
+                if has_refs or ops_gate_id is not None:
                     rev = _bump_swarm_activity(conn, row["swarm_id"])
                     conn.execute(
                         "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
                         "launch_prompt = '', launch_resume = 0, kill_reason = '', status = 'blocked', "
                         "blocker = ?, blocked_by_ops_gate_id = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
                         "WHERE id = ? AND launch_token = ?",
-                        (clip(err_msg, 400), blk_gate["id"] if blk_gate else None, t, rev, t, tid, token))
+                        (clip(err_msg, 400), ops_gate_id, t, rev, t, tid, token))
                 else:
                     cur = conn.execute("DELETE FROM hive_tasks WHERE id = ? AND launch_token = ?", (tid, token))
                     if cur.rowcount > 0:
@@ -6080,7 +6408,7 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
                 "WHERE id = ? AND launch_token = ?",
                 (pid, now(), tid, token))
     except Exception as ex:
-        _rollback_reservation(conn, tid, token, prev_row, str(ex))
+        _rollback_reservation(conn, tid, token, prev_row, str(ex), ops_gate_id=getattr(ex, "gate_id", None))
         raise
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid,)).fetchone())
 
@@ -6152,7 +6480,7 @@ def hive_resume_drone(conn, task_id, prompt, model=""):
                 "WHERE id = ? AND launch_token = ?",
                 (pid, now(), task["id"], token))
     except Exception as ex:
-        _rollback_reservation(conn, task["id"], token, prev_row, str(ex))
+        _rollback_reservation(conn, task["id"], token, prev_row, str(ex), ops_gate_id=getattr(ex, "gate_id", None))
         raise
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (task["id"],)).fetchone())
 
@@ -6298,8 +6626,8 @@ def supervise_drone(task_id, token=""):
             except OSError:
                 pass
 
-    signal.signal(signal.SIGTERM, _on_term)
-    signal.signal(signal.SIGINT, _on_term)
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
+    prev_sigint = signal.signal(signal.SIGINT, _on_term)
 
     rc = 1
     captured_sid = ""
@@ -6388,6 +6716,15 @@ def supervise_drone(task_id, token=""):
         final_text = "supervisor error: %s" % ex
     finally:
         _terminate_child(child)
+        if child is not None:
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
 
     if not final_text and last_msg_path.exists():
         try:
@@ -6644,8 +6981,35 @@ def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_
         has_repo_override = bool(trr and tr_real != sr_real)
         task_slug = t_repo.get(tid) or "" if tid is not None else ""
         swarm_slug = sw_repos.get(sid) or ""
-        targets, other_urls = _extract_explicit_pr_targets(g)
-        has_explicit_pr = bool(targets or other_urls)
+        raw_pt = g.get("pr_targets_json") or ""
+        if raw_pt:
+            for item in _parse_json_list(raw_pt):
+                if not isinstance(item, dict):
+                    continue
+                tk = item.get("kind")
+                if tk == "gh":
+                    repo_l = str(item.get("repo") or "").lower()
+                    num = _parse_ascii_int(item.get("number"))
+                    if repo_l and num:
+                        by_repo_num.setdefault((repo_l, num), []).append(badge)
+                elif tk == "url":
+                    u = _safe_http_url(item.get("url"))
+                    if u:
+                        by_url.setdefault(u, []).append(badge)
+                elif tk == "effort_pr":
+                    eid_p = _parse_ascii_int(item.get("effort_id"))
+                    num = _parse_ascii_int(item.get("number"))
+                    if eid_p and num:
+                        if (eid_p, num) not in effort_pr_repos or len(effort_pr_repos[(eid_p, num)]) == 1:
+                            by_effort_num.setdefault((eid_p, num), []).append(badge)
+                elif tk == "effort":
+                    eid_p = _parse_ascii_int(item.get("effort_id"))
+                    if eid_p and g.get("ops_timing") in ("pre_merge", "post_merge"):
+                        by_effort.setdefault(eid_p, []).append(badge)
+            continue
+
+        targets, other_urls, invalid_refs = _extract_explicit_pr_targets(g)
+        has_explicit_pr = bool(targets or other_urls or invalid_refs)
         for u in other_urls:
             by_url.setdefault(u, []).append(badge)
         for repo_l, num in targets:
@@ -6985,15 +7349,27 @@ def _hive_status_data_tx(conn, swarm_ref=None):
         ]
         has_swarm_ops_om_gate = any(g.get("gate_scope") == "swarm" for g in ops_awaiting_om)
         ops_awaiting_om_ids = {g["id"] for g in ops_awaiting_om}
-        overmind_blocked_task_ids = {
-            d["task_id"] for d in decs_awaiting_om if d.get("task_id") is not None
-        } | {
+        ops_om_linked_tids = {
             g["task_id"] for g in ops_awaiting_om
             if g.get("task_id") is not None and g.get("gate_scope") in ("swarm", "task")
-        } | {
-            t["id"] for t in stasks
-            if t.get("blocked_by_ops_gate_id") in ops_awaiting_om_ids
-        } | {
+        }
+        ops_blocked_om_tids = set()
+        if ops_awaiting_om_ids:
+            for t in stasks:
+                if t["status"] == "blocked":
+                    if t.get("blocked_by_ops_gate_id") is None and t["id"] not in ops_om_linked_tids:
+                        continue
+                    can_res = bool(t.get("session_id") and t.get("worktree"))
+                    eff_blk = _blocking_ops_gates_tx(conn, s["id"], task_id=t["id"], is_resume=can_res)
+                    if any(b["id"] in ops_awaiting_om_ids for b in eff_blk):
+                        ops_blocked_om_tids.add(t["id"])
+                elif t["status"] == "queued":
+                    eff_blk = _blocking_ops_gates_tx(conn, s["id"], task_id=t["id"], is_resume=False)
+                    if any(b["id"] in ops_awaiting_om_ids for b in eff_blk):
+                        ops_blocked_om_tids.add(t["id"])
+        overmind_blocked_task_ids = {
+            d["task_id"] for d in decs_awaiting_om if d.get("task_id") is not None
+        } | ops_blocked_om_tids | {
             sig["task_id"] for sig in overmind_sigs if sig.get("task_id") is not None
         }
         overlord_sig_task_ids = {
@@ -7180,18 +7556,21 @@ def _pending_human_reopen_ts(row):
     if row["status"] != "open" or row["decided_at"] is not None:
         return 0.0
     comments = _parse_json_list(row["comments_json"] if "comments_json" in row.keys() else "[]")
-    if not comments or not isinstance(comments[-1], dict):
-        return 0.0
-    last = comments[-1]
-    is_human = last.get("role") == "human" or (
-        not last.get("role") and str(last.get("author") or "").strip().lower() == "overmind"
-    )
-    if not is_human or last.get("status") != "open" or not str(last.get("body") or "").strip():
-        return 0.0
-    try:
-        return float(last.get("at") or 0)
-    except (TypeError, ValueError):
-        return 0.0
+    for c in reversed(comments):
+        if not isinstance(c, dict):
+            continue
+        is_human = c.get("role") == "human" or (
+            not c.get("role") and str(c.get("author") or "").strip().lower() == "overmind"
+        )
+        if not is_human:
+            continue
+        if c.get("status") != "open" or not str(c.get("body") or "").strip():
+            return 0.0
+        try:
+            return float(c.get("at") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
 
 
 def _latest_decision_event_ts(row):
@@ -9288,8 +9667,10 @@ class Handler(BaseHTTPRequestHandler):
             doc_meta = docs[idx]
             loaded = load_decision_doc(
                 doc_meta.get("_real_path") or "",
-                repo_root=dec.get("swarm_repo") or "",
+                repo_root=dec.get("_doc_repo_root", dec.get("swarm_repo") or ""),
                 extra_roots=dec.get("_doc_roots") or (),
+                worktree_repo_root=dec.get("_doc_wt_repo") or "",
+                worktree_branch=dec.get("_doc_wt_branch") or "",
             )
             if not loaded:
                 return self.send(404, '{"error":"doc not found"}')

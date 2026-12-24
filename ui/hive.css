@@ -432,6 +432,12 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
   border: 1px solid rgba(38, 245, 77, .35); border-left: 3px solid var(--z-acid);
 }
 .z-ops-auth-banner { margin-top: 0; margin-bottom: 12px; }
+.z-ops-rev-note {
+  margin-top: 6px; padding: 6px 9px; border-radius: 4px; font-size: 12px; line-height: 1.48;
+  color: var(--z-fg); background: var(--z-larva-soft);
+  border: 1px solid rgba(255, 156, 42, .45); border-left: 3px solid var(--z-amber);
+}
+.z-ops-rev-note b { color: var(--z-amber-hi); }
 .z-ops-cmd-box {
   display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; padding: 6px 6px 6px 10px;
   border: 1px solid var(--z-border); border-left: 2px solid var(--z-amber);

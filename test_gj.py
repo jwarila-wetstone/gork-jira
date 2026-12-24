@@ -7296,6 +7296,372 @@ console.log('ROUND3_FOCUS_OK');
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
             self.assertIn("ROUND3_FOCUS_OK", r.stdout)
 
+    def test_manual_ops_gates_round4_hardening(self):
+        import contextlib, io, shutil, signal, subprocess, warnings
+        conn = gj.db()
+        self.addCleanup(conn.close)
+        gj.ensure_hive_schema(conn)
+        prev_doc_roots = gj.DECISION_REPO_ROOTS
+        gj.DECISION_REPO_ROOTS = (self.tmp,)
+        self.addCleanup(setattr, gj, "DECISION_REPO_ROOTS", prev_doc_roots)
+
+        subprocess.run(
+            ["git", "-C", str(self.repo), "remote", "add", "origin", "https://github.com/wetstone/drydock.git"],
+            check=True, capture_output=True,
+        )
+        (self.repo / "RUNBOOK.md").write_text("# Swarm Master Runbook\n", encoding="utf-8")
+        subprocess.run(["git", "add", "RUNBOOK.md"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-qm", "swarm runbook"], cwd=str(self.repo), check=True)
+
+        other_repo = self.tmp / "other-svc"
+        other_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(other_repo), check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(other_repo), check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=str(other_repo), check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/other/svc.git"],
+                       cwd=str(other_repo), check=True)
+        (other_repo / "RUNBOOK.md").write_text("# Other Service Master Runbook\n", encoding="utf-8")
+        subprocess.run(["git", "add", "RUNBOOK.md"], cwd=str(other_repo), check=True)
+        subprocess.run(["git", "commit", "-qm", "init other"], cwd=str(other_repo), check=True)
+        wt_other = self.tmp / "wt-other-svc"
+        subprocess.run(["git", "-C", str(other_repo), "worktree", "add", "-b", "feat/other", str(wt_other), "HEAD"],
+                       check=True, capture_output=True)
+        (wt_other / "RUNBOOK.md").write_text("# Other Service PR Branch Runbook\n", encoding="utf-8")
+
+        no_origin_repo = self.tmp / "no-origin-repo"
+        no_origin_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(no_origin_repo), check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(no_origin_repo), check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=str(no_origin_repo), check=True)
+        (no_origin_repo / "RUNBOOK.md").write_text("# No Origin Runbook\n", encoding="utf-8")
+        subprocess.run(["git", "add", "RUNBOOK.md"], cwd=str(no_origin_repo), check=True)
+        subprocess.run(["git", "commit", "-qm", "init no-origin"], cwd=str(no_origin_repo), check=True)
+
+        sw = gj.hive_swarm_create(conn, "ops-r4", goal="Round 4 hardening", repo_root=str(self.repo), max_supply=4)
+
+        # 1. Post-merge canonical PR target persistence: task_update.effort_id CANNOT bypass even after authorize;
+        #    decision_update CANNOT replace pr_number or PR source_refs with unsynced/different PRs.
+        e_merged = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Merged PR 800', 'done', 'merge', ?, 'codex', 'wetstone/drydock', 'feat/800', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_merged, "https://github.com/wetstone/drydock/pull/800")
+        conn.execute("UPDATE prs SET state = 'MERGED' WHERE url = 'https://github.com/wetstone/drydock/pull/800'")
+
+        e_unrelated = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Unrelated Open 800', 'review', 'human', ?, 'codex', 'other/unrelated', 'feat/u', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_unrelated, "https://github.com/other/unrelated/pull/800")
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE url = 'https://github.com/other/unrelated/pull/800'")
+
+        t_pm = gj.hive_task_create(conn, "ops-r4", "Post-merge task", status="pr_open", harness="codex")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_merged, t_pm["id"]))
+        conn.commit()
+        g_pm = gj.hive_ops_gate_open(conn, "ops-r4", "Post-merge #800", "Delete legacy job", "echo del",
+                                     ops_timing="post_merge", pr_number=800, task_id=t_pm["id"])
+        with self.assertRaises(ValueError) as rep_err:
+            gj.hive_decision_update(conn, g_pm["id"], pr_number=999, expected_revision=g_pm["revision"])
+        self.assertIn("replace PR targets", str(rep_err.exception))
+        with self.assertRaises(ValueError) as rep_ref_err:
+            gj.hive_decision_update(
+                conn, g_pm["id"],
+                source_refs=[{"kind": "pr", "ref": "https://github.com/other/unrelated/pull/800"}],
+                expected_revision=g_pm["revision"],
+            )
+        self.assertIn("replace PR targets", str(rep_ref_err.exception))
+        # Adding a non-PR doc source_ref while keeping PR targets identical IS allowed
+        g_pm_upd = gj.hive_decision_update(
+            conn, g_pm["id"],
+            source_refs=[{"kind": "doc", "label": "RUNBOOK", "ref": "RUNBOOK.md"}],
+            expected_revision=g_pm["revision"],
+        )
+        # Authorize and then swap task effort_id to an unrelated OPEN PR #800 -> MUST stay blocked!
+        g_pm_auth = gj.hive_decision_reply(
+            conn, g_pm["id"], "approved", ops_action="authorize", reply="Run it",
+            expected_revision=g_pm_upd["revision"], expected_proposal_rev=g_pm_upd["proposal_rev"],
+        )
+        gj.hive_task_update(conn, t_pm["id"], effort_id=e_unrelated)
+        self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_pm["id"], is_resume=True)],
+                         [g_pm["id"]])
+        gj.hive_ops_gate_complete(conn, g_pm["id"], "Deleted job", expected_authorization_seq=g_pm_auth["authorized_seq"])
+
+        # 2. Repo override resolves runbooks + PR links against task's effective repo, checks branch, fails closed on mismatch
+        e_sw810 = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Swarm PR 810', 'review', 'human', ?, 'codex', 'wetstone/drydock', 'feat/810', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_sw810, "https://github.com/wetstone/drydock/pull/810")
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE url = 'https://github.com/wetstone/drydock/pull/810'")
+        conn.commit()
+
+        t_ov = gj.hive_task_create(conn, "ops-r4", "Other svc task", status="pr_open", harness="codex",
+                                   worktree=str(wt_other), branch="feat/other")
+        conn.execute("UPDATE hive_tasks SET repo_root = ? WHERE id = ?", (str(other_repo), t_ov["id"]))
+        conn.commit()
+        g_ov = gj.hive_ops_gate_open(
+            conn, "ops-r4", "Other svc cutover", "Check runbook", "echo run",
+            ops_timing="pre_merge", pr_number=810, task_id=t_ov["id"],
+            source_refs=[{"kind": "doc", "label": "RUNBOOK", "ref": "RUNBOOK.md"}],
+        )
+        enr_ov = gj.hive_decision_get(conn, g_ov["id"], include_real_paths=True)
+        self.assertEqual([p["url"] for p in enr_ov["lineage"]["prs"]], ["https://github.com/other/svc/pull/810"])
+        self.assertTrue(enr_ov["lineage"]["docs"][0]["readable"])
+        loaded_ov = gj.load_decision_doc(
+            enr_ov["lineage"]["docs"][0]["_real_path"],
+            repo_root=enr_ov.get("_doc_repo_root", ""),
+            extra_roots=enr_ov.get("_doc_roots") or (),
+            worktree_repo_root=enr_ov.get("_doc_wt_repo") or "",
+            worktree_branch=enr_ov.get("_doc_wt_branch") or "",
+        )
+        self.assertIsNotNone(loaded_ov)
+        self.assertIn("Other Service PR Branch Runbook", loaded_ov["content"])
+        # Switch worktree to wrong branch -> fails closed (readable=False, load_decision_doc returns None)
+        subprocess.run(["git", "checkout", "-qb", "feat/wrong"], cwd=str(wt_other), check=True)
+        enr_wrong = gj.hive_decision_get(conn, g_ov["id"], include_real_paths=True)
+        self.assertFalse(enr_wrong["lineage"]["docs"][0]["readable"])
+        self.assertIsNone(gj.load_decision_doc(
+            enr_ov["lineage"]["docs"][0]["_real_path"],
+            repo_root=enr_ov.get("_doc_repo_root", ""),
+            extra_roots=enr_ov.get("_doc_roots") or (),
+            worktree_repo_root=enr_ov.get("_doc_wt_repo") or "",
+            worktree_branch=enr_ov.get("_doc_wt_branch") or "",
+        ))
+        gj.hive_decision_reply(conn, g_ov["id"], "rejected", ops_action="skip", expected_revision=g_ov["revision"])
+        gj.hive_task_update(conn, t_ov["id"], status="done")
+
+        # Override repo with no origin and no worktree -> reads its own RUNBOOK.md and NEVER links swarm's PR #810
+        t_no_orig = gj.hive_task_create(conn, "ops-r4", "No origin task", status="pr_open", harness="codex")
+        conn.execute("UPDATE hive_tasks SET repo_root = ? WHERE id = ?", (str(no_origin_repo), t_no_orig["id"]))
+        conn.commit()
+        g_no_orig = gj.hive_ops_gate_open(
+            conn, "ops-r4", "No origin gate", "Check", "echo 1",
+            ops_timing="pre_merge", pr_number=810, task_id=t_no_orig["id"],
+            source_refs=[{"kind": "doc", "label": "RUNBOOK", "ref": "RUNBOOK.md"}],
+        )
+        enr_no_orig = gj.hive_decision_get(conn, g_no_orig["id"], include_real_paths=True)
+        self.assertEqual(enr_no_orig["lineage"]["prs"], [])
+        self.assertTrue(enr_no_orig["lineage"]["docs"][0]["readable"])
+        loaded_no_orig = gj.load_decision_doc(
+            enr_no_orig["lineage"]["docs"][0]["_real_path"],
+            repo_root=enr_no_orig.get("_doc_repo_root", ""),
+            extra_roots=enr_no_orig.get("_doc_roots") or (),
+        )
+        self.assertIn("No Origin Runbook", loaded_no_orig["content"])
+        gj.hive_decision_reply(conn, g_no_orig["id"], "rejected", ops_action="skip", expected_revision=g_no_orig["revision"])
+        gj.hive_task_update(conn, t_no_orig["id"], status="done")
+
+        # 3. PR ref validation: unsupported PR refs rejected on create/update; owner/repo#N supported & blocks properly
+        with self.assertRaises(ValueError) as bad_pr1:
+            gj.hive_ops_gate_open(conn, "ops-r4", "Bad ref", "s", "echo 1",
+                                  source_refs=[{"kind": "pr", "ref": "gitlab/org/repo!9"}])
+        self.assertIn("unsupported PR reference", str(bad_pr1.exception))
+        t_sh = gj.hive_task_create(conn, "ops-r4", "Shorthand task", status="pr_open", harness="codex")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_sw810, t_sh["id"]))
+        conn.commit()
+        g_sh = gj.hive_ops_gate_open(
+            conn, "ops-r4", "Shorthand gate", "s", "echo 1",
+            ops_timing="post_merge", task_id=t_sh["id"],
+            source_refs=[{"kind": "pr", "ref": "other/svc#810"}],
+        )
+        self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_sh["id"], is_resume=True)],
+                         [g_sh["id"]])
+        self.assertIn("https://github.com/other/svc/pull/810",
+                      [p["url"] for p in gj.hive_decision_get(conn, g_sh["id"])["lineage"]["prs"]])
+        brd_sh = {p["url"]: [x["id"] for x in p["ops_gates"]]
+                  for e in gj.board(conn)["efforts"] for p in e["prs"]}
+        self.assertNotIn(g_sh["id"], brd_sh["https://github.com/wetstone/drydock/pull/810"])
+        with self.assertRaises(ValueError) as bad_pr2:
+            gj.hive_decision_update(conn, g_sh["id"],
+                                    source_refs=[{"kind": "pr", "ref": "bad-ref"}],
+                                    expected_revision=g_sh["revision"])
+        self.assertIn("unsupported PR reference", str(bad_pr2.exception))
+        gj.hive_decision_reply(conn, g_sh["id"], "rejected", ops_action="skip", expected_revision=g_sh["revision"])
+        gj.hive_task_update(conn, t_sh["id"], status="done")
+
+        # 4. Progress comment immediately after human reopen does NOT hide human reply from --since waits
+        g_cm = gj.hive_ops_gate_open(conn, "ops-r4", "Reopen + comment wait", "s", "echo 1", ops_timing="cleanup")
+        d_cm = gj.hive_decision_reply(conn, g_cm["id"], "discussing", ops_action="discuss", reply="Need tweak",
+                                      expected_revision=g_cm["revision"])
+        ts_before = d_cm["decided_at"]
+        r_cm = gj.hive_decision_reply(conn, g_cm["id"], "open", reply="Reopened instructions",
+                                      expected_revision=d_cm["revision"], expected_proposal_rev=d_cm["proposal_rev"])
+        gj.hive_decision_update(conn, g_cm["id"], comment="Agent checking progress", expected_revision=r_cm["revision"])
+        out_dw = io.StringIO()
+        with contextlib.redirect_stdout(out_dw):
+            gj.cmd_decision_wait(type("A", (), {
+                "decision_id": g_cm["id"], "since": ts_before, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("Reopened instructions", out_dw.getvalue())
+        out_sw = io.StringIO()
+        with contextlib.redirect_stdout(out_sw):
+            gj.cmd_swarm_wait(type("A", (), {
+                "swarm": "ops-r4", "since": ts_before, "since_rev": None, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("Reopened instructions", out_sw.getvalue())
+        cur_cm = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (g_cm["id"],)).fetchone())
+        gj.hive_decision_reply(conn, g_cm["id"], "rejected", ops_action="skip",
+                               expected_revision=cur_cm["revision"], expected_proposal_rev=cur_cm["proposal_rev"])
+
+        # 5. Reservation rollback does NOT blame advisory cleanup gate; resolving 1 of 2 blocking gates stays quiet
+        t_clean = gj.hive_task_create(conn, "ops-r4", "Cleanup rollback task", status="in_progress", harness="codex")
+        conn.execute("UPDATE hive_tasks SET launch_token = 'tok-clean' WHERE id = ?", (t_clean["id"],))
+        conn.commit()
+        g_cln = gj.hive_ops_gate_open(conn, "ops-r4", "Advisory cleanup", "Optional", "echo clean",
+                                      ops_timing="cleanup", task_id=t_clean["id"])
+        gj._rollback_reservation(conn, t_clean["id"], "tok-clean", None, "worktree prep failed")
+        t_cln_after = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_clean["id"],)).fetchone())
+        self.assertEqual(t_cln_after["status"], "blocked")
+        self.assertIsNone(t_cln_after["blocked_by_ops_gate_id"])
+        self.assertFalse(gj.hive_status_data(conn, swarm_ref="ops-r4")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+        gj.hive_decision_reply(conn, g_cln["id"], "rejected", ops_action="skip", expected_revision=g_cln["revision"])
+        gj.hive_task_update(conn, t_clean["id"], status="done")
+
+        # Mark t_pm done so only the multi-gate test controls report_gate
+        gj.hive_task_update(conn, t_pm["id"], status="done")
+        g_m1 = gj.hive_ops_gate_open(conn, "ops-r4", "Gate 1", "Hold 1", "echo 1", ops_timing="now")
+        g_m2 = gj.hive_ops_gate_open(conn, "ops-r4", "Gate 2", "Hold 2", "echo 2", ops_timing="now")
+        t_multi = gj.hive_task_create(conn, "ops-r4", "Multi-gate blocked", status="queued", harness="codex")
+        conn.execute("UPDATE hive_tasks SET status = 'in_progress', launch_token = 'tok-m', repo_root = ?, log_path = ? WHERE id = ?",
+                     (str(self.repo), str(self.tmp / "m.jsonl"), t_multi["id"]))
+        conn.commit()
+        gj.supervise_drone(t_multi["id"], token="tok-m")
+        m_row = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_multi["id"],)).fetchone())
+        self.assertEqual(m_row["blocked_by_ops_gate_id"], g_m1["id"])
+        # Skip gate 1 while gate 2 remains active -> report_gate MUST stay waiting_on_overmind!
+        gj.hive_decision_reply(conn, g_m1["id"], "rejected", ops_action="skip", expected_revision=g_m1["revision"])
+        s1 = gj.hive_status_data(conn, swarm_ref="ops-r4")["swarms"][0]["report_gate"]
+        self.assertTrue(s1["waiting_on_overmind"])
+        gj.hive_report_post(conn, "hourly", "overlord:ops-r4", "Still waiting on gate 2", swarm_ref="ops-r4",
+                            snapshot_at=s1["snapshot_at"], activity_rev=s1["activity_rev"])
+        self.assertTrue(gj.hive_status_data(conn, swarm_ref="ops-r4")["swarms"][0]["report_gate"]["skip_hourly"])
+        # Skip gate 2 -> now waiting_on_overmind flips False
+        gj.hive_decision_reply(conn, g_m2["id"], "rejected", ops_action="skip", expected_revision=g_m2["revision"])
+        self.assertFalse(gj.hive_status_data(conn, swarm_ref="ops-r4")["swarms"][0]["report_gate"]["waiting_on_overmind"])
+        gj.hive_task_update(conn, t_multi["id"], status="done")
+
+        # 6. supervise_drone restores SIGINT/SIGTERM handlers and closes child pipes with zero ResourceWarnings
+        wt_sig = self.tmp / "wt-sig-test"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "hive/sig-test", str(wt_sig), "HEAD"],
+                       check=True, capture_output=True)
+        fake_sig = self._write_fake_bin("fake_sig_cx", """
+import json
+print(json.dumps({"type": "thread.started", "thread_id": "cx-sig"}), flush=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}), flush=True)
+""")
+        prev_cx = os.environ.get("GJ_CODEX_BIN")
+        os.environ["GJ_CODEX_BIN"] = fake_sig
+        self.addCleanup(lambda: os.environ.pop("GJ_CODEX_BIN", None) if prev_cx is None else os.environ.__setitem__("GJ_CODEX_BIN", prev_cx))
+        t_sig = gj.hive_task_create(conn, "ops-r4", "Signal cleanup task", status="queued", harness="codex",
+                                    worktree=str(wt_sig), branch="hive/sig-test")
+        conn.execute("UPDATE hive_tasks SET status = 'in_progress', launch_token = 'tok-sig', repo_root = ?, log_path = ? WHERE id = ?",
+                     (str(self.repo), str(self.tmp / "sig.jsonl"), t_sig["id"]))
+        conn.commit()
+        orig_term = signal.getsignal(signal.SIGTERM)
+        orig_int = signal.getsignal(signal.SIGINT)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            gj.supervise_drone(t_sig["id"], token="tok-sig")
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_term)
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_int)
+        res_warns = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(res_warns, [], f"unexpected ResourceWarnings: {[str(w.message) for w in res_warns]}")
+
+        # 7. UI Node VM: substantive revision disables quick Authorize/Done until reviewed;
+        #    fenced YAML & indented heredoc indentation preserved (no .trim() corruption).
+        if shutil.which("node"):
+            ui_dir = Path(gj.__file__).resolve().parent / "ui"
+            script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const uiDir = process.argv[1];
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const sandbox = { window: {}, document: { activeElement: null, querySelectorAll: () => [] }, console, setTimeout, clearTimeout };
+sandbox.window.HiveUI = {};
+vm.createContext(sandbox);
+for (const f of ['hive_icons.js', 'hive_topology.js', 'hive_panels.js', 'hive_evolution.js']) {
+  vm.runInContext(fs.readFileSync(path.join(uiDir, f), 'utf8'), sandbox, { filename: f });
+}
+
+// 7a. Indentation preservation for list-indented YAML fence, indented first-line YAML, and shell heredoc
+const yamlListMd = "1. Apply:\n   ```yaml\n   apiVersion: v1\n   metadata:\n     name: svc\n   ```";
+const yamlSegs = sandbox.window.HiveUI.parseCommandSegments(yamlListMd);
+const yamlCode = yamlSegs.find(s => s.kind === 'code').code;
+if (yamlCode !== "apiVersion: v1\nmetadata:\n  name: svc") {
+  throw new Error('list-indented YAML corrupted: ' + JSON.stringify(yamlCode));
+}
+const indentedFirstMd = "```yaml\n  nested:\n    key: val\n```";
+const indCode = sandbox.window.HiveUI.parseCommandSegments(indentedFirstMd).find(s => s.kind === 'code').code;
+if (indCode !== "  nested:\n    key: val") {
+  throw new Error('indented first-line YAML corrupted: ' + JSON.stringify(indCode));
+}
+const heredocMd = "```bash\ncat <<'EOF'\n  line1\n    line2\nEOF\n```";
+const hdCode = sandbox.window.HiveUI.parseCommandSegments(heredocMd).find(s => s.kind === 'code').code;
+if (hdCode !== "cat <<'EOF'\n  line1\n    line2\nEOF") {
+  throw new Error('heredoc corrupted: ' + JSON.stringify(hdCode));
+}
+// Also verify standalone fallback parser in hive_evolution.js (without HiveUI.parseCommandSegments)
+const evoOnly = { window: { HiveUI: {} }, document: { activeElement: null, querySelectorAll: () => [] }, console, setTimeout, clearTimeout };
+vm.createContext(evoOnly);
+vm.runInContext(fs.readFileSync(path.join(uiDir, 'hive_evolution.js'), 'utf8'), evoOnly, { filename: 'hive_evolution.js' });
+const evoDrawerEls = { '.z-evo-head': { innerHTML: '' }, '.z-evo-notice': { innerHTML: '' }, '.z-evo-body': { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] }, '.z-evo-foot-wrap': { innerHTML: '', querySelector: () => null } };
+evoOnly.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+evoOnly.fetch = () => new Promise(() => {});
+evoOnly.window.HiveUI.evolution.open(91, {
+  $: id => id === 'drawer' ? { querySelector: sel => evoDrawerEls[sel] || null, addEventListener: () => {} } : null,
+  esc, ago: () => 'now', openDrawerHtml: () => {}, isDecisionPending: () => false,
+  getHiveData: () => ({ open_ops_gates: [{ id: 91, kind: 'ops', title: 'YAML', summary: 's', ops_timing: 'now', gate_scope: 'swarm', ops_state: 'pending', status: 'open', revision: 1, proposal_rev: 1, created_at: 1000, commands_md: indentedFirstMd, comments: [], lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] } }] }),
+});
+if (!evoDrawerEls['.z-evo-body'].innerHTML.includes('data-v="  nested:\n    key: val"')) {
+  throw new Error('hive_evolution fallback parser corrupted indentation: ' + evoDrawerEls['.z-evo-body'].innerHTML);
+}
+
+// 7b. Quick Authorize/Done disabled after substantive revision (proposal_rev > 1) until reviewed
+const fakeEl = { innerHTML: '', scrollTop: 0, contains: () => false, querySelectorAll: () => [] };
+const host = { $: () => fakeEl, esc, ago: () => 'now', clip: s => s, prChip: () => '', getRepFilter: () => 'all', isDecisionPending: () => false };
+const longCmd1 = "```bash\necho 1\necho 2\necho 3\necho 4\necho 5\necho SAFE\n```";
+const longCmd2 = "```bash\necho 1\necho 2\necho 3\necho 4\necho 5\nrm -rf /danger\n```";
+const baseGate = {
+  id: 92, kind: 'ops', title: 'Long runbook', summary: 'Run steps.',
+  ops_timing: 'now', gate_scope: 'swarm', ops_state: 'pending', status: 'open',
+  revision: 1, proposal_rev: 1, created_at: 1000, commands_md: longCmd1,
+  swarm_name: 'ops-r4', comments: [], lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] },
+};
+const mkData = g => ({ swarms: [], open_ops_gates: [g], recent_ops_gates: [], open_decisions: [], recent_decisions: [], open_signals: [], reports: [], ci_failures: [], summary: {} });
+sandbox.window.HiveUI.panels.renderHive(mkData(baseGate), '', host);
+if (!fakeEl.innerHTML.includes('data-dec-act="approved" data-ops-action="authorize"')) {
+  throw new Error('rev 1 card should enable quick Authorize');
+}
+// Background refresh arrives with proposal_rev=2 (change on line 6 beyond 4-line preview)
+const rev2Gate = Object.assign({}, baseGate, { revision: 2, proposal_rev: 2, commands_md: longCmd2 });
+sandbox.window.HiveUI.panels.renderHive(mkData(rev2Gate), '', host);
+if (fakeEl.innerHTML.includes('data-dec-act="approved"')) {
+  throw new Error('rev 2 unreviewed card MUST NOT emit clickable quick Authorize/Done: ' + fakeEl.innerHTML);
+}
+if (!fakeEl.innerHTML.includes('data-ops-rev-locked="1"') || !fakeEl.innerHTML.includes('REVISED · REV 2')) {
+  throw new Error('rev 2 unreviewed card missing locked buttons or REVISED badge');
+}
+// After user inspects rev 2 in drawer, markOpsReviewed(92, 2) unlocks rev 2; rev 3 locks again
+sandbox.window.HiveUI.panels.markOpsReviewed(92, 2);
+sandbox.window.HiveUI.panels.renderHive(mkData(rev2Gate), '', host);
+if (!fakeEl.innerHTML.includes('data-dec-act="approved" data-ops-action="authorize"')) {
+  throw new Error('rev 2 reviewed card should re-enable quick Authorize');
+}
+const rev3Gate = Object.assign({}, baseGate, { revision: 3, proposal_rev: 3, commands_md: longCmd2 + "\necho 7" });
+sandbox.window.HiveUI.panels.renderHive(mkData(rev3Gate), '', host);
+if (fakeEl.innerHTML.includes('data-dec-act="approved"')) {
+  throw new Error('rev 3 unreviewed card MUST lock quick Authorize/Done again');
+}
+console.log('ROUND4_UI_OK');
+"""
+            r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertIn("ROUND4_UI_OK", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

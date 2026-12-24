@@ -452,6 +452,25 @@
   };
   const OPS_STATE_CHIP = {pending: 'bad', authorized: 'ok', completed: 'ok', skipped: 'merged'};
 
+  const reviewedOpsRev = Object.create(null);
+
+  function markOpsReviewed(id, propRev) {
+    const rev = Number(propRev || 0);
+    if (id != null && rev > 0) reviewedOpsRev[String(id)] = rev;
+  }
+
+  function stripFenceIndent(line, indent) {
+    if (!indent) return line;
+    let i = 0;
+    while (i < indent.length && i < line.length && line[i] === indent[i]) i++;
+    return line.slice(i);
+  }
+
+  function finalizeCodeLines(lines, indent) {
+    const out = lines.map(l => stripFenceIndent(l, indent)).join('\n').replace(/^\n+|\n+$/g, '');
+    return /\S/.test(out) ? out : '';
+  }
+
   function parseCommandSegments(md) {
     const raw = String(md || '').replace(/\r\n?/g, '\n');
     const lines = raw.split('\n');
@@ -466,9 +485,9 @@
     };
     for (const line of lines) {
       if (fence) {
-        const closeM = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        const closeM = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
         if (closeM && closeM[1][0] === fence.ch && closeM[1].length >= fence.len) {
-          const code = fence.lines.join('\n').trim();
+          const code = finalizeCodeLines(fence.lines, fence.indent);
           if (code) segs.push({kind: 'code', lang: fence.lang, code});
           fence = null;
         } else {
@@ -476,24 +495,24 @@
         }
         continue;
       }
-      const openM = line.match(/^\s*(`{3,})([^`]*)$/) || line.match(/^\s*(~{3,})(.*)$/);
+      const openM = line.match(/^([ \t]*)(`{3,})([^`]*)$/) || line.match(/^([ \t]*)(~{3,})(.*)$/);
       if (openM) {
         sawFence = true;
         flushProse();
-        const info = (openM[2] || '').trim();
+        const info = (openM[3] || '').trim();
         const lang = info ? info.split(/\s+/)[0] : '';
-        fence = {ch: openM[1][0], len: openM[1].length, lang, lines: []};
+        fence = {indent: openM[1] || '', ch: openM[2][0], len: openM[2].length, lang, lines: []};
       } else {
         prose.push(line);
       }
     }
     if (fence) {
-      const code = fence.lines.join('\n').trim();
+      const code = finalizeCodeLines(fence.lines, fence.indent);
       if (code) segs.push({kind: 'code', lang: fence.lang, code});
     }
     flushProse();
-    if (!sawFence && raw.trim()) {
-      return [{kind: 'code', lang: '', code: raw.trim()}];
+    if (!sawFence && /\S/.test(raw)) {
+      return [{kind: 'code', lang: '', code: raw.replace(/^\n+|\n+$/g, '')}];
     }
     return segs;
   }
@@ -505,8 +524,8 @@
   HiveUI.parseCommandSegments = parseCommandSegments;
 
   function commandPreviewLines(code, maxLines = 4) {
-    const clean = String(code || '').trim();
-    if (!clean) return '';
+    const clean = String(code || '').replace(/^\n+|\n+$/g, '');
+    if (!/\S/.test(clean)) return '';
     const lines = clean.split('\n');
     const shown = lines.slice(0, maxLines).join('\n');
     return lines.length > maxLines ? `${shown}\n… (+${lines.length - maxLines} more lines)` : shown;
@@ -542,14 +561,19 @@
     const cmdPreview = firstBlock ? commandPreviewLines(firstBlock.code, 4) : '';
     const propRev = Number(g.proposal_rev || 1);
     const decRev = Number(g.revision || 1);
+    const needsReview = !isAuth && propRev > 1 && reviewedOpsRev[String(g.id)] !== propRev;
+    const revLockTip = `Runbook revised (rev ${propRev}) — click Inspect Runbook to review before acting`;
     const acts = isAuth
       ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
          <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Revoke &amp; Discuss</button>
          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`
-      : `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
-         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
-         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+      : `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} ${needsReview ? 'Inspect Updated Runbook' : 'Inspect Runbook'}</button>
+         ${needsReview
+           ? `<button class="btn sm z-cmd-btn ok" data-ops-rev-locked="1" data-ops-action="authorize" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
+              <button class="btn sm z-cmd-btn ok" data-ops-rev-locked="1" data-ops-action="complete" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`
+           : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
+              <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`}
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Discuss</button>
          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`;
     return `<div class="dec z-dec-triage z-ops-card${isAuth ? ' authorized' : ' pending'}" data-dec-id="${esc(g.id)}">
@@ -558,11 +582,13 @@
         <span class="chip ${g.ops_timing === 'cleanup' ? 'warn' : 'bad'}">${esc(timingLbl)}</span>
         ${opsScopeBadge(g, esc)}
         ${opsStateBadge(g, esc)}
+        ${needsReview ? `<span class="chip warn">REVISED · REV ${esc(propRev)}</span>` : ''}
         <span class="age">${ago(g.created_at)}</span>
       </div>
       ${decisionProvenanceHtml(g, host)}
       ${summary ? `<div class="z-evo-triage-sum md">${renderMarkdown(summary)}</div>` : ''}
       ${isAuth ? '<div class="z-ops-auth-note">Authorized for Overlord execution. Gate remains blocking until Overlord runs verification and calls <code>ops_gate_complete</code> (or you mark it Done).</div>' : ''}
+      ${needsReview ? `<div class="z-ops-rev-note">Runbook revised (rev ${esc(propRev)}). Click <b>Inspect Updated Runbook</b> to review the full commands before authorizing or marking Done.</div>` : ''}
       ${cmdPreview ? `<div class="z-ops-cmd-box">
         <pre><code>${esc(cmdPreview)}</code></pre>
         <button class="btn sm z-cmd-btn z-ops-copy-btn" data-hive-act="copy" data-v="${esc(cmdRaw)}" title="Copy ${extraBlocks ? 'first command block' : 'commands'}">${icons.glyph('copy')} Copy${extraBlocks ? ' #1' : ''}</button>
@@ -892,6 +918,7 @@
     );
     Object.keys(decDrafts).forEach(id => { if (!keep(id)) clearDraft(id); });
     Object.keys(decView).forEach(id => { if (!keep(id)) delete decView[id]; });
+    Object.keys(reviewedOpsRev).forEach(id => { if (!keep(id)) delete reviewedOpsRev[id]; });
     if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
       document.querySelectorAll('[data-dec-input]').forEach(el => {
         if (!keep(String(el.dataset.decInput))) el.value = '';
@@ -962,5 +989,5 @@
     });
   }
 
-  HiveUI.panels = { renderHive, renderMarkdown, clearDraft, pruneDrafts, handleClick };
+  HiveUI.panels = { renderHive, renderMarkdown, clearDraft, pruneDrafts, handleClick, markOpsReviewed };
 })();

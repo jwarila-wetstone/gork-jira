@@ -187,6 +187,18 @@
     return d.status === 'open' || d.status === 'discussing';
   }
 
+  function stripFenceIndent(line, indent) {
+    if (!indent) return line;
+    let i = 0;
+    while (i < indent.length && i < line.length && line[i] === indent[i]) i++;
+    return line.slice(i);
+  }
+
+  function finalizeCodeLines(lines, indent) {
+    const out = lines.map(l => stripFenceIndent(l, indent)).join('\n').replace(/^\n+|\n+$/g, '');
+    return /\S/.test(out) ? out : '';
+  }
+
   function parseCommandSegments(md) {
     if (typeof HiveUI.parseCommandSegments === 'function') {
       return HiveUI.parseCommandSegments(md);
@@ -204,9 +216,9 @@
     };
     for (const line of lines) {
       if (fence) {
-        const closeM = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        const closeM = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
         if (closeM && closeM[1][0] === fence.ch && closeM[1].length >= fence.len) {
-          const code = fence.lines.join('\n').trim();
+          const code = finalizeCodeLines(fence.lines, fence.indent);
           if (code) segs.push({ kind: 'code', lang: fence.lang, code });
           fence = null;
         } else {
@@ -214,24 +226,24 @@
         }
         continue;
       }
-      const openM = line.match(/^\s*(`{3,})([^`]*)$/) || line.match(/^\s*(~{3,})(.*)$/);
+      const openM = line.match(/^([ \t]*)(`{3,})([^`]*)$/) || line.match(/^([ \t]*)(~{3,})(.*)$/);
       if (openM) {
         sawFence = true;
         flushProse();
-        const info = (openM[2] || '').trim();
+        const info = (openM[3] || '').trim();
         const lang = info ? info.split(/\s+/)[0] : '';
-        fence = { ch: openM[1][0], len: openM[1].length, lang, lines: [] };
+        fence = { indent: openM[1] || '', ch: openM[2][0], len: openM[2].length, lang, lines: [] };
       } else {
         prose.push(line);
       }
     }
     if (fence) {
-      const code = fence.lines.join('\n').trim();
+      const code = finalizeCodeLines(fence.lines, fence.indent);
       if (code) segs.push({ kind: 'code', lang: fence.lang, code });
     }
     flushProse();
-    if (!sawFence && raw.trim()) {
-      return [{ kind: 'code', lang: '', code: raw.trim() }];
+    if (!sawFence && /\S/.test(raw)) {
+      return [{ kind: 'code', lang: '', code: raw.replace(/^\n+|\n+$/g, '') }];
     }
     return segs;
   }
@@ -1030,7 +1042,10 @@
       const selOutdated = Boolean(curSel && curSel.proposalRev != null && nextProp > Number(curSel.proposalRev));
       if (resolved || selOutdated) delete selectedOpts[session.id];
       if ((revised && (!curSel || selOutdated)) || (!resolved && selOutdated)) {
-        noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
+        const defMsg = incoming.kind === 'ops'
+          ? `Runbook revised (rev ${nextProp}) — re-review commands before authorizing or marking Done.`
+          : `Proposal revised (rev ${nextProp}) — re-review options before approving.`;
+        noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || defMsg)}</div>`;
       } else if (conflictMsg) {
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
       }
@@ -1061,6 +1076,13 @@
         if (active !== session) return;
         if (!isNewerOrEqual(fresh, session.dec)) return;
         applyDecision(fresh, true);
+        if (fresh && fresh.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
+          HiveUI.panels.markOpsReviewed(fresh.id, fresh.proposal_rev);
+          const hd = typeof host.getHiveData === 'function' ? host.getHiveData() : null;
+          if (hd && typeof HiveUI.panels.renderHive === 'function') {
+            HiveUI.panels.renderHive(hd, typeof host.getQuery === 'function' ? host.getQuery() : '', host);
+          }
+        }
       }).catch(e => {
         if (e && e.name === 'AbortError') return;
         if (active === session) noticeEl.innerHTML = `<div class="txt why">${esc(e.message || 'Failed to load decision')}</div>`;
