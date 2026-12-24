@@ -6199,9 +6199,22 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             )
             conn.commit()
             gj._db_initialized.clear()
-            with self.assertRaises(RuntimeError) as rctx:
-                gj.db().close()
-            self.assertIn("migration conflict", str(rctx.exception))
+            closed_on_err = [0]
+            real_connect = sqlite3.connect
+
+            class _TrackCloseConn(sqlite3.Connection):
+                def close(self):
+                    closed_on_err[0] += 1
+                    return super().close()
+
+            sqlite3.connect = lambda *a, **kw: real_connect(*a, factory=_TrackCloseConn, **kw)
+            try:
+                with self.assertRaises(RuntimeError) as rctx:
+                    gj.db()
+                self.assertIn("migration conflict", str(rctx.exception))
+            finally:
+                sqlite3.connect = real_connect
+            self.assertEqual(closed_on_err[0], 1)
             still_custom = conn.execute(
                 "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_prs_ins_gen'"
             ).fetchone()
@@ -6209,6 +6222,26 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             self.assertEqual(still_custom["tbl_name"], "custom_user_t")
             conn.execute("DROP TRIGGER trg_prs_ins_gen")
             conn.execute("DROP TABLE custom_user_t")
+            conn.commit()
+
+            # Unicode lookalike table name (Kelvin sign U+212A) must NOT match ASCII hive_tasks
+            kelvin_tbl = "hive_tas\u212as"
+            conn.execute("DROP TRIGGER trg_hive_tasks_upd_seq")
+            conn.execute('CREATE TABLE "%s"(id INTEGER)' % kelvin_tbl)
+            conn.execute(
+                'CREATE TRIGGER trg_hive_tasks_upd_seq AFTER INSERT ON "%s" BEGIN SELECT 1; END' % kelvin_tbl
+            )
+            conn.commit()
+            with self.assertRaises(RuntimeError) as kctx:
+                gj.ensure_hive_schema(conn)
+            self.assertIn("migration conflict", str(kctx.exception))
+            still_kelvin = conn.execute(
+                "SELECT tbl_name FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_hive_tasks_upd_seq'"
+            ).fetchone()
+            self.assertIsNotNone(still_kelvin)
+            self.assertEqual(still_kelvin["tbl_name"], kelvin_tbl)
+            conn.execute("DROP TRIGGER trg_hive_tasks_upd_seq")
+            conn.execute('DROP TABLE "%s"' % kelvin_tbl)
             conn.commit()
             gj._db_initialized.clear()
             gj.db().close()

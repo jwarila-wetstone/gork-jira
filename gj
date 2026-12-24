@@ -177,13 +177,20 @@ CORE_TRIGGER_NAMES = tuple(name for name, _, _ in CORE_TRIGGERS)
 CORE_TRIGGER_STMTS = tuple(sql for _, _, sql in CORE_TRIGGERS)
 
 
+_ASCII_LOWER_TRANS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _ascii_lower(s):
+    return (s or "").translate(_ASCII_LOWER_TRANS)
+
+
 def _outdated_triggers(conn, wanted_triggers):
     if not wanted_triggers:
         return []
-    names_l = [name.lower() for name, _, _ in wanted_triggers]
+    names_l = [_ascii_lower(name) for name, _, _ in wanted_triggers]
     ph = ",".join("?" * len(names_l))
     existing = {
-        r[0].lower(): (r[0], r[1] or "", " ".join((r[2] or "").split()))
+        _ascii_lower(r[0]): (r[0], r[1] or "", " ".join((r[2] or "").split()))
         for r in conn.execute(
             "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND LOWER(name) IN (%s)" % ph,
             names_l,
@@ -191,15 +198,15 @@ def _outdated_triggers(conn, wanted_triggers):
     }
     out = []
     for name, tbl, sql in wanted_triggers:
-        cur = existing.get(name.lower())
-        if cur is None or cur[1].lower() != tbl.lower() or cur[2] != " ".join(sql.split()):
+        cur = existing.get(_ascii_lower(name))
+        if cur is None or _ascii_lower(cur[1]) != _ascii_lower(tbl) or cur[2] != " ".join(sql.split()):
             out.append((name, tbl, sql, cur))
     return out
 
 
 def _sync_triggers(conn, wanted_triggers):
     for name, tbl, sql, cur in _outdated_triggers(conn, wanted_triggers):
-        if cur is not None and cur[1].lower() != tbl.lower():
+        if cur is not None and _ascii_lower(cur[1]) != _ascii_lower(tbl):
             raise RuntimeError(
                 "gj migration conflict: trigger %r already exists on table %r (expected %r); "
                 "rename or drop the custom trigger before upgrading" % (cur[0], cur[1], tbl)
@@ -212,58 +219,62 @@ def _sync_triggers(conn, wanted_triggers):
 def db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 10000")
-    conn.execute("PRAGMA foreign_keys = ON")
-    key = (str(DB_PATH), DB_PATH.stat().st_ino)
-    if key not in _db_initialized:
-        with _db_init_lock:
-            if key not in _db_initialized:
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.executescript(SCHEMA)
-                pr_migrations = (
-                    ("auto_merge", "TEXT NOT NULL DEFAULT ''"),
-                    ("closed_at", "REAL NOT NULL DEFAULT 0"),
-                    ("review_gate_action_required", "INTEGER NOT NULL DEFAULT 0"),
-                    ("sync_ver", "INTEGER NOT NULL DEFAULT 0"),
-                    ("row_gen", "TEXT NOT NULL DEFAULT ''"),
-                )
-                eff_migrations = (
-                    ("stage", "TEXT NOT NULL DEFAULT ''"),
-                    ("stage_at", "REAL NOT NULL DEFAULT 0"),
-                )
-                def _missing_core_cols():
-                    missing = []
-                    pcols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
-                    for c, decl in pr_migrations:
-                        if c not in pcols:
-                            missing.append(("prs", c, decl))
-                    ecols = {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
-                    for c, decl in eff_migrations:
-                        if c not in ecols:
-                            missing.append(("efforts", c, decl))
-                    return missing
-                need_pr_stage_fix = bool(
-                    "stage" in {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
-                    and conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone()
-                )
-                need_row_gen_backfill = bool(
-                    "row_gen" in {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
-                    and conn.execute("SELECT 1 FROM prs WHERE COALESCE(row_gen, '') = '' LIMIT 1").fetchone()
-                )
-                if _missing_core_cols() or _outdated_triggers(conn, CORE_TRIGGERS) or need_pr_stage_fix or need_row_gen_backfill:
-                    with _ImmediateTx(conn):
-                        for tbl, c, decl in _missing_core_cols():
-                            conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
-                        if conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone():
-                            conn.execute("UPDATE efforts SET stage = 'ci' WHERE stage = 'pr'")   # pr became ci
-                        conn.execute(
-                            "UPDATE prs SET row_gen = lower(hex(randomblob(16))) WHERE COALESCE(row_gen, '') = ''"
-                        )
-                        _sync_triggers(conn, CORE_TRIGGERS)
-                if hive_tables_exist(conn):
-                    ensure_hive_schema(conn)
-                _db_initialized.add(key)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        key = (str(DB_PATH), DB_PATH.stat().st_ino)
+        if key not in _db_initialized:
+            with _db_init_lock:
+                if key not in _db_initialized:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.executescript(SCHEMA)
+                    pr_migrations = (
+                        ("auto_merge", "TEXT NOT NULL DEFAULT ''"),
+                        ("closed_at", "REAL NOT NULL DEFAULT 0"),
+                        ("review_gate_action_required", "INTEGER NOT NULL DEFAULT 0"),
+                        ("sync_ver", "INTEGER NOT NULL DEFAULT 0"),
+                        ("row_gen", "TEXT NOT NULL DEFAULT ''"),
+                    )
+                    eff_migrations = (
+                        ("stage", "TEXT NOT NULL DEFAULT ''"),
+                        ("stage_at", "REAL NOT NULL DEFAULT 0"),
+                    )
+                    def _missing_core_cols():
+                        missing = []
+                        pcols = {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
+                        for c, decl in pr_migrations:
+                            if c not in pcols:
+                                missing.append(("prs", c, decl))
+                        ecols = {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
+                        for c, decl in eff_migrations:
+                            if c not in ecols:
+                                missing.append(("efforts", c, decl))
+                        return missing
+                    need_pr_stage_fix = bool(
+                        "stage" in {r[1] for r in conn.execute("PRAGMA table_info(efforts)")}
+                        and conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone()
+                    )
+                    need_row_gen_backfill = bool(
+                        "row_gen" in {r[1] for r in conn.execute("PRAGMA table_info(prs)")}
+                        and conn.execute("SELECT 1 FROM prs WHERE COALESCE(row_gen, '') = '' LIMIT 1").fetchone()
+                    )
+                    if _missing_core_cols() or _outdated_triggers(conn, CORE_TRIGGERS) or need_pr_stage_fix or need_row_gen_backfill:
+                        with _ImmediateTx(conn):
+                            for tbl, c, decl in _missing_core_cols():
+                                conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
+                            if conn.execute("SELECT 1 FROM efforts WHERE stage = 'pr' LIMIT 1").fetchone():
+                                conn.execute("UPDATE efforts SET stage = 'ci' WHERE stage = 'pr'")   # pr became ci
+                            conn.execute(
+                                "UPDATE prs SET row_gen = lower(hex(randomblob(16))) WHERE COALESCE(row_gen, '') = ''"
+                            )
+                            _sync_triggers(conn, CORE_TRIGGERS)
+                    if hive_tables_exist(conn):
+                        ensure_hive_schema(conn)
+                    _db_initialized.add(key)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
