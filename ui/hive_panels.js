@@ -219,15 +219,56 @@
   }
 
   // ---- Shared bits
+  // Older icon bundles only expose SVGs. Keep the same art when the URL helpers are absent.
+  const CASTE_URLS = {
+    __proto__: null,
+    claude: '/static/hive/sc2_drone.png',
+    codex: '/static/hive/sc2_hydralisk.png',
+    gemini: '/static/hive/sc2_zergling.png',
+    unknown: '/static/hive/sc2_cocoon.gif',
+    crest: '/static/hive/sc2_zerg_crest.png',
+    pool: '/static/hive/sc2_pool.png',
+    creep: '/static/hive/sc2_creep.gif',
+    evo: '/static/hive/sc2_evo.png',
+    overseer: '/static/hive/sc2_overseer.png',
+    overlord: '/static/hive/sc2_overlord.png',
+    queen: '/static/hive/sc2_queen.png',
+    defiler: '/static/hive/sc2_viper.png',
+  };
+
+  function image(src, size = 14) {
+    return `<img class="z-ico z-sc2-ico" src="${escHtml(src)}" width="${size}" height="${size}" alt="" aria-hidden="true" decoding="async">`;
+  }
+
   function iconKit() {
     const ic = HiveUI.icons || {};
+    function get(method, ...args) {
+      try { return ic[method]?.(...args) || ''; } catch { return ''; }
+    }
     return {
-      caste(kind, opts) {
-        try { return typeof ic.caste === 'function' ? ic.caste(kind, opts) : ''; } catch (e) { return ''; }
+      caste(kind, size) {
+        const key = CASTE_URLS[kind] ? kind : 'unknown';
+        return image(get('casteUrl', key) || CASTE_URLS[key], size);
+      },
+      overlord(state) {
+        const cls = `sm ${state}`;
+        let reduced = false;
+        try { reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches); } catch { reduced = false; }
+        if (reduced) {
+          const src = get('casteUrl', 'overlord') || CASTE_URLS.overlord;
+          return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${escHtml(src)}" width="54" height="54" alt=""></span>`;
+        }
+        const portrait = get('portrait', 'overlord', {size: 54, class: cls, title: ''});
+        if (portrait) return portrait;
+        const src = get('portraitUrl', 'overlord') || '/static/hive/sc2_portrait_overlord.gif';
+        return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${escHtml(src)}" width="54" height="54" alt="">
+          <span class="z-portrait-scanline" aria-hidden="true"></span></span>`;
+      },
+      glyph(name) {
+        return get('glyph', name, {size: 14, title: ''});
       },
       label(kind) {
-        try { if (typeof ic.label === 'function') return String(ic.label(kind)); } catch (e) { /* fall through */ }
-        return kind ? String(kind) : 'Larva';
+        return get('label', kind) || kind || 'Larva';
       },
     };
   }
@@ -270,33 +311,43 @@
 
   function droneCard(t, host, icons) {
     const {esc, ago, prChip} = host;
+    const id = esc(t.id);
+    const inspect = `data-hive-act="inspect" data-id="${id}" role="button" tabindex="0" title="Inspect Drone #${id}"`;
     const lv = t.live || {};
     const working = lv.state === 'working';
     const stalled = lv.state === 'stalled';
+    const state = t.status === 'blocked' ? 'blocked' : stalled ? 'stalled' : working ? 'working' : t.status;
     const cls = ['drone', t.status, working ? 'working' : '', stalled ? 'stalled' : '', lv.pid_alive ? 'live' : '']
       .filter(Boolean).map(esc).join(' ');
-    const doing = working ? (lv.doing || 'Working…') : (t.blocker || t.result_summary || (lv.pid_alive ? lv.doing : '') || '');
-    const pulse = working || lv.pid_alive
+    const doing = state === 'working' ? (lv.doing || 'Working…') : (t.blocker || t.result_summary || ((working || lv.pid_alive) ? lv.doing : '') || '');
+    const pulse = !stalled && (working || lv.pid_alive)
       ? `<i class="pulse z-live-pulse" style="margin-top:0" title="${working ? 'Working' : 'Process alive'}"></i>` : '';
-    return `<div class="${cls}" data-task-id="${esc(t.id)}">
-      <div class="drow">
-        ${icons.caste(t.harness, {size: 16})}
-        <span class="chip z-caste-label">${esc(icons.label(t.harness))}</span>
-        ${t.model ? `<span class="chip z-model">${esc(t.model)}</span>` : ''}
-        <span class="dtitle" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" title="Inspect Drone #${esc(t.id)}">#${esc(t.id)} ${esc(t.title)}</span>
-        ${pulse}${stalled ? '<span class="chip warn">stalled</span>' : ''}
-        ${t.assignee ? `<span class="chip">${esc(t.assignee)}</span>` : ''}
-        <span class="chip ${STATUS_CHIP[t.status] || ''}">${esc(t.status)}</span>
-        <span class="age">${ago(t.updated_at)}</span>
-      </div>
-      ${doing ? `<div class="dsub"><span>${esc(doing)}</span></div>` : ''}
-      <div class="dacts">
-        ${t.branch ? `<span class="where">${esc(t.branch)}</span>` : ''}
-        ${(t.prs || []).map(prChip).join('')}
-        <button class="btn sm" data-hive-act="inspect" data-id="${esc(t.id)}">Inspect</button>
-        ${t.resume ? `<button class="btn sm" data-hive-act="copy" data-v="${esc(t.resume)}">Copy resume</button>` : ''}
-        ${t.status === 'proposed' ? `<button class="btn sm ok" data-hive-act="promote" data-id="${esc(t.id)}">Queue</button>` : ''}
-        ${lv.pid_alive ? `<button class="btn sm bad" data-hive-act="kill" data-id="${esc(t.id)}">Kill</button>` : ''}
+    return `<div class="${cls}" data-task-id="${id}">
+      <div class="z-drone-layout" style="display:flex;align-items:flex-start;gap:10px">
+        <span class="z-unit-tile ${esc(state)}" ${inspect} aria-label="Inspect Drone #${id}">
+          ${icons.caste(t.harness, 34)}
+          <span class="z-hp-bar"><span class="z-hp-fill"></span></span>
+        </span>
+        <div class="z-drone-main" style="flex:1;min-width:0;overflow-wrap:anywhere">
+          <div class="drow">
+            <span class="dtitle" ${inspect} style="min-width:min(100%,30ch)">#${id} ${esc(t.title)}</span>
+            <span class="chip z-caste-label">${esc(icons.label(t.harness))}</span>
+            ${t.model ? `<span class="chip z-model">${esc(t.model)}</span>` : ''}
+            ${t.assignee ? `<span class="chip">${esc(t.assignee)}</span>` : ''}
+            <span class="chip ${STATUS_CHIP[t.status] || ''}">${esc(t.status)}</span>
+            ${pulse}${stalled ? '<span class="chip warn">stalled</span>' : ''}
+            <span class="age">${ago(t.updated_at)}</span>
+          </div>
+          ${doing ? `<div class="dsub"><span>${esc(doing)}</span></div>` : ''}
+          <div class="dacts">
+            ${t.branch ? `<span class="chip where" title="${esc(t.branch)}">${esc(t.branch)}</span>` : ''}
+            ${(t.prs || []).map(prChip).join('')}
+            <button class="btn sm z-cmd-btn" data-hive-act="inspect" data-id="${id}">${icons.caste('overseer')} Inspect</button>
+            ${t.resume ? `<button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(t.resume)}">${icons.glyph('copy')} Copy resume</button>` : ''}
+            ${t.status === 'proposed' ? `<button class="btn sm z-cmd-btn ok" data-hive-act="promote" data-id="${id}">${image('/static/hive/sc2_boost.png')} Queue</button>` : ''}
+            ${lv.pid_alive ? `<button class="btn sm z-cmd-btn bad" data-hive-act="kill" data-id="${id}">${image('/static/hive/sc2_explode.png')} Kill</button>` : ''}
+          </div>
+        </div>
       </div>
     </div>`;
   }
@@ -306,11 +357,12 @@
   function signalHtml(sig, host, icons) {
     const {esc, ago} = host;
     const sev = SIG_SEVERITY[sig.kind] || 'low';
+    const icon = sev === 'high' ? image('/static/hive/sc2_neural.png') : icons.caste('creep');
     return `<div class="sig ${esc(sig.kind)} z-sev-${sev}">
-      <div class="drow">${icons.caste('creep', {size: 14})}<b>[${esc(sig.kind)}]</b><span>${esc(sig.from_agent)} → ${esc(sig.to_agent)}</span>
+      <div class="drow">${icon}<b>[${esc(sig.kind)}]</b><span>${esc(sig.from_agent)} → ${esc(sig.to_agent)}</span>
         ${sig.task_id ? `<span class="chip" data-hive-act="inspect" data-id="${esc(sig.task_id)}" role="button" tabindex="0" title="Inspect Drone #${esc(sig.task_id)}">#${esc(sig.task_id)}</span>` : ''}
         <span class="age">${ago(sig.created_at)}</span>
-        <button class="btn sm" style="margin-left:auto" data-hive-act="resolve" data-id="${esc(sig.id)}">Resolve</button></div>
+        <button class="btn sm z-cmd-btn" style="margin-left:auto" data-hive-act="resolve" data-id="${esc(sig.id)}">${icons.glyph('check')} Resolve</button></div>
       <div class="md z-sig-body" style="margin-top:3px">${renderMarkdown(sig.body)}</div>
     </div>`;
   }
@@ -318,6 +370,7 @@
   function swarmHtml(s, q, host, icons, topo) {
     const {esc} = host;
     const ol = s.overlord_live || {};
+    const olState = ['working', 'stalled'].includes(ol.state) ? ol.state : ol.seen ? 'idle' : 'offline';
     const allTasks = s.tasks || [];
     const allSigs = s.open_signals || [];
     const swarmHit = !q || has([s.name, s.goal, s.status, s.repo_root, ol.doing], q);
@@ -339,7 +392,7 @@
         const key = `swarm:${sid}:${g.key}`;
         const open = isOpen(key, q ? true : g.open);
         const items = buckets[g.key];
-        const body = items.length ? items.map(t => droneCard(t, host, icons)).join('')
+        const body = !open ? '' : items.length ? items.map(t => droneCard(t, host, icons)).join('')
           : `<div class="hint">${q ? 'No matches' : esc(g.empty || 'None')}</div>`;
         return `<div class="z-group z-group-${g.key}${open ? '' : ' collapsed'}">
           ${toggleHead(key, open, `<span class="z-group-label">${esc(g.label)}</span><span class="z-group-count">${items.length}</span>`, 'z-group-head')}
@@ -348,18 +401,26 @@
       }).join('');
 
     return `<section class="panel z-swarm" data-swarm-id="${esc(sid)}">
-      <div class="swarm-head">
-        ${icons.caste('overlord', {size: 16})}
-        <span class="swarm-name">${esc(s.name)}</span>
-        ${safeRender(topo.renderSupplyStrip, s)}
-        ${s.overlord_resume ? `<button class="btn sm" style="margin-left:auto" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">Overlord link</button>` : ''}
+      <div class="z-swarm-console" style="display:flex;align-items:center;gap:10px">
+        ${icons.overlord(olState)}
+        <div class="z-swarm-console-body" style="flex:1;min-width:0;overflow-wrap:anywhere">
+          <div class="swarm-head">
+            ${icons.caste('crest', 20)}
+            <span class="swarm-name">${esc(s.name)}</span>
+            ${safeRender(topo.renderSupplyStrip, s)}
+            ${s.overlord_resume ? `<button class="btn sm z-cmd-btn" style="margin-left:auto" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">${icons.glyph('copy')} Overlord link</button>` : ''}
+          </div>
+          ${s.goal ? `<div class="goal" style="margin:3px 0">${esc(s.goal)}</div>` : ''}
+          ${ol.doing ? `<div class="dsub">${olState === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>Overlord: ${esc(ol.doing)}</span></div>` : ''}
+        </div>
       </div>
-      ${s.goal ? `<div class="goal">${esc(s.goal)}</div>` : ''}
-      ${ol.doing ? `<div class="dsub" style="margin-bottom:6px">${ol.state === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>Overlord: ${esc(ol.doing)}</span></div>` : ''}
       ${safeRender(topo.renderSwarmMap, s)}
-      ${sigs.length ? `<div class="z-signals"><div class="phead"><h3>Creep Signals</h3><span class="z-group-count">${sigs.length}</span></div>${sigs.map(sig => signalHtml(sig, host, icons)).join('')}</div>` : ''}
+      ${sigs.length ? `<div class="z-signals">
+        <div class="phead">${image('/static/hive/sc2_neural.png', 18)}<h3>Creep Signals</h3><span class="z-group-count">${sigs.length}</span></div>
+        ${sigs.map(sig => signalHtml(sig, host, icons)).join('')}
+      </div>` : ''}
       <div class="z-pool">
-        <div class="phead" style="margin:10px 0 4px"><h3>Spawning Pool</h3><span class="chip">${tasks.length}${tasks.length !== allTasks.length ? ' of ' + allTasks.length : ''} tasks</span></div>
+        <div class="phead" style="margin:10px 0 4px">${icons.caste('pool', 20)}<h3>Spawning Pool</h3><span class="chip">${tasks.length}${tasks.length !== allTasks.length ? ' of ' + allTasks.length : ''} tasks</span></div>
         ${pool}
       </div>
     </section>`;
@@ -375,7 +436,7 @@
     const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id) ? ' disabled' : '';
     // The HTML parser drops one newline right after <textarea>; emit one so a draft's own leading newline survives.
     return `<div class="dec" data-dec-id="${esc(d.id)}">
-      <div class="drow">${icons.caste('evo', {size: 16})}<span class="dtitle">#${esc(d.id)} ${esc(d.title)}</span>
+      <div class="drow">${icons.caste('evo', 16)}<span class="dtitle">#${esc(d.id)} ${esc(d.title)}</span>
         ${d.swarm_name ? `<span class="chip">${esc(d.swarm_name)}</span>` : ''}
         ${d.task_id ? `<span class="chip" data-hive-act="inspect" data-id="${esc(d.task_id)}" role="button" tabindex="0" title="Inspect Drone #${esc(d.task_id)}">#${esc(d.task_id)}</span>` : ''}
         <span class="chip warn">${esc(d.status)}</span><span class="age">${ago(d.created_at)}</span></div>
@@ -385,10 +446,10 @@
       ${d.overmind_reply ? `<div class="md" style="margin-top:6px;padding:6px 9px;border-left:2px solid var(--rev);background:var(--revsoft);border-radius:4px"><b>Overmind</b>${renderMarkdown(d.overmind_reply)}</div>` : ''}
       <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to decision #${esc(d.id)}"${height ? ` style="height:${height}"` : ''} placeholder="Overmind feedback, conditions, or direction… (⌘/Ctrl+Enter to send as Discuss)">\n${esc(decDrafts[d.id] ?? '')}</textarea>
       <div class="dacts">
-        <button class="btn sm ok" data-dec-act="approved" data-id="${esc(d.id)}"${busy}>Approve</button>
-        <button class="btn sm" data-dec-act="discussing" data-id="${esc(d.id)}"${busy}>Discuss</button>
-        <button class="btn sm" data-dec-act="revised" data-id="${esc(d.id)}"${busy}>Revise</button>
-        <button class="btn sm bad" data-dec-act="rejected" data-id="${esc(d.id)}"${busy}>Reject</button>
+        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_transfusion.png')} Approve</button>
+        <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_neural.png')} Discuss</button>
+        <button class="btn sm z-cmd-btn" data-dec-act="revised" data-id="${esc(d.id)}"${busy}>${icons.caste('evo')} Revise</button>
+        <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_explode.png')} Reject</button>
       </div>
     </div>`;
   }
@@ -413,7 +474,7 @@
         ${histOpen ? `<div class="z-group-body" data-hive-scroll="evo-history">${recent.map(d => resolvedDecisionHtml(d, host)).join('')}</div>` : ''}
       </div>` : '';
     return `<section class="panel evo">
-      <div class="phead">${icons.caste('evo', {size: 16})}<h3>Evolution Chamber · Design Discourse</h3>
+      <div class="phead">${icons.caste('evo', 22)}<h3>Evolution Chamber · Design Discourse</h3>
         <span class="chip ${open.length ? 'warn' : ''}">${open.length} open</span></div>
       ${open.length ? open.map(d => decisionHtml(d, host, icons)).join('') : '<div class="hint">No decisions awaiting the Overmind</div>'}
       ${history}
@@ -429,7 +490,7 @@
   function reportHtml(r, host, icons, archived) {
     const {esc, ago} = host;
     const [ck, cl] = REP_CASTE[r.kind] || ['unknown', 'Hive'];
-    const meta = `<span class="z-caste-badge ${esc(r.kind)}" title="${esc(r.kind)}">${icons.caste(ck, {size: 12, title: ''})}<span>${esc(cl)} · ${esc(REP_KIND[r.kind] || r.kind)}</span></span>`
+    const meta = `<span class="z-caste-badge ${esc(r.kind)}" title="${esc(r.kind)}">${icons.caste(ck, 14)}<span>${esc(cl)} · ${esc(REP_KIND[r.kind] || r.kind)}</span></span>`
       + `<b>${esc(r.author)}</b>${r.swarm_name ? `<span class="chip">${esc(r.swarm_name)}</span>` : ''}<span class="age">${ago(r.created_at)}</span>`;
     if (archived) {
       const key = `rep:${r.id}`;
@@ -440,7 +501,7 @@
       </div>`;
     }
     return `<div class="rep${r.acknowledged_at ? '' : ' unread'}" data-rep-id="${esc(r.id)}">
-      <div class="rephead">${meta}${r.acknowledged_at ? '' : `<button class="btn sm" style="margin-left:auto" data-hive-act="ack" data-id="${esc(r.id)}">Ack</button>`}</div>
+      <div class="rephead">${meta}${r.acknowledged_at ? '' : `<button class="btn sm z-cmd-btn" style="margin-left:auto" data-hive-act="ack" data-id="${esc(r.id)}">${icons.glyph('check')} Ack</button>`}</div>
       <div class="md">${renderMarkdown(r.summary_md)}</div>
     </div>`;
   }
@@ -480,7 +541,7 @@
     ].join('') : `<div class="hint">${q || repFilter !== 'all' ? 'No matching reports' : 'No reports yet'}</div>`;
 
     return `<section class="panel z-reports">
-      <div class="phead"><h3>Reports</h3>${unreadTotal ? `<span class="chip warn">${esc(unreadTotal)} unread</span>` : ''}
+      <div class="phead">${icons.caste('overlord', 18)}<h3>Reports</h3>${unreadTotal ? `<span class="chip warn">${esc(unreadTotal)} unread</span>` : ''}
         <span class="z-rep-filters" style="display:flex;gap:4px;margin-left:auto;flex-wrap:wrap">${pills}</span>
       </div>
       <div class="z-rep-list" data-hive-scroll="reports">${body}</div>
@@ -522,7 +583,7 @@
     }).join('');
 
     return `<section class="panel z-telemetry">
-      <div class="phead">${icons.caste('queen', {size: 16})}<h3>Queen Telemetry</h3></div>
+      <div class="phead">${icons.caste('queen', 22)}<h3>Queen Telemetry</h3></div>
       <div class="z-ci-bars"><div class="dsub" style="margin-bottom:4px">Recurring CI failures</div>${bars}</div>
       ${throughput ? `<div class="z-throughput" style="margin-top:10px"><div class="dsub" style="margin-bottom:4px">Swarm throughput</div>${throughput}</div>` : ''}
     </section>`;
