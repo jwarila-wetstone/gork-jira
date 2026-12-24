@@ -41,24 +41,28 @@
     return lines.map(l => (l.length >= min ? l.slice(min) : l.trimStart())).join('\n').trim();
   }
 
-  // Parse structured d.options when provided; otherwise extract Option A/B/C cards from legacy options_md.
-  function parseOptions(d) {
+  // Parse structured d.options when provided; otherwise extract Option A/B/C cards + preamble from legacy options_md.
+  function parseOptionsWithPreamble(d) {
     if (d && Array.isArray(d.options) && d.options.length) {
-      return d.options.map((o, i) => ({
-        id: String(o.id || String.fromCharCode(65 + i)),
-        title: String(o.title || ''),
-        summary: String(o.summary || ''),
-        bodyMd: '',
-        pros: Array.isArray(o.pros) ? o.pros.filter(Boolean) : [],
-        cons: Array.isArray(o.cons) ? o.cons.filter(Boolean) : [],
-        scope: String(o.scope || ''),
-        recommended: Boolean(o.recommended),
-        structured: true,
-      }));
+      return {
+        preamble: '',
+        options: d.options.map((o, i) => ({
+          id: String(o.id || String.fromCharCode(65 + i)),
+          title: String(o.title || ''),
+          summary: String(o.summary || ''),
+          bodyMd: '',
+          pros: Array.isArray(o.pros) ? o.pros.filter(Boolean) : [],
+          cons: Array.isArray(o.cons) ? o.cons.filter(Boolean) : [],
+          scope: String(o.scope || ''),
+          recommended: Boolean(o.recommended),
+          structured: true,
+        })),
+      };
     }
     const md = String((d && d.options_md) || '').replace(/\r\n?/g, '\n').trim();
-    if (!md) return [];
+    if (!md) return { preamble: '', options: [] };
     const lines = md.split('\n');
+    const preambleLines = [];
     const blocks = [];
     const optStart = /^(?:[-*+]\s+|\d+[.)]\s+|#{1,4}\s+)?\*{0,2}Option\s+([A-Z0-9]{1,4})\b([^:\n]*?)\*{0,2}(?:\s*:\s*(.*))?$/i;
     let cur = null;
@@ -69,12 +73,14 @@
         cur = { id: m[1].toUpperCase(), headRest: (m[2] || '').trim(), tail: (m[3] || '').trim(), lines: [] };
       } else if (cur) {
         cur.lines.push(raw);
+      } else {
+        preambleLines.push(raw);
       }
     }
     if (cur) blocks.push(cur);
-    if (blocks.length < 2) return [];
+    if (blocks.length < 2) return { preamble: '', options: [] };
 
-    // Explicit affirmative recommendation check: exclude negations ("not recommended") and ambiguous prose.
+    // Explicit affirmative recommendation check: exclude negations before or after the option ID and ambiguous prose.
     function headerRecommended(h) {
       if (/\b(?:not|non[-\s]?|un)\s*recommended\b|\bnot\s+rec\b/i.test(h)) return false;
       return /\b(?:recommended|preferred)\b/i.test(h);
@@ -83,32 +89,47 @@
     let recId = '';
     if (headerRecIds.length === 0) {
       const recText = String((d && d.recommendation) || '').trim();
+      const firstSentenceRec = recText.split(/(?<=[.!?])\s+|\n/)[0] || recText;
       const mentioned = [...new Set([...recText.matchAll(/\bOption\s+([A-Z0-9]{1,4})\b/gi)].map(m => m[1].toUpperCase()))];
-      const leadMatch = recText.match(/^(?:go\s+with\s+|choose\s+|recommend(?:ed|ing)?\s*:?\s*)?Option\s+([A-Z0-9]{1,4})\b/i);
-      const negated = leadMatch && new RegExp(`\\b(?:not|avoid|reject|don't\\s+(?:pick|use|choose))\\s+Option\\s+${leadMatch[1]}\\b`, 'i').test(recText);
-      if (leadMatch && mentioned.length === 1 && !negated) recId = leadMatch[1].toUpperCase();
+      const leadMatch = recText.match(/^(?:go\s+with\s+|choose\s+|pick\s+|use\s+|prefer\s+|recommend(?:ed|ing)?\s*:?\s*)?Option\s+([A-Z0-9]{1,4})\b/i);
+      if (leadMatch && mentioned.length === 1) {
+        const cid = leadMatch[1].toUpperCase();
+        const negBefore = new RegExp(`\\b(?:not|never|avoid|reject|don'?t\\s+(?:pick|use|choose|recommend))\\s+(?:to\\s+)?(?:pick|use|choose|go\\s+with\\s+)?Option\\s+${cid}\\b`, 'i');
+        const negAfter = new RegExp(`\\bOption\\s+${cid}\\b[^.!?;,\\n]{0,40}\\b(?:not|never|no\\s+longer|don'?t|doesn'?t|isn'?t|aren'?t|shouldn'?t|won'?t|cannot|can'?t|avoid|reject|unrecommended|non[-\\s]?recommended)\\b`, 'i');
+        const negClause = /\b(?:not\s+recommended|unrecommended|non[-\s]?recommended|do\s+not\s+(?:use|pick|choose|ship)|don'?t\s+(?:use|pick|choose|ship))\b/i;
+        if (!negBefore.test(recText) && !negAfter.test(recText) && !negClause.test(firstSentenceRec)) {
+          recId = cid;
+        }
+      }
     }
-    return blocks.map(b => {
-      const header = b.headRest;
-      const isRec = headerRecIds.length === 1 ? headerRecIds[0] === b.id : (headerRecIds.length === 0 && Boolean(recId && b.id === recId));
-      const title = cleanOptionTitle(header.replace(/\s*\*\*\s*$/, '')) || `Option ${b.id}`;
-      const bodyParts = [];
-      if (b.tail) bodyParts.push(b.tail);
-      const sub = dedentLines(b.lines);
-      if (sub) bodyParts.push(sub);
-      const bodyMd = bodyParts.join('\n\n').trim();
-      return {
-        id: b.id,
-        title,
-        summary: '',
-        bodyMd,
-        pros: [],
-        cons: [],
-        scope: '',
-        recommended: Boolean(isRec),
-        structured: false,
-      };
-    });
+    return {
+      preamble: preambleLines.join('\n').trim(),
+      options: blocks.map(b => {
+        const header = b.headRest;
+        const isRec = headerRecIds.length === 1 ? headerRecIds[0] === b.id : (headerRecIds.length === 0 && Boolean(recId && b.id === recId));
+        const title = cleanOptionTitle(header.replace(/\s*\*\*\s*$/, '')) || `Option ${b.id}`;
+        const bodyParts = [];
+        if (b.tail) bodyParts.push(b.tail);
+        const sub = dedentLines(b.lines);
+        if (sub) bodyParts.push(sub);
+        const bodyMd = bodyParts.join('\n\n').trim();
+        return {
+          id: b.id,
+          title,
+          summary: '',
+          bodyMd,
+          pros: [],
+          cons: [],
+          scope: '',
+          recommended: Boolean(isRec),
+          structured: false,
+        };
+      }),
+    };
+  }
+
+  function parseOptions(d) {
+    return parseOptionsWithPreamble(d).options;
   }
 
   function extractSubHeadlines(bodyMd) {
@@ -300,7 +321,8 @@
     const isOpen = d.status === 'open' || d.status === 'discussing';
     const tldr = d.summary || firstSentence(d.context_md, 240);
     const showFullContext = Boolean(d.context_md && (!tldr || d.context_md.trim() !== tldr.trim()));
-    const opts = parseOptions(d);
+    const parsedOpts = parseOptionsWithPreamble(d);
+    const opts = parsedOpts.options;
 
     let optionsBlock = '';
     if (opts.length) {
@@ -309,6 +331,7 @@
           <h4>Options</h4>
           ${isOpen ? '<span class="z-evo-hint">Click an option to select it for Approve</span>' : ''}
         </div>
+        ${parsedOpts.preamble ? `<div class="z-evo-opt-preamble md">${renderMd(parsedOpts.preamble)}</div>` : ''}
         <div class="z-evo-opts">${opts.map(o => optionCardHtml(o, d.id, isOpen, selectedId, esc)).join('')}</div>
       </section>`;
     } else if (d.options_md) {
@@ -571,15 +594,34 @@
       }
     }
 
+    let pendingDocIdx = (o.docIdx !== undefined && o.docIdx !== null) ? Number(o.docIdx) : null;
+    let pendingFocusReply = Boolean(o.focusReply);
+
+    function docIdentity(meta) {
+      return meta ? `${meta.display_path || ''}\0${meta.label || ''}` : '';
+    }
+
+    function clearDocView() {
+      if (session.docController) {
+        session.docController.abort();
+        session.docController = null;
+      }
+      session.docState = null;
+    }
+
     async function loadDoc(idx) {
-      if (active !== session || !session.dec) return;
+      if (active !== session || !session.dec) return false;
       const docs = ((session.dec.lineage || {}).docs || []);
       const meta = docs.find(x => Number(x.idx) === Number(idx));
-      if (!meta || !meta.readable) return;
+      if (!meta || !meta.readable) return false;
       if (session.docController) session.docController.abort();
       const ctrl = new AbortController();
       session.docController = ctrl;
-      session.docState = { idx: Number(idx), label: meta.label, displayPath: meta.display_path, loading: true, error: '', data: null };
+      const expectedIdentity = docIdentity(meta);
+      session.docState = {
+        idx: Number(idx), label: meta.label, displayPath: meta.display_path,
+        docIdentity: expectedIdentity, loading: true, error: '', data: null,
+      };
       render(true);
       try {
         const resp = await fetch(`/api/decision/doc?id=${encodeURIComponent(session.id)}&idx=${encodeURIComponent(idx)}`, {
@@ -590,15 +632,24 @@
           throw new Error(err.error || resp.statusText || ('HTTP ' + resp.status));
         }
         const payload = await resp.json();
-        if (active !== session || !session.docState || session.docState.idx !== Number(idx)) return;
-        session.docState = { idx: Number(idx), label: payload.label, displayPath: payload.display_path, loading: false, error: '', data: payload };
+        if (active !== session || session.docController !== ctrl || !session.docState
+            || session.docState.idx !== Number(idx) || session.docState.docIdentity !== expectedIdentity) return true;
+        session.docState = {
+          idx: Number(idx), label: payload.label, displayPath: payload.display_path,
+          docIdentity: expectedIdentity, loading: false, error: '', data: payload,
+        };
         render(true);
       } catch (e) {
-        if (e && e.name === 'AbortError') return;
-        if (active !== session || !session.docState || session.docState.idx !== Number(idx)) return;
-        session.docState = { idx: Number(idx), label: meta.label, displayPath: meta.display_path, loading: false, error: e.message || 'Failed to load document', data: null };
+        if (e && e.name === 'AbortError') return true;
+        if (active !== session || session.docController !== ctrl || !session.docState
+            || session.docState.idx !== Number(idx) || session.docState.docIdentity !== expectedIdentity) return true;
+        session.docState = {
+          idx: Number(idx), label: meta.label, displayPath: meta.display_path,
+          docIdentity: expectedIdentity, loading: false, error: e.message || 'Failed to load document', data: null,
+        };
         render(true);
       }
+      return true;
     }
 
     session.render = render;
@@ -617,13 +668,14 @@
       const docBtn = ev.target.closest('[data-evo-doc]');
       if (docBtn) {
         ev.preventDefault();
+        pendingDocIdx = null;
         loadDoc(Number(docBtn.dataset.evoDoc));
         return;
       }
       if (ev.target.closest('[data-evo-doc-close]')) {
         ev.preventDefault();
-        if (session.docController) session.docController.abort();
-        session.docState = null;
+        pendingDocIdx = null;
+        clearDocView();
         render(true);
         return;
       }
@@ -665,6 +717,15 @@
       const prevProp = session.dec ? Number(session.dec.proposal_rev || 1) : Number(incoming.proposal_rev || 1);
       const nextProp = Number(incoming.proposal_rev || 1);
       const revised = Boolean(session.dec && nextProp > prevProp);
+      let docInvalidated = false;
+      if (session.docState) {
+        const nextDocs = ((incoming.lineage || {}).docs || []);
+        const nextMeta = nextDocs.find(x => Number(x.idx) === Number(session.docState.idx));
+        if (revised || !nextMeta || !nextMeta.readable || docIdentity(nextMeta) !== session.docState.docIdentity) {
+          clearDocView();
+          docInvalidated = true;
+        }
+      }
       if (revised) {
         delete selectedOpts[session.id];
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
@@ -674,7 +735,7 @@
         noticeEl.innerHTML = '';
       }
       session.dec = incoming;
-      render(Boolean(force || revised));
+      render(Boolean(force || revised || docInvalidated));
       return true;
     }
 
@@ -682,10 +743,18 @@
 
     if (cached) {
       render(true);
-      if (o.docIdx !== undefined && o.docIdx !== null) loadDoc(o.docIdx);
-      if (o.focusReply) {
+      if (pendingDocIdx !== null) {
+        const docs = ((cached.lineage || {}).docs || []);
+        const meta = docs.find(x => Number(x.idx) === pendingDocIdx);
+        if (meta && meta.readable) {
+          const idxToLoad = pendingDocIdx;
+          pendingDocIdx = null;
+          loadDoc(idxToLoad);
+        }
+      }
+      if (pendingFocusReply) {
         const ta = footEl.querySelector('[data-dec-input]');
-        if (ta) ta.focus();
+        if (ta) { ta.focus(); pendingFocusReply = false; }
       }
     } else {
       noticeEl.innerHTML = '<div class="wait"><span class="pulse"></span>Loading decision…</div>';
@@ -701,12 +770,15 @@
       const fresh = await resp.json();
       if (active !== session) return;
       if (!isNewerOrEqual(fresh, session.dec)) return;
-      if (!session.dec) noticeEl.innerHTML = '';
       applyDecision(fresh, true);
-      if (o.docIdx !== undefined && o.docIdx !== null && !session.docState) loadDoc(o.docIdx);
-      if (o.focusReply) {
+      if (pendingDocIdx !== null && !session.docState) {
+        const idxToLoad = pendingDocIdx;
+        pendingDocIdx = null;
+        loadDoc(idxToLoad);
+      }
+      if (pendingFocusReply) {
         const ta = footEl.querySelector('[data-dec-input]');
-        if (ta) ta.focus();
+        if (ta) { ta.focus(); pendingFocusReply = false; }
       }
     }).catch(e => {
       if (e && e.name === 'AbortError') return;
@@ -721,10 +793,13 @@
     active.applyDecision(found, false);
   }
 
-  function onConflict(id, freshDec) {
+  function onConflict(id, freshDec, code) {
     if (!active || active.id !== String(id) || !freshDec) return;
     delete selectedOpts[active.id];
-    active.applyDecision(freshDec, true, `Proposal changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated options before approving.`);
+    const msg = code === 'already_resolved'
+      ? `Decision already ${freshDec.status || 'resolved'} in another tab — showing the latest state.`
+      : `Proposal changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated options before approving.`;
+    active.applyDecision(freshDec, true, msg);
   }
 
   function onDecided(id, saved, status) {

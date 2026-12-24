@@ -481,8 +481,8 @@
       ? ((lastComment.role === 'human' || (!lastComment.role && String(lastComment.author || '').toLowerCase() === 'overmind'))
         ? 'Overmind' : String(lastComment.author || 'agent'))
       : '';
-    const replyPreview = lastComment && lastComment.body
-      ? `${lastAuthor}: ${mdPreview(lastComment.body, 110)}`
+    const replyPreview = lastComment
+      ? (lastComment.body ? `${lastAuthor}: ${mdPreview(lastComment.body, 110)}` : '')
       : (d.overmind_reply ? `Overmind: ${mdPreview(d.overmind_reply, 110)}` : '');
     const optsCount = (HiveUI.evolution && typeof HiveUI.evolution.parseOptions === 'function')
       ? HiveUI.evolution.parseOptions(d).length

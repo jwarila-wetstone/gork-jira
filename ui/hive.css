@@ -849,6 +849,7 @@ aside.wide.evo-wide .z-evo-head { align-items: flex-start; gap: 10px; }
   background: var(--z-well); border: 1px solid var(--z-border); color: var(--z-amber-hi);
 }
 .z-evo-opt-title { font-size: 13.5px; font-weight: 680; color: var(--z-fg); flex: 1; min-width: 140px; }
+.z-evo-opt-preamble { margin: 0 0 10px; color: var(--z-fg); }
 .z-evo-opt-summary { color: var(--z-fg); }
 .z-evo-opt-bullets { margin: 4px 0 6px; padding-left: 18px; color: var(--z-fg); font-size: 13px; line-height: 1.5; }
 .z-evo-opt-bullets li { margin: 3px 0; }

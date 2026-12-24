@@ -2769,15 +2769,22 @@ const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', '
   if (footDraft() !== '') throw new Error('obsolete draft survived close/reopen while on Efforts: ' + JSON.stringify(footDraft()));
 
   // Stalled post-Discuss refresh does not keep decision buttons locked; empty Discuss clears prior overmind_reply
+  // even when persisted comment history still retains earlier messages
   savedDec.overmind_reply = 'Old reply';
-  savedDec.comments = [];
+  savedDec.comments = [{ author: 'overmind', role: 'human', status: 'discussing', body: 'Old reply', at: 100 }];
   sample.open_decisions = [{ ...savedDec }];
   sandbox.fetch = origFetch;
   await sandbox.refresh();
   if (!els.hive.innerHTML.includes('Old reply')) throw new Error('expected prior reply before clear');
   draftEl = { dataset: { decInput: '4' }, value: '', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
   sandbox.fetch = (url) => url === '/api/decision'
-    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', overmind_reply: '', comments: [] }) })
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({
+        id: 4, status: 'discussing', overmind_reply: '',
+        comments: [
+          { author: 'overmind', role: 'human', status: 'discussing', body: 'Old reply', at: 100 },
+          { author: 'overmind', role: 'human', status: 'discussing', body: '', at: 101 },
+        ],
+      }) })
     : new Promise(() => {});
   await sandbox.submitDecision(4, 'discussing', null);
   const btnsAfterStalledRefresh = footHtml().match(/<button[^>]+data-dec-act=[^>]+>/g) || [];
@@ -2940,6 +2947,41 @@ const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', '
   sandbox.window.HiveUI.evolution.onConflict = origConflict;
   sandbox.window.HiveUI.evolution.selectedReply = realEvoSel;
   sandbox.window.HiveUI.evolution.isOpenFor = realEvoOpen;
+  draftEl = null;
+
+  // Discuss response carrying a newer proposal_rev + updated options replaces full cached decision in both lists
+  const updatedDec = {
+    id: 4, title: 'Decide v2', status: 'discussing', revision: 5, proposal_rev: 2,
+    overmind_reply: 'checking', summary: 'Revised summary',
+    options: [{ id: 'A', title: 'Updated Option A', summary: 'New behavior', pros: [], cons: [], scope: '', recommended: true }],
+    comments: [{ author: 'overmind', role: 'human', status: 'discussing', body: 'checking', at: 105 }],
+    lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] },
+  };
+  sample.open_decisions = [{ ...savedDec, revision: 2, proposal_rev: 1, title: 'Decide v1' }];
+  sample.swarms[0].open_decisions = [{ ...savedDec, revision: 2, proposal_rev: 1, title: 'Decide v1' }];
+  sandbox.fetch = origFetch;
+  await sandbox.refresh();
+  await click('[data-evo-open]', { evoOpen: '4' });
+  draftEl = { dataset: { decInput: '4' }, value: 'checking', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => updatedDec })
+    : new Promise(() => {});
+  await sandbox.submitDecision(4, 'discussing', null);
+  if (sandbox.HiveHost.getHiveData().open_decisions[0].title !== 'Decide v2'
+      || sandbox.HiveHost.getHiveData().swarms[0].open_decisions[0].options[0].title !== 'Updated Option A') {
+    throw new Error('Discuss full response did not replace cached decision in both lists');
+  }
+
+  // Closing drawer clears mounted drawer DOM and blocks Ctrl/Meta+Enter on detached textarea
+  let keyPosts = 0;
+  sandbox.fetch = (url) => { if (url === '/api/decision') keyPosts++; return origFetch(url); };
+  const hiddenTa = { dataset: { decInput: '4' }, value: 'stale hidden draft', blur() {} };
+  sandbox.document.activeElement = hiddenTa;
+  sandbox.closeDrawer();
+  if (els.drawer.innerHTML !== '') throw new Error('closeDrawer did not unmount drawer children');
+  for (const fn of (hooks.keydown || [])) fn({ metaKey: true, ctrlKey: false, key: 'Enter', preventDefault() {} });
+  if (keyPosts !== 0) throw new Error('Ctrl/Meta+Enter submitted hidden draft after closeDrawer');
+  sandbox.document.activeElement = null;
   draftEl = null;
 
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
@@ -4170,11 +4212,89 @@ open(out_path, "w").write(msg)
         self.assertEqual(body_409["code"], "revision_mismatch")
         self.assertEqual(body_409["decision"]["proposal_rev"], 3)
 
-        #    (i) Approved decision rejects substantive edits and reopen via decision_update (non-substantive comment allowed)
+        #    (i) Approved decision rejects substantive edits and reopen via decision_update (non-substantive comment allowed);
+        #        stale tab reply against an already-approved decision returns HTTP 409 ('already_resolved')
         gj.hive_decision_reply(conn, d_dup["id"], "approved", reply="Approved Option A", expected_proposal_rev=3)
         self.assertTrue(call("decision_update", {"decision_id": d_dup["id"], "title": "Rewrite approved"})["isError"])
         self.assertTrue(call("decision_update", {"decision_id": d_dup["id"], "reopen": True})["isError"])
         self.assertFalse(call("decision_update", {"decision_id": d_dup["id"], "comment": "Implemented in PR #99"})["isError"])
+        req_stale_tab = urllib.request.Request(
+            "http://127.0.0.1:%d/api/decision" % srv.server_port,
+            data=json.dumps({"id": d_dup["id"], "status": "rejected", "reply": "stale tab reject"}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as sctx:
+            urllib.request.urlopen(req_stale_tab)
+        self.assertEqual(sctx.exception.code, 409)
+        body_stale = json.loads(sctx.exception.read().decode())
+        self.assertEqual(body_stale["code"], "already_resolved")
+        self.assertEqual(body_stale["decision"]["status"], "approved")
+
+        #    (j) Rejected decision cannot be reopened via decision_update(reopen=True)
+        d_rej = gj.hive_decision_open(conn, "evo", "Reject me", "ctx")
+        gj.hive_decision_reply(conn, d_rej["id"], "rejected", reply="No")
+        self.assertTrue(call("decision_update", {"decision_id": d_rej["id"], "reopen": True})["isError"])
+
+        #    (k) Empty Discuss appends an empty discussion event so comments[-1].body == '' and clears overmind_reply
+        d_emp = gj.hive_decision_open(conn, "evo", "Empty discuss", "ctx")
+        gj.hive_decision_reply(conn, d_emp["id"], "discussing", reply="Initial question")
+        gj.hive_decision_reply(conn, d_emp["id"], "discussing", reply="")
+        emp_detail = get_json("/api/decision?id=%d" % d_emp["id"])
+        self.assertEqual(emp_detail["overmind_reply"], "")
+        self.assertEqual(len(emp_detail["comments"]), 2)
+        self.assertEqual((emp_detail["comments"][0]["body"], emp_detail["comments"][1]["body"]), ("Initial question", ""))
+
+        #    (l) Decision detail reconciles pr_open task status to done when linked effort is done
+        eid_done = conn.execute("INSERT INTO efforts(title, status, created_at, updated_at) VALUES ('merged', 'done', 1, 1)").lastrowid
+        t_rec = gj.hive_task_create(conn, "evo", "Reconciled task", status="pr_open", harness="codex")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (eid_done, t_rec["id"]))
+        conn.commit()
+        d_rec = gj.hive_decision_open(conn, "evo", "Check reconciled", "ctx", task_id=t_rec["id"])
+        rec_detail = get_json("/api/decision?id=%d" % d_rec["id"])
+        self.assertEqual(rec_detail["lineage"]["tasks"][0]["status"], "done")
+
+        #    (m) Symlinked repo root inside a trusted parent is blocked by anchor-pinned O_NOFOLLOW walk
+        trusted_parent = self.tmp / "trusted_src"
+        trusted_parent.mkdir()
+        sym_repo = trusted_parent / "sym_repo"
+        (outside_dir / ".git").mkdir(exist_ok=True)
+        sym_repo.symlink_to(outside_dir)
+        prev_r2 = gj.DECISION_REPO_ROOTS
+        gj.DECISION_REPO_ROOTS = (trusted_parent,)
+        try:
+            self.assertEqual(gj._validated_doc_repo(str(sym_repo)), "")
+            self.assertIsNone(gj._open_regular_under_root(os.path.realpath(str(trusted_parent)), ("sym_repo", "hidden.md")))
+            self.assertIsNone(gj.load_decision_doc(os.path.join(os.path.realpath(str(trusted_parent)), "sym_repo", "hidden.md"),
+                                                   repo_root=str(sym_repo)))
+        finally:
+            gj.DECISION_REPO_ROOTS = prev_r2
+
+        #    (n) Multi-repo swarm prefers repo origin remote and rejects ambiguous multi-repo task fallback;
+        #        hive_status_data slices recent_decisions to 10 BEFORE enrichment and caches git remote per swarm
+        multi_tasks = [
+            {"id": 1, "prs": [{"repo": "org/repo-a", "number": 1}]},
+            {"id": 2, "prs": [{"repo": "org/repo-b", "number": 2}]},
+        ]
+        self.assertEqual(gj._swarm_github_repo("", multi_tasks), "")
+        self.assertEqual(gj._swarm_github_repo("", [multi_tasks[0]]), "org/repo-a")
+        gj.hive_swarm_create(conn, "many-decs", goal="perf", repo_root=str(self.repo))
+        for i in range(25):
+            dm = gj.hive_decision_open(conn, "many-decs", "Hist %d" % i, "ctx")
+            gj.hive_decision_reply(conn, dm["id"], "approved", reply="ok")
+        git_calls = []
+        real_run = gj.run
+        def count_run(cmd, **kw):
+            if cmd and cmd[:3] == ["git", "remote", "get-url"]:
+                git_calls.append(cmd)
+            return real_run(cmd, **kw)
+        gj.run = count_run
+        try:
+            snap_many = gj.hive_status_data(conn, swarm_ref="many-decs")
+        finally:
+            gj.run = real_run
+        self.assertEqual(len(snap_many["recent_decisions"]), 10)
+        self.assertEqual(len(git_calls), 1)
 
     def test_hive_evolution_drawer_and_option_parser(self):
         import shutil
@@ -4236,8 +4356,23 @@ const ambigOpts = evo.parseOptions({
 if (ambigOpts.some(o => o.recommended)) {
   throw new Error('ambiguous recommendation should not badge an option: ' + JSON.stringify(ambigOpts));
 }
+const postNegOpts = evo.parseOptions({
+  options_md: '- **Option A**: Legacy.\n- **Option B**: Modern.',
+  recommendation: 'Option A is not recommended due to lock contention.',
+});
+if (postNegOpts.some(o => o.recommended)) {
+  throw new Error('post-identifier negation misclassified as recommended: ' + JSON.stringify(postNegOpts));
+}
 
-// 2. Open decision, verify signal-bound listeners, role-based comment badge, select option, proposal_rev invalidation, stale GET rejection, load doc, and XSS escaping
+const preambleDec = {
+  id: 99, title: 'Legacy preamble', status: 'open', revision: 1, proposal_rev: 1,
+  swarm_name: 'evo', created_at: 100, summary: 'Pick one', context_md: 'ctx',
+  options: [],
+  options_md: '**Constraint: zero downtime required.**\n\n- **Option A**: Blue/green.\n- **Option B**: Rolling.',
+  comments: [], lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] },
+};
+
+// 2. Open decision, verify signal-bound listeners, role-based comment badge, select option, proposal_rev invalidation, stale GET rejection, load doc, doc invalidation on proposal_rev, doc-close before GET completes, and XSS escaping
 const dec = {
   id: 2, title: 'Contract <script>x</script>', status: 'open', revision: 2, proposal_rev: 1,
   swarm_name: 'live pipelines', swarm_repo_name: 'drydock',
@@ -4259,7 +4394,7 @@ if (listeners.length !== 3 || !listeners.every(l => l.opts && l.opts.signal)) {
 }
 // Sync a newer revision (rev 3) BEFORE the initial GET (rev 2) resolves -> stale GET must NOT overwrite rev 3
 evo.sync({ open_decisions: [{ ...dec, revision: 3, summary: 'Newer synced summary.' }], recent_decisions: [] });
-pending[0].resolve({ ok: true, status: 200, json: async () => dec });
+pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => dec });
 (async () => {
   await pOpen;
   if (!parts['.z-evo-body'].innerHTML.includes('Newer synced summary.')) {
@@ -4278,14 +4413,23 @@ pending[0].resolve({ ok: true, status: 200, json: async () => dec });
   clickFn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'A', evoOptTitle: 'Auto-pack' } } : null }, preventDefault() {} });
   if (evo.selectedReply(2) !== 'Approved Option A: Auto-pack') throw new Error('selectedReply wrong: ' + evo.selectedReply(2));
   if (!parts['.z-evo-foot-wrap'].innerHTML.includes('Approve Option A')) throw new Error('footer did not reflect selected option');
-  // Proposal revision increment invalidates selected option and displays revision notice
+  // Click doc -> loads /api/decision/doc?id=2&idx=0; then proposal_rev bump aborts & clears stale doc pane
+  const docCallIdx = fetchCalls.length;
+  clickFn({ target: { closest: sel => sel === '[data-evo-doc]' ? { dataset: { evoDoc: '0' } } : null }, preventDefault() {} });
+  if (!fetchCalls[docCallIdx] || fetchCalls[docCallIdx].url !== '/api/decision/doc?id=2&idx=0') throw new Error('bad doc fetch url');
+  const staleDocPending = pending[pending.length - 1];
+  // Proposal revision increment invalidates selected option, aborts in-flight doc request, clears doc pane, and displays revision notice
   evo.sync({ open_decisions: [{ ...dec, revision: 4, proposal_rev: 2, summary: 'Revised options.' }], recent_decisions: [] });
   if (evo.selectedReply(2) !== '') throw new Error('proposal_rev bump did not clear selected option');
   if (!parts['.z-evo-notice'].innerHTML.includes('Proposal revised')) throw new Error('missing revision notice');
-  // Click doc -> loads /api/decision/doc?id=2&idx=0
+  // Late resolution of aborted doc fetch must NOT re-populate doc pane
+  staleDocPending.resolve({ ok: true, status: 200, json: async () => ({ decision_id: 2, idx: 0, label: 'plan.md', display_path: 'docs/plan.md', content: 'STALE DOC CONTENT', truncated: false, bytes: 17 }) });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  if (parts['.z-evo-body'].innerHTML.includes('STALE DOC CONTENT')) throw new Error('stale doc response leaked after proposal revision');
+  // Fresh doc click loads cleanly with XSS escaping
   clickFn({ target: { closest: sel => sel === '[data-evo-doc]' ? { dataset: { evoDoc: '0' } } : null }, preventDefault() {} });
-  if (!fetchCalls[1] || fetchCalls[1].url !== '/api/decision/doc?id=2&idx=0') throw new Error('bad doc fetch url');
-  pending[1].resolve({ ok: true, status: 200, json: async () => ({ decision_id: 2, idx: 0, label: 'plan.md', display_path: 'docs/plan.md', content: '# Full Plan\n<script>bad</script>', truncated: false, bytes: 32 }) });
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => ({ decision_id: 2, idx: 0, label: 'plan.md', display_path: 'docs/plan.md', content: '# Full Plan\n<script>bad</script>', truncated: false, bytes: 32 }) });
   await new Promise(r => setImmediate(r));
   await new Promise(r => setImmediate(r));
   if (!parts['.z-evo-body'].innerHTML.includes('Full Plan') || parts['.z-evo-body'].innerHTML.includes('<script>bad')) {
@@ -4293,7 +4437,30 @@ pending[0].resolve({ ok: true, status: 200, json: async () => dec });
   }
   // Closing aborts AbortController so all drawer listeners detach
   onCloseFn();
-  if (!listeners[0].opts.signal.aborted) throw new Error('close did not abort drawer listeners');
+  if (!listeners[listeners.length - 1].opts.signal.aborted) throw new Error('close did not abort drawer listeners');
+
+  // Closing doc before initial GET /api/decision resolves must NOT reopen doc when GET completes
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [dec], recent_decisions: [] });
+  const preCount = fetchCalls.length;
+  const pDocClose = evo.open(2, sandbox.window.HiveHost, { docIdx: 0 });
+  const closeClickFn = listeners[listeners.length - 2].fn;
+  closeClickFn({ target: { closest: sel => sel === '[data-evo-doc-close]' ? {} : null }, preventDefault() {} });
+  if (!parts['.z-evo-body'].innerHTML.includes('Origin Swarm')) throw new Error('doc close did not return to context rail');
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => dec });
+  await pDocClose;
+  if (!parts['.z-evo-body'].innerHTML.includes('Origin Swarm')) throw new Error('GET /api/decision reopened user-closed doc pane');
+  const docFetchesAfter = fetchCalls.slice(preCount).filter(f => f.url.startsWith('/api/decision/doc'));
+  if (docFetchesAfter.length !== 1) throw new Error('expected exactly 1 doc fetch, got ' + docFetchesAfter.length);
+  onCloseFn();
+
+  // Verify legacy preamble renders cleanly
+  const pPre2 = evo.open(99, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => preambleDec });
+  await pPre2;
+  if (!parts['.z-evo-body'].innerHTML.includes('Constraint: zero downtime required.')) {
+    throw new Error('legacy options_md preamble was discarded');
+  }
+  onCloseFn();
   console.log('OK');
 })().catch(e => { console.error(e); process.exit(1); });
 """
