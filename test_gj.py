@@ -3002,7 +3002,8 @@ const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', '
   await sandbox.submitDecision(4, 'discussing', null);
   if (draftEl.value !== '') throw new Error('matching submitted draft stayed populated when newer revision existed: ' + JSON.stringify(draftEl.value));
 
-  // Stale /api/hive poll showing closed rev 2 must NOT prune draft typed against newer reopened rev 3 in active drawer
+  // Stale /api/hive poll showing closed rev 2 must NOT prune draft typed against newer reopened rev 3 in active drawer;
+  // delayed Revise response with older revision than active drawer must NOT close drawer or erase its draft
   sandbox.fetch = (url) => url.startsWith('/api/decision?id=')
     ? Promise.resolve({ ok: true, status: 200, json: async () => ({ ...savedDec, id: 4, status: 'open', revision: 10, proposal_rev: 3 }) })
     : origFetch(url);
@@ -3011,6 +3012,13 @@ const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', '
   sandbox.window.HiveUI.panels.pruneDrafts([], [{ id: 4, status: 'revised', revision: 9 }]);
   sandbox.window.HiveUI.evolution.pruneDrafts([], [{ id: 4, status: 'revised', revision: 9 }]);
   if (draftEl.value !== 'draft on reopened rev 10') throw new Error('older hive snapshot erased reopened drawer draft: ' + JSON.stringify(draftEl.value));
+  // Delayed Revise (rev 9) arriving while active drawer already holds reopened rev 10 must keep drawer open and preserve draft
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'revised', revision: 9, proposal_rev: 2, decided_at: 99, overmind_reply: 'draft on reopened rev 10' }) })
+    : new Promise(() => {});
+  await sandbox.submitDecision(4, 'revised', { dataset: { id: '4', decAct: 'revised', propRev: '2' }, disabled: false });
+  if (!sandbox.window.HiveUI.evolution.isOpenFor(4)) throw new Error('stale Revise closed drawer showing newer reopened revision');
+  if (draftEl.value !== 'draft on reopened rev 10') throw new Error('stale Revise erased reopened drawer draft: ' + JSON.stringify(draftEl.value));
   sandbox.closeDrawer();
   draftEl = null;
 
@@ -3790,13 +3798,17 @@ open(out_path, "w").write(msg)
                 with self.assertRaises(ValueError):
                     gj.hive_task_promote(conn, occ["id"])
 
-                # 14. Failed notifications are NOT marked as seen
+                # 14. Failed notifications are NOT marked as seen; reopened decisions notify again on new proposal_rev
                 d_fail = gj.hive_decision_open(conn, "r2", "Notify test", "ctx")
                 seen_d, seen_s = set(), set()
                 self.assertEqual(gj.hive_notify_once(conn, seen_d, seen_s, notify=lambda t, b: False), 0)
-                self.assertNotIn(d_fail["id"], seen_d)
+                self.assertNotIn((d_fail["id"], 1), seen_d)
                 self.assertEqual(gj.hive_notify_once(conn, seen_d, seen_s, notify=lambda t, b: True), 1)
-                self.assertIn(d_fail["id"], seen_d)
+                self.assertIn((d_fail["id"], 1), seen_d)
+                r_rev = gj.hive_decision_reply(conn, d_fail["id"], "revised", reply="Need v2")
+                gj.hive_decision_update(conn, d_fail["id"], comment="Updated", reopen=True, expected_revision=r_rev["revision"])
+                self.assertEqual(gj.hive_notify_once(conn, seen_d, seen_s, notify=lambda t, b: True), 1)
+                self.assertIn((d_fail["id"], 2), seen_d)
 
                 # 15. latest_hourly / latest_meta selects newest by created_at even when acknowledged
                 #     and when >40 unread reports exist on another swarm
@@ -4076,13 +4088,18 @@ open(out_path, "w").write(msg)
         self.assertFalse(res_open["isError"], res_open)
         dec = json.loads(res_open["content"][0]["text"])
 
-        # Multi-turn discourse: Overmind discusses -> Overlord responds & reopens via decision_update
-        gj.hive_decision_reply(conn, dec["id"], "discussing", reply="Can we cap packed memory at 16Gi?")
+        # Multi-turn discourse: Overmind discusses -> Overlord responds & reopens via decision_update (requiring expected_revision)
+        replied_d = gj.hive_decision_reply(conn, dec["id"], "discussing", reply="Can we cap packed memory at 16Gi?")
+        # Missing or stale expected_revision is rejected when reopening/modifying
+        self.assertTrue(call("decision_update", {"decision_id": dec["id"], "reopen": True})["isError"])
+        self.assertTrue(call("decision_update", {"decision_id": dec["id"], "reopen": True,
+                                                 "expected_revision": replied_d["revision"] - 1})["isError"])
         upd = call("decision_update", {
             "decision_id": dec["id"],
             "comment": "Yes — added a 16Gi cap and OOM retry escalation to Option A.",
             "author": "overlord:evo",
             "reopen": True,
+            "expected_revision": replied_d["revision"],
         })
         self.assertFalse(upd["isError"], upd)
         dec_after = json.loads(upd["content"][0]["text"])
@@ -4185,14 +4202,26 @@ open(out_path, "w").write(msg)
                                        spec_paths=(str(sub1 / "shared.md"), str(sub2 / "shared.md"))),
             "",
         )
+        # Leading dot in hidden directory name (.docs/plan.md) must NOT be stripped to match docs/plan.md
+        self.assertEqual(
+            gj._resolve_doc_candidate(".docs/plan.md", repo_root=str(self.repo), spec_paths=(str(design_doc),)),
+            "",
+        )
 
-        #    (d) Cross-repo PR number does not link an unrelated repo's PR
+        #    (d) Cross-repo PR number does not link an unrelated repo's PR (even when an effort on the swarm has that PR in another repo)
         other_eid = conn.execute("INSERT INTO efforts(title, created_at, updated_at) VALUES ('other', 1, 1)").lastrowid
         gj.add_pr(conn, other_eid, "https://github.com/other-org/other-repo/pull/8888")
         conn.commit()
         d_pr = gj.hive_decision_open(conn, "evo", "Cross repo PR", "Compare with PR #8888")
         d_pr_detail = get_json("/api/decision?id=%d" % d_pr["id"])
         self.assertEqual(d_pr_detail["lineage"]["prs"], [])
+        # Even when swarm has a known origin remote AND a task linked to an effort with a PR in a different repo
+        self._git(self.repo, "remote", "add", "origin", "https://github.com/org/%s.git" % self.repo.name)
+        t_other_pr = gj.hive_task_create(conn, "evo", "Cross repo task", status="done", harness="codex")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (other_eid, t_other_pr["id"]))
+        conn.commit()
+        d_pr2 = gj.hive_decision_open(conn, "evo", "Cross repo origin guard", "Compare with PR #8888")
+        self.assertEqual(get_json("/api/decision?id=%d" % d_pr2["id"])["lineage"]["prs"], [])
 
         #    (e) Unicode digits (e.g. '²') do not crash /api/hive or /api/decision
         d_uni = gj.hive_decision_open(conn, "evo", "Unicode ref", "ctx",
@@ -4210,37 +4239,57 @@ open(out_path, "w").write(msg)
         self.assertEqual([(c["author"], c["role"]) for c in detail["comments"]],
                          [("overmind", "human"), ("overlord:evo", "agent")])
 
-        #    (g) Duplicate option IDs deduplicated; updating options_md clears options_json and vice versa
+        #    (g) Duplicate option IDs deduplicated; updating options_md clears options_json and vice versa;
+        #        oversized options/refs raise ValueError instead of silently truncating
+        self.assertTrue(call("decision_open", {
+            "swarm": "evo", "title": "Too long opt", "context_md": "ctx",
+            "options": [{"title": "x" * (gj.DECISION_MAX_OPTION_TITLE + 1), "summary": "s"}],
+        })["isError"])
+        self.assertTrue(call("decision_open", {
+            "swarm": "evo", "title": "Too many opts", "context_md": "ctx",
+            "options": [{"title": "t%d" % i, "summary": "s"} for i in range(gj.DECISION_MAX_OPTIONS + 1)],
+        })["isError"])
+        self.assertTrue(call("decision_open", {
+            "swarm": "evo", "title": "Too many refs", "context_md": "ctx",
+            "source_refs": [{"kind": "url", "ref": "https://example.com/%d" % i} for i in range(gj.DECISION_MAX_REFS + 1)],
+        })["isError"])
+
         d_dup = gj.hive_decision_open(conn, "evo", "Dup opts", "ctx", options=[
             {"id": "A", "title": "First", "summary": "s1"},
             {"id": "a", "title": "Second", "summary": "s2"},
         ])
         self.assertEqual([o["id"] for o in gj._norm_decision_options(d_dup["options_json"])], ["A", "B"])
-        gj.hive_decision_update(conn, d_dup["id"], options_md="- **Option X**: X\n- **Option Y**: Y")
+        d_dup = gj.hive_decision_update(conn, d_dup["id"], options_md="- **Option X**: X\n- **Option Y**: Y",
+                                        expected_revision=d_dup["revision"])
         after_md = conn.execute("SELECT options_json, options_md, proposal_rev FROM hive_decisions WHERE id = ?",
                                 (d_dup["id"],)).fetchone()
         self.assertEqual(after_md["options_json"], "[]")
         self.assertIn("Option X", after_md["options_md"])
         self.assertEqual(after_md["proposal_rev"], 2)
-        gj.hive_decision_update(conn, d_dup["id"], options=[{"id": "A", "title": "New", "summary": "s"}])
+        d_dup = gj.hive_decision_update(conn, d_dup["id"], options=[{"id": "A", "title": "New", "summary": "s"}],
+                                        expected_revision=d_dup["revision"])
         after_json = conn.execute("SELECT options_json, options_md, proposal_rev FROM hive_decisions WHERE id = ?",
                                   (d_dup["id"],)).fetchone()
         self.assertEqual(after_json["options_md"], "")
         self.assertEqual(after_json["proposal_rev"], 3)
 
-        #    (h) Stale expected_proposal_rev returns HTTP 409 with code='revision_mismatch' and fresh decision
-        req_409 = urllib.request.Request(
-            "http://127.0.0.1:%d/api/decision" % srv.server_port,
-            data=json.dumps({"id": d_dup["id"], "status": "approved", "reply": "ok", "expected_proposal_rev": 1}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with self.assertRaises(urllib.error.HTTPError) as cctx:
-            urllib.request.urlopen(req_409)
-        self.assertEqual(cctx.exception.code, 409)
-        body_409 = json.loads(cctx.exception.read().decode())
-        self.assertEqual(body_409["code"], "revision_mismatch")
-        self.assertEqual(body_409["decision"]["proposal_rev"], 3)
+        #    (h) Stale or missing expected_proposal_rev (when proposal_rev > 1) returns HTTP 409 with code='revision_mismatch'
+        for bad_payload in (
+            {"id": d_dup["id"], "status": "approved", "reply": "ok", "expected_proposal_rev": 1},
+            {"id": d_dup["id"], "status": "approved", "reply": "ok"},
+        ):
+            req_409 = urllib.request.Request(
+                "http://127.0.0.1:%d/api/decision" % srv.server_port,
+                data=json.dumps(bad_payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cctx:
+                urllib.request.urlopen(req_409)
+            self.assertEqual(cctx.exception.code, 409)
+            body_409 = json.loads(cctx.exception.read().decode())
+            self.assertEqual(body_409["code"], "revision_mismatch")
+            self.assertEqual(body_409["decision"]["proposal_rev"], 3)
 
         #    (i) Approved decision rejects substantive edits and reopen via decision_update (non-substantive comment allowed);
         #        stale tab reply against an already-approved decision returns HTTP 409 ('already_resolved')
@@ -4275,7 +4324,8 @@ open(out_path, "w").write(msg)
             "UPDATE hive_decisions SET status = 'revised', overmind_reply = 'Needs smaller scope', "
             "comments_json = '[]', decided_at = 555 WHERE id = ?", (d_leg_rev["id"],))
         conn.commit()
-        upd_leg = call("decision_update", {"decision_id": d_leg_rev["id"], "summary": "Narrowed scope", "reopen": True})
+        upd_leg = call("decision_update", {"decision_id": d_leg_rev["id"], "summary": "Narrowed scope",
+                                           "reopen": True, "expected_revision": d_leg_rev["revision"]})
         self.assertFalse(upd_leg["isError"], upd_leg)
         leg_after = get_json("/api/decision?id=%d" % d_leg_rev["id"])
         self.assertEqual(leg_after["status"], "open")
@@ -4431,6 +4481,20 @@ const notPrefOpts = evo.parseOptions({
 });
 if (notPrefOpts.some(o => o.recommended)) {
   throw new Error('not preferred / should be rejected misclassified as recommended: ' + JSON.stringify(notPrefOpts));
+}
+const noLongerOpts = evo.parseOptions({
+  options_md: '- **Option A (no longer recommended)**: Old.\n- **Option B**: New.',
+  recommendation: 'Go with Option B.',
+});
+if (noLongerOpts[0].recommended || !noLongerOpts[1].recommended) {
+  throw new Error('no longer recommended misclassified: ' + JSON.stringify(noLongerOpts));
+}
+const notCurrOpts = evo.parseOptions({
+  options_md: '- **Option A (not currently recommended)**: Old.\n- **Option B**: New.',
+  recommendation: 'Go with Option B.',
+});
+if (notCurrOpts[0].recommended || !notCurrOpts[1].recommended) {
+  throw new Error('not currently recommended misclassified: ' + JSON.stringify(notCurrOpts));
 }
 // Ordinary prose ("Option A is cheaper.") must NOT become a duplicate Option A card; duplicate IDs fall back to raw markdown
 const proseOpts = evo.parseOptions({

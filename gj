@@ -3419,14 +3419,38 @@ def _parse_json_list(raw):
         return []
 
 
-def _norm_decision_options(options):
+DECISION_MAX_OPTIONS = 8
+DECISION_MAX_OPTION_ID = 16
+DECISION_MAX_OPTION_TITLE = 160
+DECISION_MAX_OPTION_SUMMARY = 1200
+DECISION_MAX_PROS_CONS = 8
+DECISION_MAX_BULLET = 280
+DECISION_MAX_SCOPE = 280
+DECISION_MAX_REFS = 20
+DECISION_MAX_REF_LEN = 500
+DECISION_MAX_REF_LABEL = 160
+
+
+def _norm_decision_options(options, strict=False):
     if options is None:
         return []
-    items = _parse_json_list(options) if isinstance(options, str) else (options if isinstance(options, list) else [])
+    if isinstance(options, str):
+        items = _parse_json_list(options)
+    elif isinstance(options, list):
+        items = options
+    elif strict:
+        raise ValueError("options must be a list of option objects")
+    else:
+        return []
+    if strict and len(items) > DECISION_MAX_OPTIONS:
+        raise ValueError("options may contain at most %d items (got %d)" % (DECISION_MAX_OPTIONS, len(items)))
     out, seen_ids = [], set()
 
     def _alloc_id(preferred):
-        cand = str(preferred or "").strip()[:16]
+        raw_id = str(preferred or "").strip()
+        if strict and len(raw_id) > DECISION_MAX_OPTION_ID:
+            raise ValueError("option id exceeds %d characters" % DECISION_MAX_OPTION_ID)
+        cand = raw_id[:DECISION_MAX_OPTION_ID]
         if cand and cand.upper() not in seen_ids:
             seen_ids.add(cand.upper())
             return cand
@@ -3442,17 +3466,45 @@ def _norm_decision_options(options):
         seen_ids.add(tag)
         return tag
 
-    for i, item in enumerate(items[:8]):
+    for i, item in enumerate(items[:DECISION_MAX_OPTIONS]):
         if not isinstance(item, dict):
+            if strict:
+                raise ValueError("each option must be an object")
             continue
-        title = str(item.get("title") or "").strip()[:160]
-        summary = str(item.get("summary") or "").strip()[:1200]
+        raw_title = str(item.get("title") or "").strip()
+        raw_summary = str(item.get("summary") or "").strip()
+        if strict and len(raw_title) > DECISION_MAX_OPTION_TITLE:
+            raise ValueError("option title exceeds %d characters" % DECISION_MAX_OPTION_TITLE)
+        if strict and len(raw_summary) > DECISION_MAX_OPTION_SUMMARY:
+            raise ValueError("option summary exceeds %d characters" % DECISION_MAX_OPTION_SUMMARY)
+        title = raw_title[:DECISION_MAX_OPTION_TITLE]
+        summary = raw_summary[:DECISION_MAX_OPTION_SUMMARY]
         if not title and not summary:
+            if strict:
+                raise ValueError("each option requires a non-empty title or summary")
             continue
         opt_id = _alloc_id(item.get("id") or chr(65 + i))
-        pros = [str(x).strip()[:280] for x in (item.get("pros") or []) if isinstance(x, (str, int, float)) and str(x).strip()][:8]
-        cons = [str(x).strip()[:280] for x in (item.get("cons") or []) if isinstance(x, (str, int, float)) and str(x).strip()][:8]
-        scope = str(item.get("scope") or "").strip()[:280]
+        raw_pros = item.get("pros") or []
+        raw_cons = item.get("cons") or []
+        if strict:
+            if not isinstance(raw_pros, list) or len(raw_pros) > DECISION_MAX_PROS_CONS:
+                raise ValueError("option pros must be a list of at most %d items" % DECISION_MAX_PROS_CONS)
+            if not isinstance(raw_cons, list) or len(raw_cons) > DECISION_MAX_PROS_CONS:
+                raise ValueError("option cons must be a list of at most %d items" % DECISION_MAX_PROS_CONS)
+            for label_k, arr in (("pro", raw_pros), ("con", raw_cons)):
+                for x in arr:
+                    if not isinstance(x, (str, int, float)):
+                        raise ValueError("option %s entries must be strings" % label_k)
+                    if len(str(x).strip()) > DECISION_MAX_BULLET:
+                        raise ValueError("option %s entry exceeds %d characters" % (label_k, DECISION_MAX_BULLET))
+        pros = [str(x).strip()[:DECISION_MAX_BULLET] for x in (raw_pros if isinstance(raw_pros, list) else [])
+                if isinstance(x, (str, int, float)) and str(x).strip()][:DECISION_MAX_PROS_CONS]
+        cons = [str(x).strip()[:DECISION_MAX_BULLET] for x in (raw_cons if isinstance(raw_cons, list) else [])
+                if isinstance(x, (str, int, float)) and str(x).strip()][:DECISION_MAX_PROS_CONS]
+        raw_scope = str(item.get("scope") or "").strip()
+        if strict and len(raw_scope) > DECISION_MAX_SCOPE:
+            raise ValueError("option scope exceeds %d characters" % DECISION_MAX_SCOPE)
+        scope = raw_scope[:DECISION_MAX_SCOPE]
         out.append({
             "id": opt_id,
             "title": title,
@@ -3465,14 +3517,26 @@ def _norm_decision_options(options):
     return out
 
 
-def _norm_decision_refs(source_refs):
+def _norm_decision_refs(source_refs, strict=False):
     if source_refs is None:
         return []
-    items = _parse_json_list(source_refs) if isinstance(source_refs, str) else (source_refs if isinstance(source_refs, list) else [])
+    if isinstance(source_refs, str):
+        items = _parse_json_list(source_refs)
+    elif isinstance(source_refs, list):
+        items = source_refs
+    elif strict:
+        raise ValueError("source_refs must be a list")
+    else:
+        return []
+    if strict and len(items) > DECISION_MAX_REFS:
+        raise ValueError("source_refs may contain at most %d items (got %d)" % (DECISION_MAX_REFS, len(items)))
     out = []
-    for item in items[:20]:
+    for item in items[:DECISION_MAX_REFS]:
         if isinstance(item, str):
-            raw_ref = item.strip()[:500]
+            raw_ref = item.strip()
+            if strict and len(raw_ref) > DECISION_MAX_REF_LEN:
+                raise ValueError("source_ref exceeds %d characters" % DECISION_MAX_REF_LEN)
+            raw_ref = raw_ref[:DECISION_MAX_REF_LEN]
             if not raw_ref:
                 continue
             if PR_RE.search(raw_ref):
@@ -3483,10 +3547,15 @@ def _norm_decision_refs(source_refs):
                 kind = "doc"
             else:
                 kind = "commit"
-            out.append({"kind": kind, "label": Path(raw_ref).name if kind == "doc" else raw_ref[:160], "ref": raw_ref})
+            out.append({"kind": kind, "label": Path(raw_ref).name if kind == "doc" else raw_ref[:DECISION_MAX_REF_LABEL], "ref": raw_ref})
         elif isinstance(item, dict):
-            ref = str(item.get("ref") or item.get("url") or item.get("path") or "").strip()[:500]
+            raw_ref = str(item.get("ref") or item.get("url") or item.get("path") or "").strip()
+            if strict and len(raw_ref) > DECISION_MAX_REF_LEN:
+                raise ValueError("source_ref ref exceeds %d characters" % DECISION_MAX_REF_LEN)
+            ref = raw_ref[:DECISION_MAX_REF_LEN]
             if not ref:
+                if strict:
+                    raise ValueError("each source_ref requires a non-empty ref")
                 continue
             kind = str(item.get("kind") or "").strip().lower()
             if kind not in DECISION_REF_KINDS:
@@ -3500,10 +3569,15 @@ def _norm_decision_refs(source_refs):
                     kind = "task"
                 else:
                     kind = "commit"
-            label = str(item.get("label") or "").strip()[:160]
+            raw_label = str(item.get("label") or "").strip()
+            if strict and len(raw_label) > DECISION_MAX_REF_LABEL:
+                raise ValueError("source_ref label exceeds %d characters" % DECISION_MAX_REF_LABEL)
+            label = raw_label[:DECISION_MAX_REF_LABEL]
             if not label:
-                label = Path(ref).name if kind == "doc" else ref[:160]
+                label = Path(ref).name if kind == "doc" else ref[:DECISION_MAX_REF_LABEL]
             out.append({"kind": kind, "label": label, "ref": ref})
+        elif strict:
+            raise ValueError("source_refs entries must be objects or strings")
     return out
 
 
@@ -3610,7 +3684,7 @@ def _resolve_doc_candidate(raw_ref, repo_root="", spec_paths=(), entries=None):
     if ".." in Path(ref).parts:
         return ""
 
-    norm_rel = ref.lstrip("./")
+    norm_rel = Path(ref).as_posix()
     if "/" in norm_rel:
         # Qualified relative path: require exact suffix match in spec_paths (no basename fallback).
         tail = "/" + norm_rel
@@ -3836,7 +3910,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         matches = []
         if swarm_repo_slug:
             matches = [p for p in cands if (p.get("repo") or "").lower() == swarm_repo_slug.lower()]
-        if not matches and swarm_effort_ids:
+        elif swarm_effort_ids:
             matches = [p for p in cands if p.get("effort_id") in swarm_effort_ids]
         if len(matches) == 1:
             add_pr_row(matches[0], label_override=label_override)
@@ -3957,8 +4031,8 @@ def hive_decision_open(conn, swarm_ref, title, context_md, options_md="", recomm
     if not title or not (context_md or "").strip():
         raise ValueError("decision title and context_md are required")
     tid = _resolve_task_id(conn, sw, task_id)
-    norm_opts = _norm_decision_options(options)
-    norm_refs = _norm_decision_refs(source_refs)
+    norm_opts = _norm_decision_options(options, strict=True)
+    norm_refs = _norm_decision_refs(source_refs, strict=True)
     t = now()
     did = conn.execute(
         "INSERT INTO hive_decisions(swarm_id, task_id, title, summary, context_md, current_md, "
@@ -3987,6 +4061,12 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                 code="already_resolved",
             )
         cur_prop_rev = int(row["proposal_rev"] or 1)
+        if status != "discussing" and cur_prop_rev > 1 and expected_proposal_rev is None:
+            raise DecisionConflictError(
+                "decision #%s was revised (rev %d); reload and pass expected_proposal_rev=%d before deciding"
+                % (decision_id, cur_prop_rev, cur_prop_rev),
+                code="revision_mismatch",
+            )
         if expected_proposal_rev is not None and int(expected_proposal_rev) != cur_prop_rev:
             raise DecisionConflictError(
                 "decision #%s was revised (rev %d != %d); reload and review before deciding"
@@ -4020,7 +4100,7 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
 
 def hive_decision_update(conn, decision_id, comment="", author="overlord", title=None, summary=None,
                          context_md=None, current_md=None, options=None, options_md=None,
-                         recommendation=None, source_refs=None, reopen=False):
+                         recommendation=None, source_refs=None, reopen=False, expected_revision=None):
     ensure_hive_schema(conn)
     clean_comment = (comment or "").strip()
     clean_author = (author or "overlord").strip() or "overlord"
@@ -4036,6 +4116,19 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
             raise ValueError("no decision #%s" % decision_id)
         if row["status"] in ("approved", "rejected") and (substantive or reopen):
             raise ValueError("cannot modify or reopen a %s decision; open a new decision instead" % row["status"])
+        cur_rev = int(row["revision"] or 1)
+        if (substantive or reopen) and expected_revision is None:
+            raise DecisionConflictError(
+                "expected_revision (currently %d) is required when modifying or reopening decision #%s"
+                % (cur_rev, decision_id),
+                code="revision_mismatch",
+            )
+        if expected_revision is not None and int(expected_revision) != cur_rev:
+            raise DecisionConflictError(
+                "decision #%s changed concurrently (revision %d != %d); reload before updating"
+                % (decision_id, cur_rev, int(expected_revision)),
+                code="revision_mismatch",
+            )
         updates, params = [], []
         if title is not None:
             clean_title = str(title).strip()
@@ -4057,7 +4150,7 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
             params.append(str(current_md).strip())
         if options is not None:
             updates.append("options_json = ?")
-            params.append(json.dumps(_norm_decision_options(options), ensure_ascii=False))
+            params.append(json.dumps(_norm_decision_options(options, strict=True), ensure_ascii=False))
             if options_md is None:
                 updates.append("options_md = ''")
         if options_md is not None:
@@ -4070,7 +4163,7 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
             params.append(str(recommendation).strip())
         if source_refs is not None:
             updates.append("source_refs_json = ?")
-            params.append(json.dumps(_norm_decision_refs(source_refs), ensure_ascii=False))
+            params.append(json.dumps(_norm_decision_refs(source_refs, strict=True), ensure_ascii=False))
         did_reopen = bool(reopen and row["status"] in ("discussing", "revised"))
         if clean_comment or (did_reopen and row["overmind_reply"]):
             comments = _parse_json_list(row["comments_json"])
@@ -5098,7 +5191,8 @@ def cmd_decision_wait(args):
         else:
             moved = (row["status"] != "open") if row["status"] != "discussing" else (decided > 0)
         if moved:
-            print("Decision #%d (%s) -> %s (decided_at=%.3f)" % (did, row["title"], row["status"], decided))
+            print("Decision #%d (%s) -> %s (revision=%d, decided_at=%.3f)" % (
+                did, row["title"], row["status"], int(row["revision"] or 1), decided))
             if row["overmind_reply"]:
                 print("\nOvermind reply:\n%s" % row["overmind_reply"])
             return
@@ -5177,7 +5271,7 @@ def cmd_hive(args):
             print("  ! signal #%d [%s] %s->%s: %s" % (
                 sig["id"], sig["kind"], sig["from_agent"], sig["to_agent"], clip(sig["body"], 100)))
         for dec in s["open_decisions"]:
-            print("  ? decision #%d [%s]: %s" % (dec["id"], dec["status"], dec["title"]))
+            print("  ? decision #%d [%s rev %d]: %s" % (dec["id"], dec["status"], int(dec.get("proposal_rev") or 1), dec["title"]))
 
 
 def cmd_spawn(args):
@@ -5217,7 +5311,8 @@ def cmd_kill_drone(args):
 def cmd_decide(args):
     conn = db()
     try:
-        dec = hive_decision_reply(conn, args.decision_id, args.status, reply=args.reply or "")
+        dec = hive_decision_reply(conn, args.decision_id, args.status, reply=args.reply or "",
+                                  expected_proposal_rev=getattr(args, "proposal_rev", None))
     except ValueError as ex:
         sys.exit("gj: %s" % ex)
     print("gj: decision #%d -> %s" % (dec["id"], dec["status"]))
@@ -5605,16 +5700,17 @@ MCP_TOOLS = [
                 "current_md": {"type": "string", "description": "Optional brief summary of the current design/behavior being changed."},
                 "options": {
                     "type": "array",
+                    "maxItems": DECISION_MAX_OPTIONS,
                     "description": "Structured options (preferred over options_md) for scannable comparison cards.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "string", "description": "Short label such as 'A', 'B', 'C'."},
-                            "title": {"type": "string", "description": "Concise option name."},
-                            "summary": {"type": "string", "description": "1-2 plain-English sentences explaining the approach."},
-                            "pros": {"type": "array", "items": {"type": "string"}, "description": "2-4 short benefits."},
-                            "cons": {"type": "array", "items": {"type": "string"}, "description": "1-4 short tradeoffs or risks."},
-                            "scope": {"type": "string", "description": "Optional short effort/blast-radius note."},
+                            "id": {"type": "string", "maxLength": DECISION_MAX_OPTION_ID, "description": "Short label such as 'A', 'B', 'C'."},
+                            "title": {"type": "string", "maxLength": DECISION_MAX_OPTION_TITLE, "description": "Concise option name."},
+                            "summary": {"type": "string", "maxLength": DECISION_MAX_OPTION_SUMMARY, "description": "1-2 plain-English sentences explaining the approach."},
+                            "pros": {"type": "array", "maxItems": DECISION_MAX_PROS_CONS, "items": {"type": "string", "maxLength": DECISION_MAX_BULLET}, "description": "2-4 short benefits."},
+                            "cons": {"type": "array", "maxItems": DECISION_MAX_PROS_CONS, "items": {"type": "string", "maxLength": DECISION_MAX_BULLET}, "description": "1-4 short tradeoffs or risks."},
+                            "scope": {"type": "string", "maxLength": DECISION_MAX_SCOPE, "description": "Optional short effort/blast-radius note."},
                             "recommended": {"type": "boolean", "description": "True on the single recommended option."},
                         },
                         "required": ["title", "summary"],
@@ -5625,13 +5721,14 @@ MCP_TOOLS = [
                 "recommendation": {"type": "string", "description": "Short plain-English recommendation and key reason."},
                 "source_refs": {
                     "type": "array",
+                    "maxItems": DECISION_MAX_REFS,
                     "description": "Where this decision comes from: design docs, PR URLs, task IDs, commits, or reference URLs.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "kind": {"type": "string", "enum": list(DECISION_REF_KINDS)},
-                            "label": {"type": "string", "description": "Human-readable chip label."},
-                            "ref": {"type": "string", "description": "File path (.md/.txt), PR URL/#N, task ID, commit SHA, or URL."},
+                            "label": {"type": "string", "maxLength": DECISION_MAX_REF_LABEL, "description": "Human-readable chip label."},
+                            "ref": {"type": "string", "maxLength": DECISION_MAX_REF_LEN, "description": "File path (.md/.txt), PR URL/#N, task ID, commit SHA, or URL."},
                         },
                         "required": ["kind", "ref"],
                         "additionalProperties": False,
@@ -5667,16 +5764,17 @@ MCP_TOOLS = [
                 "current_md": {"type": "string"},
                 "options": {
                     "type": "array",
+                    "maxItems": DECISION_MAX_OPTIONS,
                     "description": "Updated structured options array.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "string"},
-                            "title": {"type": "string"},
-                            "summary": {"type": "string"},
-                            "pros": {"type": "array", "items": {"type": "string"}},
-                            "cons": {"type": "array", "items": {"type": "string"}},
-                            "scope": {"type": "string"},
+                            "id": {"type": "string", "maxLength": DECISION_MAX_OPTION_ID},
+                            "title": {"type": "string", "maxLength": DECISION_MAX_OPTION_TITLE},
+                            "summary": {"type": "string", "maxLength": DECISION_MAX_OPTION_SUMMARY},
+                            "pros": {"type": "array", "maxItems": DECISION_MAX_PROS_CONS, "items": {"type": "string", "maxLength": DECISION_MAX_BULLET}},
+                            "cons": {"type": "array", "maxItems": DECISION_MAX_PROS_CONS, "items": {"type": "string", "maxLength": DECISION_MAX_BULLET}},
+                            "scope": {"type": "string", "maxLength": DECISION_MAX_SCOPE},
                             "recommended": {"type": "boolean"},
                         },
                         "required": ["title", "summary"],
@@ -5687,19 +5785,21 @@ MCP_TOOLS = [
                 "recommendation": {"type": "string"},
                 "source_refs": {
                     "type": "array",
+                    "maxItems": DECISION_MAX_REFS,
                     "description": "Updated provenance refs array.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "kind": {"type": "string", "enum": list(DECISION_REF_KINDS)},
-                            "label": {"type": "string"},
-                            "ref": {"type": "string"},
+                            "label": {"type": "string", "maxLength": DECISION_MAX_REF_LABEL},
+                            "ref": {"type": "string", "maxLength": DECISION_MAX_REF_LEN},
                         },
                         "required": ["kind", "ref"],
                         "additionalProperties": False,
                     },
                 },
                 "reopen": {"type": "boolean", "description": "Set true to move a discussing/revised decision back to 'open'."},
+                "expected_revision": {"type": "integer", "description": "Current decision revision (required when modifying fields or setting reopen=true)."},
             },
             "required": ["decision_id"],
             "additionalProperties": False,
@@ -5820,6 +5920,7 @@ def _mcp_hive_call(name, args):
                 options=args.get("options"), options_md=args.get("options_md"),
                 recommendation=args.get("recommendation"), source_refs=args.get("source_refs"),
                 reopen=bool(args.get("reopen", False)),
+                expected_revision=args.get("expected_revision"),
             )
         elif name == "report_post":
             res = hive_report_post(
@@ -6600,13 +6701,18 @@ async function submitDecision(id, status, btn) {
     savedRow = saved;
     const existing = hiveData && Array.isArray(hiveData.open_decisions)
       ? hiveData.open_decisions.find(x => String(x.id) === key) : null;
-    const staleByRev = !!(saved && saved.revision != null && existing && existing.revision != null
-      && Number(existing.revision) > Number(saved.revision));
-    const staleByTime = !!(saved && saved.revision == null && saved.decided_at && existing && existing.decided_at
-      && Number(existing.decided_at) > Number(saved.decided_at));
+    const recentMatch = hiveData && Array.isArray(hiveData.recent_decisions)
+      ? hiveData.recent_decisions.find(x => String(x.id) === key) : null;
+    const activeCopy = HiveUI.evolution && HiveUI.evolution.activeDecision
+      ? HiveUI.evolution.activeDecision(id) : null;
+    const knownCopies = [existing, recentMatch, activeCopy].filter(Boolean);
+    const staleByRev = !!(saved && saved.revision != null
+      && knownCopies.some(c => c.revision != null && Number(c.revision) > Number(saved.revision)));
+    const staleByTime = !!(saved && saved.revision == null && saved.decided_at
+      && knownCopies.some(c => c.decided_at && Number(c.decided_at) > Number(saved.decided_at)));
     const stale = staleByRev || staleByTime;
     wasStale = stale;
-    if (!isQuick) {
+    if (!isQuick && (!stale || status === 'discussing')) {
       const cur = document.querySelector(`[data-dec-input="${id}"]`);
       if (cur && cur.value === rawReply) cur.value = '';
       if (inp && inp !== cur && inp.value === rawReply) inp.value = '';
@@ -6960,11 +7066,12 @@ def hive_notify_once(conn, seen_dec, seen_sig, notify=_notify_macos):
         return 0
     sent = 0
     for r in conn.execute(
-            "SELECT d.id, d.title, w.name FROM hive_decisions d JOIN hive_swarms w ON w.id = d.swarm_id "
+            "SELECT d.id, d.title, d.proposal_rev, w.name FROM hive_decisions d JOIN hive_swarms w ON w.id = d.swarm_id "
             "WHERE d.status = 'open' ORDER BY d.id"):
-        if r["id"] not in seen_dec:
+        key = (r["id"], int(r["proposal_rev"] or 1))
+        if key not in seen_dec:
             if notify("Evolution Chamber · %s" % r["name"], "#%d: %s" % (r["id"], r["title"])) is not False:
-                seen_dec.add(r["id"])
+                seen_dec.add(key)
                 sent += 1
     for r in conn.execute(
             "SELECT s.id, s.kind, s.from_agent, s.body, w.name FROM hive_signals s JOIN hive_swarms w ON w.id = s.swarm_id "
@@ -6993,7 +7100,8 @@ def cmd_serve(args):
 
         seen_dec, seen_sig = set(), set()
         if hive_tables_exist(conn):
-            seen_dec.update(r[0] for r in conn.execute("SELECT id FROM hive_decisions WHERE status = 'open'"))
+            seen_dec.update((r[0], int(r[1] or 1)) for r in conn.execute(
+                "SELECT id, proposal_rev FROM hive_decisions WHERE status = 'open'"))
             seen_sig.update(r[0] for r in conn.execute(
                 "SELECT id FROM hive_signals WHERE resolved_at IS NULL AND (to_agent = 'overmind' OR kind = 'ESCALATE')"))
 
@@ -7535,6 +7643,7 @@ def main(argv=None):
     p.add_argument("decision_id", type=int)
     p.add_argument("status", choices=HIVE_DECISION_STATUSES)
     p.add_argument("--reply", default="")
+    p.add_argument("--proposal-rev", type=int, default=None, help="expected proposal_rev (required when decision has been revised)")
     p.set_defaults(fn=cmd_decide)
 
     p = sub.add_parser("decision-wait", help="wait for Overmind reply on an Evolution Chamber decision")

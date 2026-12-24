@@ -102,5 +102,5 @@ Evolution Chamber decisions are **human design reviews**, not raw agent dumps. W
    - `recommendation`: 1–2 plain sentences stating which option you recommend and the main reason.
    - `task_id`: originating or blocked task ID.
    - `source_refs`: explicit provenance links (`[{"kind": "doc", "label": "Design plan", "ref": "<path.md>"}, {"kind": "pr", "ref": "<pr-url>"}, {"kind": "task", "ref": "#15"}]`) so the Overmind can trace where the design came from and open `.md` docs directly inside the Evolution Chamber.
-2. Park the blocked slice and run `gj decision-wait <id>` as a background command (`WaitMsBeforeAsync: 500`). For follow-up rounds after a `discussing` reply, respond inside the thread using `decision_update(decision_id=..., comment=..., reopen=...)` (updating `options`/`summary` if revised), then wait again with `--since <decided_at>`.
+2. Park the blocked slice and run `gj decision-wait <id>` as a background command (`WaitMsBeforeAsync: 500`). For follow-up rounds after a `discussing` or `revised` reply, respond inside the thread using `decision_update(decision_id=..., comment=..., reopen=..., expected_revision=<rev>)` (pass `expected_revision` whenever revising fields or reopening), then wait again with `--since <decided_at>`.
 3. Keep working on unblocked slices until the Overmind replies in the Hive UI (`http://gj.localhost:7777/#hive`).

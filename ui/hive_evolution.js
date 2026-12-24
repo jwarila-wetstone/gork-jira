@@ -91,7 +91,7 @@
 
     // Explicit affirmative recommendation check: exclude negated headers and require affirmative recommendation language.
     function headerNegated(h) {
-      return /\b(?:not|never|non[-\s]?|un)\s*(?:recommended|preferred|rec)\b|\b(?:avoid|reject(?:ed)?|do\s+not\s+(?:use|pick|choose))\b/i.test(h);
+      return /\b(?:not(?:\s+(?:currently|anymore|yet|really))?|no\s+longer|never|non[-\s]?|un)\s*(?:recommended|preferred|rec)\b|\b(?:recommended|preferred)\s+(?:no\s+longer|not|never)\b|\b(?:avoid|reject(?:ed)?|deprecated|obsolete|superseded|do\s+not\s+(?:use|pick|choose))\b/i.test(h);
     }
     function headerRecommended(h) {
       if (headerNegated(h)) return false;
@@ -221,6 +221,16 @@
       return Number(incoming.decided_at) >= Number(current.decided_at);
     }
     return true;
+  }
+
+  function activeDecision(id) {
+    if (!active || active.id !== String(id) || !active.dec) return null;
+    return {
+      id: active.id,
+      status: active.dec.status,
+      revision: active.dec.revision != null ? Number(active.dec.revision) : null,
+      decided_at: active.dec.decided_at != null ? Number(active.dec.decided_at) : null,
+    };
   }
 
   function activeOpenDecision() {
@@ -595,6 +605,7 @@
         }
       }
 
+      const gridScroll = bodyEl.querySelector('.z-evo-grid')?.scrollTop || 0;
       const mainScroll = bodyEl.querySelector('.z-evo-main')?.scrollTop || 0;
       const docScroll = bodyEl.querySelector('.z-evo-doc-scroll')?.scrollTop || 0;
       const railScroll = bodyEl.querySelector('.z-evo-rail')?.scrollTop || 0;
@@ -606,9 +617,11 @@
       if (force || grid !== session.lastMainSig) {
         bodyEl.innerHTML = grid;
         session.lastMainSig = grid;
+        const g = bodyEl.querySelector('.z-evo-grid');
         const m = bodyEl.querySelector('.z-evo-main');
         const ds = bodyEl.querySelector('.z-evo-doc-scroll');
         const rl = bodyEl.querySelector('.z-evo-rail');
+        if (g && gridScroll) g.scrollTop = gridScroll;
         if (m && mainScroll) m.scrollTop = mainScroll;
         if (ds && docScroll) ds.scrollTop = docScroll;
         if (rl && railScroll) rl.scrollTop = railScroll;
@@ -871,6 +884,6 @@
 
   HiveUI.evolution = {
     open, close, sync, onDecided, onConflict, clearDraft, pruneDrafts,
-    selectedReply, isOpenFor, currentProposalRev, activeOpenDecision, keepActiveOpen, parseOptions,
+    selectedReply, isOpenFor, currentProposalRev, activeDecision, activeOpenDecision, keepActiveOpen, parseOptions,
   };
 })();
