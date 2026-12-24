@@ -5634,16 +5634,26 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             self.assertTrue(g_pair["changed_since_last_report"])
             self.assertFalse(g_pair["skip_hourly"])
             self.assertFalse(g_pair["skip_meta"])
-            # Legacy snapshot_at=0 with NULL rev falls back to last_report_at (clock[0]+5 >= last_activity)
+            # Legacy snapshot_at=0 with NULL rev falls back to last_report_at + baseline rev 1;
+            # bumping activity_rev (e.g. reassigning one of two parked PRs) immediately wakes it
             conn.execute(
-                "UPDATE hive_swarms SET last_report_at = ?, last_report_snapshot_at = 0, last_report_activity_rev = NULL, "
-                "last_meta_at = 0, last_meta_snapshot_at = 0, last_meta_activity_rev = NULL WHERE id = ?",
+                "UPDATE hive_swarms SET activity_rev = 1, last_report_at = ?, last_report_snapshot_at = 0, "
+                "last_report_activity_rev = NULL, last_meta_at = 0, last_meta_snapshot_at = 0, "
+                "last_meta_activity_rev = NULL WHERE id = ?",
                 (clock[0] + 5, sw_pc["id"]),
             )
             conn.commit()
             g_leg = gj.hive_status_data(conn, swarm_ref="pair-check")["swarms"][0]["report_gate"]
             self.assertFalse(g_leg["changed_since_last_report"])
             self.assertTrue(g_leg["skip_hourly"])
+            # ensure_hive_schema backfills legacy NULL report rev to baseline 1, and rev bump wakes reporting
+            gj.ensure_hive_schema(conn)
+            self.assertEqual(gj.hive_get_swarm(conn, "pair-check")["last_report_activity_rev"], 1)
+            conn.execute("UPDATE hive_swarms SET activity_rev = 2 WHERE id = ?", (sw_pc["id"],))
+            conn.commit()
+            g_leg_bump = gj.hive_status_data(conn, swarm_ref="pair-check")["swarms"][0]["report_gate"]
+            self.assertTrue(g_leg_bump["changed_since_last_report"])
+            self.assertFalse(g_leg_bump["skip_hourly"])
 
             # 14. Reassigning a PR via add_pr wakes BOTH original and destination swarms; failed drone rollback bumps activity_rev
             gj.hive_swarm_create(conn, "sw-src", goal="src", repo_root=str(self.repo))
@@ -5673,6 +5683,60 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             self.assertGreater(gj.hive_get_swarm(conn, "sw-src")["activity_rev"], src_rev_before)
             self.assertGreater(gj.hive_get_swarm(conn, "sw-dst")["activity_rev"], dst_rev_before)
 
+            # Deleting and recreating a PR resets sync_ver=0, but new row_gen prevents a stale OPEN fetch from overwriting MERGED
+            real_fetch_pr2 = gj.fetch_pr
+            try:
+                u_gen = gj.add_pr(conn, e_dst, "https://github.com/o/r/pull/302")
+                conn.commit()
+                ev_gen_started = threading.Event()
+                ev_gen_recreated = threading.Event()
+                gen_calls = [0]
+
+                def _fetch_gen(url):
+                    gen_calls[0] += 1
+                    if gen_calls[0] == 1:
+                        ev_gen_started.set()
+                        ev_gen_recreated.wait(timeout=5)
+                        return (url, {
+                            "title": "Stale OPEN", "state": "OPEN", "isDraft": False, "reviewDecision": "REVIEW_REQUIRED",
+                            "mergeable": "MERGEABLE", "autoMergeRequest": None,
+                            "updatedAt": "1970-01-01T00:01:00Z", "closedAt": None, "statusCheckRollup": [],
+                        })
+                    return (url, {
+                        "title": "Fresh MERGED", "state": "MERGED", "isDraft": False, "reviewDecision": "APPROVED",
+                        "mergeable": "", "autoMergeRequest": None,
+                        "updatedAt": "1970-01-01T00:02:00Z", "closedAt": "1970-01-01T00:02:00Z", "statusCheckRollup": [],
+                    })
+
+                gj.fetch_pr = _fetch_gen
+                gen_errs = []
+
+                def _gen_worker():
+                    c_g = sqlite3.connect(str(gj.DB_PATH), timeout=10)
+                    c_g.row_factory = sqlite3.Row
+                    try:
+                        gj.sync_prs(c_g, [u_gen])
+                    except Exception as ex:
+                        gen_errs.append(ex)
+                    finally:
+                        c_g.close()
+
+                tg = threading.Thread(target=_gen_worker)
+                tg.start()
+                ev_gen_started.wait(timeout=5)
+                conn.execute("DELETE FROM prs WHERE url = ?", (u_gen,))
+                conn.commit()
+                gj.add_pr(conn, e_dst, u_gen)
+                conn.execute("UPDATE prs SET state='MERGED', sync_ver=0 WHERE url = ?", (u_gen,))
+                conn.commit()
+                ev_gen_recreated.set()
+                tg.join(timeout=10)
+                self.assertEqual(gen_errs, [])
+                self.assertEqual(conn.execute("SELECT state FROM prs WHERE url = ?", (u_gen,)).fetchone()["state"], "MERGED")
+                self.assertGreaterEqual(gen_calls[0], 2)
+            finally:
+                gj.fetch_pr = real_fetch_pr2
+
             # _rollback_reservation deleting a failed launch reservation bumps swarm activity_rev
             sw_rb = gj.hive_get_swarm(conn, "sw-src")
             rb_rev_before = sw_rb["activity_rev"]
@@ -5686,10 +5750,12 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             gj._rollback_reservation(conn, tid_rb, tok_rb, None, "spawn failed")
             self.assertGreater(gj.hive_get_swarm(conn, "sw-src")["activity_rev"], rb_rev_before)
 
-            # 15. Deferred BEGIN read snapshot captures snapshot_at AFTER first DB read (no spurious re-report)
+            # 15. Deferred BEGIN read snapshot captures top-level `now` BEFORE first read (for swarm-wait --since)
+            #     and `report_gate.snapshot_at` AFTER first read (no spurious re-report)
             gj.hive_swarm_create(conn, "pin-snap", goal="pin", repo_root=str(self.repo))
             real_tables_exist = gj.hive_tables_exist
             intervened = []
+            intervene_ts = [0.0]
 
             def _intervene_once(c):
                 if c is conn and not intervened:
@@ -5697,7 +5763,7 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
                     c_other = sqlite3.connect(str(gj.DB_PATH), timeout=10)
                     c_other.row_factory = sqlite3.Row
                     try:
-                        tick()
+                        intervene_ts[0] = tick()
                         gj.hive_decision_open(c_other, "pin-snap", "Arrived before first read", "ctx")
                     finally:
                         c_other.close()
@@ -5709,6 +5775,8 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             finally:
                 gj.hive_tables_exist = real_tables_exist
             g_pin = st_pin["swarms"][0]["report_gate"]
+            self.assertLess(st_pin["now"], intervene_ts[0])
+            self.assertGreaterEqual(g_pin["snapshot_at"], intervene_ts[0])
             self.assertEqual(len(st_pin["open_decisions"]), 1)
             tick()
             gj.hive_report_post(

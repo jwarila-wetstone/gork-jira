@@ -78,7 +78,8 @@ CREATE TABLE IF NOT EXISTS prs (
     pr_updated_at  REAL NOT NULL DEFAULT 0,
     closed_at      REAL NOT NULL DEFAULT 0,    -- when it merged or closed
     synced_at      REAL NOT NULL DEFAULT 0,
-    sync_ver       INTEGER NOT NULL DEFAULT 0
+    sync_ver       INTEGER NOT NULL DEFAULT 0,
+    row_gen        TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS efforts_session ON efforts(agent, session_id);
 CREATE TABLE IF NOT EXISTS summaries (
@@ -162,6 +163,7 @@ def db():
                     ("closed_at", "REAL NOT NULL DEFAULT 0"),
                     ("review_gate_action_required", "INTEGER NOT NULL DEFAULT 0"),
                     ("sync_ver", "INTEGER NOT NULL DEFAULT 0"),
+                    ("row_gen", "TEXT NOT NULL DEFAULT ''"),
                 )
                 eff_migrations = (
                     ("stage", "TEXT NOT NULL DEFAULT ''"),
@@ -466,12 +468,14 @@ def add_pr(conn, eid, url):
     if not m:
         sys.exit("gj: not a GitHub PR url: %s" % url)
     url = "https://github.com/%s/pull/%s" % (m.group(1), m.group(2))
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     prev = conn.execute("SELECT effort_id FROM prs WHERE url = ?", (url,)).fetchone()
     prev_eid = prev["effort_id"] if prev else None
     conn.execute(
-        "INSERT INTO prs(url, effort_id, repo, number) VALUES (?, ?, ?, ?) "
+        "INSERT INTO prs(url, effort_id, repo, number, row_gen) VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(url) DO UPDATE SET effort_id = excluded.effort_id",
-        (url, eid, m.group(1), int(m.group(2))))
+        (url, eid, m.group(1), int(m.group(2)), uuid.uuid4().hex))
     if prev_eid is not None and prev_eid != eid:
         _bump_effort_swarm_activity(conn, prev_eid)
     _bump_effort_swarm_activity(conn, eid)
@@ -728,9 +732,9 @@ def sync_prs(conn, urls):
         if not pending:
             break
         ph = ",".join("?" * len(pending))
-        base_ver = {
-            r["url"]: int(r["sync_ver"] or 0)
-            for r in conn.execute("SELECT url, sync_ver FROM prs WHERE url IN (%s)" % ph, pending)
+        base_state = {
+            r["url"]: (r["row_gen"] or "", int(r["sync_ver"] or 0))
+            for r in conn.execute("SELECT url, row_gen, sync_ver FROM prs WHERE url IN (%s)" % ph, pending)
         }
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             results = list(pool.map(fetch_pr, pending))
@@ -749,10 +753,12 @@ def sync_prs(conn, urls):
                     continue
                 prev = conn.execute(
                     "SELECT effort_id, title, state, draft, review, checks, mergeable, auto_merge, "
-                    "pr_updated_at, closed_at, review_gate_action_required, sync_ver FROM prs WHERE url = ?",
+                    "pr_updated_at, closed_at, review_gate_action_required, sync_ver, row_gen FROM prs WHERE url = ?",
                     (url,),
                 ).fetchone()
-                if prev and url in base_ver and int(prev["sync_ver"] or 0) != base_ver[url]:
+                if prev is None:
+                    continue
+                if base_state.get(url) != (prev["row_gen"] or "", int(prev["sync_ver"] or 0)):
                     stale.append(url)
                     continue
                 ok_urls.add(url)
@@ -2853,10 +2859,25 @@ def ensure_hive_schema(conn):
                     if c not in cols:
                         out.append((tbl, c, decl))
             return out
-        if _missing_cols():
+        missing = _missing_cols()
+        need_rev_backfill = False
+        if not missing:
+            need_rev_backfill = conn.execute(
+                "SELECT 1 FROM hive_swarms WHERE (last_report_at > 0 AND last_report_activity_rev IS NULL) "
+                "OR (last_meta_at > 0 AND last_meta_activity_rev IS NULL) LIMIT 1"
+            ).fetchone() is not None
+        if missing or need_rev_backfill:
             with _ImmediateTx(conn):
                 for tbl, c, decl in _missing_cols():
                     conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
+                conn.execute(
+                    "UPDATE hive_swarms SET last_report_activity_rev = 1 "
+                    "WHERE last_report_at > 0 AND last_report_activity_rev IS NULL"
+                )
+                conn.execute(
+                    "UPDATE hive_swarms SET last_meta_activity_rev = 1 "
+                    "WHERE last_meta_at > 0 AND last_meta_activity_rev IS NULL"
+                )
         return
     with _ImmediateTx(conn):
         for stmt in HIVE_SCHEMA_STMTS:
@@ -5391,15 +5412,17 @@ def hive_status_data(conn, swarm_ref=None):
 
 
 def _hive_status_data_tx(conn, swarm_ref=None):
+    # Top-level `now` is captured before the read snapshot so `swarm-wait --since <now>` never misses concurrent commits.
+    wait_watermark = now()
     if not hive_tables_exist(conn):
         return {
-            "now": now(), "initialized": False,
+            "now": wait_watermark, "initialized": False,
             "summary": {"total_supply": 0, "max_supply": 0, "open_decisions": 0,
                         "open_signals": 0, "unread_reports": 0, "merge_gate_prs": 0},
             "swarms": [], "open_decisions": [], "recent_decisions": [],
             "open_signals": [], "reports": [], "ci_failures": [],
         }
-    # Captured immediately after the first read pinned the SQLite read snapshot.
+    # Captured immediately after the first read pinned the SQLite read snapshot for report_gate.snapshot_at.
     snapshot_at = now()
     if swarm_ref:
         swarms = [hive_get_swarm(conn, swarm_ref)]
@@ -5651,11 +5674,11 @@ def _hive_status_data_tx(conn, swarm_ref=None):
 
         def _report_covers_state(pub_ts, raw_snap, raw_rev):
             snap_val = float(raw_snap) if (raw_snap is not None and float(raw_snap) > 0) else (pub_ts if pub_ts > 0 else None)
-            rev_val = int(raw_rev) if raw_rev is not None else None
-            if snap_val is None and rev_val is None:
+            if snap_val is None and raw_rev is None:
                 return False
+            rev_val = int(raw_rev) if raw_rev is not None else 1
             ts_ok = (snap_val is None) or (last_activity <= snap_val)
-            rev_ok = (rev_val is None) or (cur_activity_rev <= rev_val)
+            rev_ok = cur_activity_rev <= rev_val
             return ts_ok and rev_ok
 
         hourly_covers = _report_covers_state(
@@ -5748,7 +5771,7 @@ def _hive_status_data_tx(conn, swarm_ref=None):
             ci_failures = []
 
     return {
-        "now": snapshot_at, "initialized": True,
+        "now": wait_watermark, "initialized": True,
         "summary": {
             "total_supply": total_supply,
             "max_supply": total_max,
