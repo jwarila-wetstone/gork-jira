@@ -2307,64 +2307,89 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
 const fs = require('fs');
 const vm = require('vm');
 const code = fs.readFileSync(process.argv[1], 'utf8');
-let cleanup = null, lastHtml = '';
+let cleanup = null;
 const pending = [];
+const makeDrawer = () => {
+  const mk = () => ({ innerHTML: '', hidden: false, scrollTop: 0, scrollHeight: 100, clientHeight: 100, addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; } });
+  const parts = {
+    '.z-insp-head': mk(), '.z-insp-info': mk(), '.z-insp-notes': mk(),
+    '.z-insp-notice': mk(), '.z-insp-tabs': mk(), '.z-insp-log': mk(), '[data-runtime]': mk(),
+  };
+  parts['.z-insp-tabs'].parentElement = mk();
+  parts['.z-insp-log'].firstElementChild = mk();
+  const body = Object.assign(mk(), { querySelector: s => parts[s] || null });
+  return {
+    parts, body,
+    querySelector: s => s === '.dbody' ? body : (parts[s] || null),
+    get text() { return parts['.z-insp-head'].innerHTML + parts['.z-insp-log'].innerHTML + parts['.z-insp-notice'].innerHTML; },
+  };
+};
+let drawer = makeDrawer();
 const sandbox = {
   window: {},
+  AbortController,
   document: { querySelector: () => null, addEventListener: () => {} },
   setInterval: () => 0,
   clearInterval: () => {},
   fetch: (url) => new Promise((resolve, reject) => pending.push({url, resolve, reject})),
 };
 sandbox.window.HiveHost = {
+  $: id => id === 'drawer' ? drawer : null,
   esc: s => String(s ?? ''),
   ago: () => 'now',
   prChip: () => '',
   toast: () => {},
   openDrawerHtml: (html, opts) => {
     if (cleanup) { const fn = cleanup; cleanup = null; fn(); }
-    lastHtml = html;
+    drawer = makeDrawer();
     cleanup = opts && typeof opts.onClose === 'function' ? opts.onClose : null;
   },
   closeDrawer: () => { if (cleanup) { const fn = cleanup; cleanup = null; fn(); } },
 };
 vm.runInNewContext(code, sandbox);
 const insp = sandbox.window.HiveUI.inspector;
-const okJson = (obj) => ({ ok: true, json: () => Promise.resolve(obj) });
+const okJson = (id, title, log) => ({
+  ok: true,
+  json: () => Promise.resolve({
+    id, title, log_path: '/t' + id, log,
+    events: [{ kind: 'msg', title: log, detail: '' }],
+    task: { id, swarm_name: 'hive', title, status: 'done', harness: 'codex', live: { pid_alive: false }, prs: [] },
+  }),
+});
 
 (async () => {
   // Race 1: open task 1, then immediately open task 2 while task 1 is still in flight
   const p1 = insp.open(1, sandbox.window.HiveHost);
   const p2 = insp.open(2, sandbox.window.HiveHost);
-  pending[1].resolve(okJson({ title: 'Two', log_path: '/t2', log: 'LOG2' }));
+  pending[1].resolve(okJson(2, 'Two', 'LOG2'));
   await p2;
-  if (!lastHtml.includes('LOG2')) throw new Error('expected LOG2, got: ' + lastHtml);
-  pending[0].resolve(okJson({ title: 'One', log_path: '/t1', log: 'LOG1' }));
+  if (!drawer.text.includes('LOG2')) throw new Error('expected LOG2, got: ' + drawer.text);
+  pending[0].resolve(okJson(1, 'One', 'LOG1'));
   await p1;
-  if (!lastHtml.includes('LOG2')) throw new Error('stale task 1 overwrote task 2: ' + lastHtml);
+  if (!drawer.text.includes('LOG2') || drawer.text.includes('LOG1')) throw new Error('stale task 1 overwrote task 2: ' + drawer.text);
 
   // Race 2: close and reopen same task; delayed first response must not overwrite second
   const p3 = insp.open(5, sandbox.window.HiveHost);
   if (cleanup) { const fn = cleanup; cleanup = null; fn(); }
   const p4 = insp.open(5, sandbox.window.HiveHost);
-  pending[3].resolve(okJson({ title: 'FiveNew', log_path: '/t5', log: 'NEW5' }));
+  pending[3].resolve(okJson(5, 'FiveNew', 'NEW5'));
   await p4;
-  if (!lastHtml.includes('NEW5')) throw new Error('expected NEW5, got: ' + lastHtml);
-  pending[2].resolve(okJson({ title: 'FiveOld', log_path: '/t5', log: 'OLD5' }));
+  if (!drawer.text.includes('NEW5')) throw new Error('expected NEW5, got: ' + drawer.text);
+  pending[2].resolve(okJson(5, 'FiveOld', 'OLD5'));
   await p3;
-  if (!lastHtml.includes('NEW5')) throw new Error('stale reopen overwrote NEW5: ' + lastHtml);
+  if (!drawer.text.includes('NEW5') || drawer.text.includes('OLD5')) throw new Error('stale reopen overwrote NEW5: ' + drawer.text);
 
   // HTTP 404 renders error instead of (empty)
   const pErr = insp.open(99, sandbox.window.HiveHost);
   pending[4].resolve({ ok: false, status: 404, statusText: 'Not Found', json: () => Promise.resolve({ error: 'task not found' }) });
   await pErr;
-  if (!lastHtml.includes('task not found')) throw new Error('expected 404 error, got: ' + lastHtml);
+  if (!drawer.text.includes('task not found')) throw new Error('expected 404 error, got: ' + drawer.text);
 
   // Truncated/invalid JSON on HTTP 200 renders parse error instead of (empty)
   const pBadJson = insp.open(100, sandbox.window.HiveHost);
   pending[5].resolve({ ok: true, status: 200, json: () => Promise.reject(new SyntaxError('Unexpected end of JSON input')) });
   await pBadJson;
-  if (!lastHtml.includes('Unexpected end of JSON input')) throw new Error('expected parse error, got: ' + lastHtml);
+  if (!drawer.text.includes('Unexpected end of JSON input')) throw new Error('expected parse error, got: ' + drawer.text);
   console.log('OK');
 })().catch(e => { console.error(e); process.exit(1); });
 """
@@ -2373,18 +2398,49 @@ const okJson = (obj) => ({ ok: true, json: () => Promise.resolve(obj) });
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(p.stdout.strip(), "OK")
 
+        # Malformed Claude/Codex JSON lines never crash _parse_drone_stream_line
+        for bad in (
+            '{"type":"assistant","message":"bad"}',
+            '{"type":"assistant","message":{"content":"bad"}}',
+            '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":"bad"}]}}',
+            '{"type":"item.completed","item":"bad"}',
+            '{"type":"item.completed","item":{"type":"file_change","changes":"bad"}}',
+            '{"type":"item.completed","item":{"type":"agent_message","text":123}}',
+        ):
+            sid, doing, final = gj._parse_drone_stream_line(bad)
+            self.assertIsInstance(sid, str)
+            self.assertIsInstance(doing, str)
+            self.assertIsInstance(final, str)
+
         # Race 3 & 4: summary() and Escape closeDrawer() while drone log fetch is pending must invalidate inspector
         sum_script = r"""
 const fs = require('fs'), vm = require('vm');
 const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
 const els = {}, hooks = {}, pend = [];
-const elem = (id) => els[id] ??= ({
-  value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
+const mkNode = () => ({
+  value: '', style: {}, innerHTML: '', hidden: false, scrollTop: 0, scrollHeight: 100, clientHeight: 100, disabled: false,
   classList: { add() {}, remove() {}, toggle() {} },
-  setAttribute() {}, addEventListener() {}, querySelector() { return null; },
+  setAttribute() {}, addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
 });
+const elem = (id) => {
+  if (els[id]) return els[id];
+  const node = mkNode();
+  if (id === 'drawer') {
+    const parts = {
+      '.z-insp-head': mkNode(), '.z-insp-info': mkNode(), '.z-insp-notes': mkNode(),
+      '.z-insp-notice': mkNode(), '.z-insp-tabs': mkNode(), '.z-insp-log': mkNode(), '[data-runtime]': mkNode(),
+    };
+    parts['.z-insp-tabs'].parentElement = mkNode();
+    parts['.z-insp-log'].firstElementChild = mkNode();
+    const body = Object.assign(mkNode(), { querySelector: s => parts[s] || null });
+    node.querySelector = s => s === '.dbody' ? body : (parts[s] || null);
+    node.parts = parts;
+  }
+  return (els[id] = node);
+};
 const sandbox = {
   console,
+  AbortController,
   document: { getElementById: elem, querySelectorAll: () => [], addEventListener: (n, fn) => { (hooks[n] ||= []).push(fn); }, body: elem('body') },
   location: { hash: '#hive' }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
   fetch: (url) => new Promise((resolve, reject) => pend.push({ url, respond: (body, ok = true) => resolve({ ok, json: () => Promise.resolve(body) }), reject })),
