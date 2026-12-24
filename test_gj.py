@@ -2230,6 +2230,14 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
             with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/hive_panels.js" % port) as r:
                 self.assertIn("application/javascript", r.headers["Content-Type"])
                 self.assertIn("HiveUI.panels", r.read().decode())
+            with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/sc2_drone.png" % port) as r:
+                self.assertEqual(r.headers["Content-Type"], "image/png")
+                self.assertEqual(r.headers["Cache-Control"], "public, max-age=86400")
+                self.assertTrue(r.read().startswith(b"\x89PNG"))
+            with urllib.request.urlopen("http://127.0.0.1:%d/static/hive/sc2_portrait_overlord.gif" % port) as r:
+                self.assertEqual(r.headers["Content-Type"], "image/gif")
+                self.assertEqual(r.headers["Cache-Control"], "public, max-age=86400")
+                self.assertTrue(r.read().startswith(b"GIF8"))
             for bad_path in ("/static/hive/../gj", "/static/hive/%2e%2e/gj", "/static/hive/missing.js",
                              "/static/hive/test_gj.py"):
                 with self.assertRaises(urllib.error.HTTPError) as hctx:
@@ -2246,6 +2254,10 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
             ("hive_topology.js", "application/javascript"),
             ("hive_panels.js", "application/javascript"),
             ("hive_inspector.js", "application/javascript"),
+            ("sc2_drone.png", "image/png"),
+            ("sc2_overlord.png", "image/png"),
+            ("sc2_portrait_overlord.gif", "image/gif"),
+            ("sc2_zerg_crest.png", "image/png"),
         ):
             body, ctype = gj.load_ui_asset(name)
             self.assertIsNotNone(body, name)
