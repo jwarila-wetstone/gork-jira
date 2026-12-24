@@ -54,9 +54,9 @@ Treat these as starting defaults and refine from experience over time, **except 
    )
    ```
 4. Launch your initial Drones and stay hands-on with reviews, verification, and any implementation or integration work you take directly.
-5. When parking to wait on external `codex`/`claude` Drones or Overmind replies, capture the watermark from `hive_status` (`now` field, or before launching Drones) and run one background shell (`WaitMsBeforeAsync: 500`):
-   `gj swarm-wait <swarm-name> --since <watermark>`
-   Passing `--since` ensures events between launch/inspection and starting the wait are never missed; it costs zero tokens while waiting.
+5. When parking to wait on external `codex`/`claude` Drones or Overmind replies, capture the Swarm's `activity_rev` cursor from `hive_status` (`swarms[i].activity_rev` / `report_gate.activity_rev`, captured before launching Drones) and run one background shell (`WaitMsBeforeAsync: 500`):
+   `gj swarm-wait <swarm-name> --since-rev <activity_rev>`
+   Passing `--since-rev` uses the transactional per-Swarm event sequence so concurrent commits are never missed; it costs zero tokens while waiting.
 
 ## Every Drone Brief Must Include
 

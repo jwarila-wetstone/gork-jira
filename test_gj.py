@@ -5382,32 +5382,44 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             finally:
                 gj.fetch_pr = real_fetch_pr
 
-            # 9. Snapshot race: decision arriving between hive_status() and report_post(snapshot_at=...) is NOT marked reported
+            # 9. Snapshot race: decision arriving between hive_status() and report_post(snapshot_at=..., activity_rev=...) is NOT marked reported
             gj.hive_swarm_create(conn, "snap-race", goal="snapshot race test", repo_root=str(self.repo))
             tick()
             gj.hive_decision_open(conn, "snap-race", "Decision A", "First question")
             tick()
-            snap_t = gj.hive_status_data(conn, swarm_ref="snap-race")["now"]
+            g_snap_a = gj.hive_status_data(conn, swarm_ref="snap-race")["swarms"][0]["report_gate"]
+            snap_t = g_snap_a["snapshot_at"]
+            snap_rev = g_snap_a["activity_rev"]
             # New decision arrives while Overlord is drafting its report
             tick()
             gj.hive_decision_open(conn, "snap-race", "Decision B", "Concurrent question")
             tick()
-            rep = gj.hive_report_post(conn, "hourly", "overlord:snap-race", "Summary of A", swarm_ref="snap-race", snapshot_at=snap_t)
+            rep = gj.hive_report_post(
+                conn, "hourly", "overlord:snap-race", "Summary of A", swarm_ref="snap-race",
+                snapshot_at=snap_t, activity_rev=snap_rev,
+            )
             self.assertEqual(rep["snapshot_at"], snap_t)
+            self.assertEqual(rep["activity_rev"], snap_rev)
             g_race = gj.hive_status_data(conn, swarm_ref="snap-race")["swarms"][0]["report_gate"]
             self.assertTrue(g_race["waiting_on_overmind"])
             self.assertTrue(g_race["changed_since_last_report"])
             self.assertFalse(g_race["skip_hourly"])
             self.assertFalse(g_race["skip_meta"])
-            # Next report via MCP using fresh snapshot cleanly silences
+            # Next report via MCP using fresh (snapshot_at, activity_rev) pair cleanly silences
             snap_t2 = g_race["snapshot_at"]
+            snap_rev2 = g_race["activity_rev"]
             tick()
             mcp_txt, mcp_err = gj.mcp_call_tool("report_post", {
                 "kind": "hourly", "author": "overlord:snap-race", "summary_md": "Summary of A + B",
-                "swarm": "snap-race", "snapshot_at": snap_t2,
+                "swarm": "snap-race", "snapshot_at": snap_t2, "activity_rev": snap_rev2,
             })
             self.assertFalse(mcp_err, mcp_txt)
             self.assertEqual(json.loads(mcp_txt)["snapshot_at"], snap_t2)
+            self.assertEqual(json.loads(mcp_txt)["activity_rev"], snap_rev2)
+            # MCP schema documents only report_gate.snapshot_at (never hive_status.now)
+            rep_schema = next(t for t in gj.MCP_TOOLS if t["name"] == "report_post")["inputSchema"]["properties"]
+            self.assertIn("report_gate.snapshot_at", rep_schema["snapshot_at"]["description"])
+            self.assertNotIn("hive_status.now", rep_schema["snapshot_at"]["description"])
             g_race2 = gj.hive_status_data(conn, swarm_ref="snap-race")["swarms"][0]["report_gate"]
             self.assertTrue(g_race2["skip_hourly"])
             self.assertTrue(g_race2["skip_meta"])
@@ -5750,8 +5762,7 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             gj._rollback_reservation(conn, tid_rb, tok_rb, None, "spawn failed")
             self.assertGreater(gj.hive_get_swarm(conn, "sw-src")["activity_rev"], rb_rev_before)
 
-            # 15. Deferred BEGIN read snapshot captures top-level `now` BEFORE first read (for swarm-wait --since)
-            #     and `report_gate.snapshot_at` AFTER first read (no spurious re-report)
+            # 15. Deferred BEGIN read snapshot captures post-read snapshot_at (no spurious re-report)
             gj.hive_swarm_create(conn, "pin-snap", goal="pin", repo_root=str(self.repo))
             real_tables_exist = gj.hive_tables_exist
             intervened = []
@@ -5775,8 +5786,8 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             finally:
                 gj.hive_tables_exist = real_tables_exist
             g_pin = st_pin["swarms"][0]["report_gate"]
-            self.assertLess(st_pin["now"], intervene_ts[0])
             self.assertGreaterEqual(g_pin["snapshot_at"], intervene_ts[0])
+            self.assertEqual(st_pin["now"], g_pin["snapshot_at"])
             self.assertEqual(len(st_pin["open_decisions"]), 1)
             tick()
             gj.hive_report_post(
@@ -5786,6 +5797,98 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
             g_pin_after = gj.hive_status_data(conn, swarm_ref="pin-snap")["swarms"][0]["report_gate"]
             self.assertFalse(g_pin_after["changed_since_last_report"])
             self.assertTrue(g_pin_after["skip_hourly"])
+
+            # 16. swarm-wait --since-rev never misses a signal timestamped BEFORE hive_status()
+            #     but committed AFTER hive_status() pinned its WAL read snapshot, and never double-wakes
+            import contextlib
+            import io
+            gj.hive_swarm_create(conn, "wait-race", goal="wait cursor", repo_root=str(self.repo))
+            d_wr = gj.hive_decision_open(conn, "wait-race", "Wait Q", "ctx")
+            t_wr = gj.hive_task_create(conn, "wait-race", "Wait slice", status="in_progress", harness="gemini")
+            ev_before_commit = threading.Event()
+            ev_status_done = threading.Event()
+            sig_errs = []
+            real_imm_exit = gj._ImmediateTx.__exit__
+
+            def _pause_before_commit(tx_self, exc_type, exc, tb):
+                if getattr(tx_self.conn, "_pause_on_commit", False):
+                    tx_self.conn._pause_on_commit = False
+                    ev_before_commit.set()
+                    ev_status_done.wait(timeout=5)
+                return real_imm_exit(tx_self, exc_type, exc, tb)
+
+            class _MarkConn(sqlite3.Connection):
+                _pause_on_commit = False
+
+            t_early_sig = tick()
+
+            def _sig_writer():
+                cw = sqlite3.connect(str(gj.DB_PATH), timeout=10, factory=_MarkConn)
+                cw.row_factory = sqlite3.Row
+                cw._pause_on_commit = True
+                try:
+                    gj.hive_signal_post(cw, "wait-race", "drone-1", "overlord", "BLOCKED", "early-ts late-commit")
+                except Exception as ex:
+                    sig_errs.append(ex)
+                finally:
+                    cw.close()
+
+            gj._ImmediateTx.__exit__ = _pause_before_commit
+            try:
+                tw = threading.Thread(target=_sig_writer)
+                tw.start()
+                self.assertTrue(ev_before_commit.wait(timeout=5))
+                # Advance clock past the uncommitted signal's created_at, then pin hive_status WAL snapshot
+                t_status = tick(5.0)
+                st_wr = gj.hive_status_data(conn, swarm_ref="wait-race")
+                self.assertEqual(st_wr["open_signals"], [])
+                self.assertGreater(st_wr["now"], t_early_sig)
+                wait_rev = st_wr["swarms"][0]["activity_rev"]
+                ev_status_done.set()
+                tw.join(timeout=5)
+            finally:
+                gj._ImmediateTx.__exit__ = real_imm_exit
+            self.assertEqual(sig_errs, [])
+
+            # Committed signal has created_at < st_wr["now"], yet --since-rev catches it immediately
+            out_wr = io.StringIO()
+            with contextlib.redirect_stdout(out_wr):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "wait-race", "since": None, "since_rev": wait_rev, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("BLOCKED", out_wr.getvalue())
+            self.assertIn("early-ts late-commit", out_wr.getvalue())
+
+            # After fresh hive_status includes the signal, --since-rev does NOT double-wake
+            st_wr2 = gj.hive_status_data(conn, swarm_ref="wait-race")
+            self.assertEqual(len(st_wr2["open_signals"]), 1)
+            wait_rev2 = st_wr2["swarms"][0]["activity_rev"]
+            self.assertGreater(wait_rev2, wait_rev)
+            with self.assertRaises(SystemExit) as sysex:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gj.cmd_swarm_wait(type("A", (), {
+                        "swarm": "wait-race", "since": None, "since_rev": wait_rev2, "timeout": -1, "interval": 0.01,
+                    })())
+            self.assertEqual(sysex.exception.code, 2)
+
+            # Task completion and Overmind decision reply wake --since-rev; agent comment alone does NOT wake as a reply
+            gj.hive_decision_update(conn, d_wr["id"], comment="agent note")
+            with self.assertRaises(SystemExit) as sysex2:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    gj.cmd_swarm_wait(type("A", (), {
+                        "swarm": "wait-race", "since": None, "since_rev": wait_rev2, "timeout": -1, "interval": 0.01,
+                    })())
+            self.assertEqual(sysex2.exception.code, 2)
+
+            gj.hive_task_update(conn, t_wr["id"], status="done", result_summary="shipped")
+            gj.hive_decision_reply(conn, d_wr["id"], "approved", reply="go ahead")
+            out_wr3 = io.StringIO()
+            with contextlib.redirect_stdout(out_wr3):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "wait-race", "since": None, "since_rev": wait_rev2, "timeout": -1, "interval": 0.01,
+                })())
+            self.assertIn("Wait slice", out_wr3.getvalue())
+            self.assertIn("go ahead", out_wr3.getvalue())
         finally:
             gj.now = real_now
             conn.close()
