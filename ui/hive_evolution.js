@@ -699,6 +699,10 @@
       return meta ? `${meta.doc_id || ''}\0${meta.display_path || ''}\0${meta.label || ''}` : '';
     }
 
+    const rawDocMeta = pendingDocIdx !== null && rawCached
+      ? ((rawCached.lineage || {}).docs || []).find(x => Number(x.idx) === pendingDocIdx) : null;
+    const pendingDocExpectedId = rawDocMeta ? docIdentity(rawDocMeta) : null;
+
     function clearDocView() {
       if (session.docController) {
         session.docController.abort();
@@ -823,6 +827,7 @@
       if (!isNewerOrEqual(incoming, session.dec)) return false;
       if (isOlderThanLocal(session.id, incoming)) return false;
       const hadDec = Boolean(session.dec);
+      if (!hadDec) noticeEl.innerHTML = '';
       const prevProp = session.dec ? Number(session.dec.proposal_rev || 1) : Number(incoming.proposal_rev || 1);
       const nextProp = Number(incoming.proposal_rev || 1);
       const revised = Boolean(session.dec && nextProp > prevProp);
@@ -838,20 +843,14 @@
       const resolved = Boolean(incoming.status && incoming.status !== 'open' && incoming.status !== 'discussing');
       const curSel = selectedOpts[session.id];
       const selOutdated = Boolean(curSel && curSel.proposalRev != null && nextProp > Number(curSel.proposalRev));
-      if (resolved || selOutdated || (revised && !curSel)) {
-        if (resolved || selOutdated) delete selectedOpts[session.id];
-        if (revised && (!curSel || selOutdated)) {
-          noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
-        } else if (conflictMsg) {
-          noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
-        }
+      if (resolved || selOutdated) delete selectedOpts[session.id];
+      if ((revised && (!curSel || selOutdated)) || (!resolved && selOutdated)) {
+        noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || `Proposal revised (rev ${nextProp}) — re-review options before approving.`)}</div>`;
       } else if (conflictMsg) {
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
-      } else if (!hadDec) {
-        noticeEl.innerHTML = '';
       }
       session.dec = incoming;
-      render(Boolean(force || revised || docInvalidated));
+      render(Boolean(force || revised || selOutdated || docInvalidated));
       return true;
     }
 
@@ -891,7 +890,11 @@
         if (pendingDocIdx !== null && !session.docState) {
           const idxToLoad = pendingDocIdx;
           pendingDocIdx = null;
-          loadDoc(idxToLoad);
+          const freshDocs = ((fresh.lineage || {}).docs || []);
+          const freshMeta = freshDocs.find(x => Number(x.idx) === idxToLoad);
+          if (freshMeta && freshMeta.readable && (!pendingDocExpectedId || docIdentity(freshMeta) === pendingDocExpectedId)) {
+            loadDoc(idxToLoad);
+          }
         }
         if (pendingFocusReply) {
           const ta = footEl.querySelector('[data-dec-input]');

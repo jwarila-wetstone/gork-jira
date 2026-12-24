@@ -4528,6 +4528,9 @@ open(out_path, "w").write(msg)
         #        explicit #N PR ref verifies exact github.com host before synthesizing canonical PR URL;
         #        cross-repo doc_id changes when swarm switches repos even with identical display_path/label
         self.assertEqual(gj._parse_github_remote("https://git.corp.example/github.com/tools/infra.git"), "")
+        self.assertEqual(gj._parse_github_remote("https://[bad/repo.git"), "")
+        self.assertEqual(gj._parse_github_remote("https://github.com/org/../"), "")
+        self.assertEqual(gj._parse_github_remote("https://github.com/./repo.git"), "")
         self.assertEqual(gj._parse_github_remote("https://github.com/org/repo.git"), "org/repo")
         self.assertEqual(gj._parse_github_remote("git@github.com:org/repo.git"), "org/repo")
         d_mono = gj.hive_decision_open(conn, "evo", "Monotonic clock", "ctx",
@@ -4549,6 +4552,23 @@ open(out_path, "w").write(msg)
             gj.now = real_now
         self.assertGreater(r2["decided_at"], r1["decided_at"])
         self.assertGreater(r3["decided_at"], r2["decided_at"])
+        # Legacy empty-reply decision reopened via BOTH decision_update(reopen=True) and decide(status='open') preserves timestamp floor under clock rollback
+        for via_cli in (False, True):
+            d_leg_empty = gj.hive_decision_open(conn, "evo", "Legacy empty %s" % via_cli, "ctx")
+            conn.execute("UPDATE hive_decisions SET status = 'revised', overmind_reply = '', comments_json = '[]', "
+                         "decided_at = 2000.0 WHERE id = ?", (d_leg_empty["id"],))
+            conn.commit()
+            gj.now = lambda: 1500.0
+            try:
+                if via_cli:
+                    re_e = gj.hive_decision_reply(conn, d_leg_empty["id"], "open")
+                else:
+                    re_e = gj.hive_decision_update(conn, d_leg_empty["id"], reopen=True, expected_revision=1)
+                r_after = gj.hive_decision_reply(conn, d_leg_empty["id"], "discussing", reply="next",
+                                                 expected_proposal_rev=re_e["proposal_rev"])
+            finally:
+                gj.now = real_now
+            self.assertGreater(r_after["decided_at"], 2000.0)
 
         # Cross-repo doc_id: switching a swarm between two repos with identical docs/plan.md produces distinct doc_id tokens
         repo2 = self.tmp / "repo2"
@@ -4821,6 +4841,34 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   await pStaleReopen;
   if (evo.selectedReply(7) !== 'Approved Option B: Keep pods') {
     throw new Error('reopening against older cached/revised proposal deleted newer selection');
+  }
+  // When stale cache is discarded and GET returns a resolved decision or newer proposal_rev, loading spinner clears cleanly
+  onCloseFn();
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [], recent_decisions: [decRev1Revised] });
+  const pResolved = evo.open(7, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => ({ ...decRev2, revision: 5, status: 'approved' }) });
+  await pResolved;
+  if (parts['.z-evo-notice'].innerHTML.includes('Loading decision')) {
+    throw new Error('loading spinner lingered after resolved decision loaded: ' + parts['.z-evo-notice'].innerHTML);
+  }
+  onCloseFn();
+
+  // Discarding stale cache with docIdx must NOT silently auto-open a different doc_id at the same index
+  const staleDocDec = { ...dec, id: 10, revision: 2, proposal_rev: 1, lineage: { ...dec.lineage, docs: [{ idx: 0, doc_id: 'old-repo-doc', label: 'plan.md', display_path: 'docs/plan.md', readable: true }] } };
+  const freshDocDec = { ...dec, id: 10, revision: 4, proposal_rev: 2, lineage: { ...dec.lineage, docs: [{ idx: 0, doc_id: 'new-repo-doc', label: 'plan.md', display_path: 'docs/plan.md', readable: true }] } };
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [freshDocDec], recent_decisions: [] });
+  const pSeed10 = evo.open(10, sandbox.window.HiveHost);
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => freshDocDec });
+  await pSeed10;
+  listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+  onCloseFn();
+  sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [staleDocDec], recent_decisions: [] });
+  const callsBefore10 = fetchCalls.length;
+  const pMismatchIdx = evo.open(10, sandbox.window.HiveHost, { docIdx: 0 });
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => freshDocDec });
+  await pMismatchIdx;
+  if (fetchCalls.slice(callsBefore10).some(f => f.url.startsWith('/api/decision/doc'))) {
+    throw new Error('stale cache docIdx auto-opened a different document identity');
   }
   onCloseFn();
 
