@@ -70,8 +70,10 @@
     return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
   }
 
+  const STATUS_CHIP = { __proto__: null, claimed: 'ok', in_progress: 'ok', blocked: 'bad', done: 'ok', pr_open: 'merged', proposed: 'warn' };
+
   function header(task, esc) {
-    const status = task.status === 'blocked' ? 'bad' : task.status === 'done' ? 'ok' : '';
+    const status = STATUS_CHIP[task.status] || '';
     const live = liveStateOf(task);
     return `${portrait(task, esc)}
       <div class="z-insp-title-wrap" style="flex:1;min-width:0;overflow-wrap:anywhere">
@@ -104,12 +106,12 @@
       ${prs ? `<div class="prrow">${glyph('pr')} ${prs}</div>` : ''}
       ${task.resume ? `<div class="cmd"><code>${esc(task.resume)}</code>
         <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(task.resume)}">${glyph('copy')} Copy resume</button></div>` : ''}
-      <div class="dacts">
+      ${(task.live?.pid_alive || task.status === 'proposed') ? `<div class="dacts">
         ${task.live?.pid_alive ? `<button class="btn sm z-cmd-btn bad" data-hive-act="kill" data-id="${esc(task.id)}">
           <img class="z-ico z-sc2-ico" src="/static/hive/sc2_explode.png" width="14" height="14" alt=""> Kill</button>` : ''}
         ${task.status === 'proposed' ? `<button class="btn sm z-cmd-btn ok" data-hive-act="promote" data-id="${esc(task.id)}">
           <img class="z-ico z-sc2-ico" src="/static/hive/sc2_boost.png" width="14" height="14" alt=""> Queue</button>` : ''}
-      </div>`;
+      </div>` : ''}`;
   }
 
   function sections(task, esc) {

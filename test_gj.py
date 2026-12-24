@@ -1791,6 +1791,97 @@ class DroneLog(unittest.TestCase):
             self.assertLessEqual(len(events[1][key]), 2000)
             self.assertTrue(events[1][key].endswith("…"))
 
+    def test_tail_drone_log_drops_partial_leading_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "task.jsonl"
+            line1 = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": ("x" * 120) + " error"}})
+            line2 = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "clean second"}})
+            line3 = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "clean third"}})
+            p.write_text("\n".join([line1, line2, line3]) + "\n")
+            # Cut mid-way through line1: raw tail stays bounded, event parser drops the partial leading line
+            tail, truncated = gj._tail_drone_log_meta(str(p), max_bytes=len(line2) + len(line3) + 25)
+            self.assertTrue(truncated)
+            self.assertIn("error", tail.split("\n", 1)[0])
+            self.assertEqual(len(tail), len(line2) + len(line3) + 25)
+            events = gj.parse_drone_log_events(tail, drop_leading_partial=truncated)
+            self.assertEqual([e["kind"] for e in events], ["msg", "msg"])
+            self.assertIn("clean second", events[0]["title"])
+            # Exact line boundary cut preserves line2 without dropping it
+            exact, exact_trunc = gj._tail_drone_log_meta(str(p), max_bytes=len(line2) + len(line3) + 2)
+            self.assertFalse(exact_trunc)
+            self.assertTrue(exact.startswith(line2), exact)
+            self.assertEqual(len(gj.parse_drone_log_events(exact, drop_leading_partial=exact_trunc)), 2)
+            # Oversized final record > max_bytes preserves bounded raw tail & events with and without trailing newline
+            for suffix in ("\n", ""):
+                big = Path(td) / ("big_%d.jsonl" % len(suffix))
+                payload = ("prefix\n" + "fatal: " + ("z" * 3000) + " TAIL_MARKER" + suffix)
+                big.write_text(payload)
+                raw_tail = gj.tail_drone_log(str(big), max_bytes=2048)
+                self.assertEqual(len(raw_tail), 2048)
+                self.assertIn("TAIL_MARKER", raw_tail)
+                meta_tail, meta_trunc = gj._tail_drone_log_meta(str(big), max_bytes=1024)
+                self.assertTrue(meta_trunc)
+                big_events = gj.parse_drone_log_events(meta_tail, drop_leading_partial=meta_trunc)
+                self.assertEqual(len(big_events), 1)
+                self.assertEqual(big_events[0]["kind"], "meta")
+                self.assertIn("TAIL_MARKER", big_events[0]["title"] + big_events[0]["detail"])
+            # Oversized record (>64 KiB) followed by Codex turn.completed emits neutral meta fallback, not []
+            codex_big = Path(td) / "codex_turn_completed.jsonl"
+            big_msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": ("m" * 70000) + " error"}})
+            turn_done = json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100}})
+            codex_big.write_text(big_msg + "\n" + turn_done + "\n")
+            c_tail, c_trunc = gj._tail_drone_log_meta(str(codex_big), max_bytes=65536)
+            self.assertTrue(c_trunc)
+            self.assertIn("error", c_tail.split("\n", 1)[0])
+            self.assertEqual(len(c_tail.encode("utf-8")), 65536)
+            c_events = gj.parse_drone_log_events(c_tail, drop_leading_partial=c_trunc)
+            self.assertEqual([e["kind"] for e in c_events], ["meta"])
+            self.assertLessEqual(len(c_events[0]["detail"]), 2000)
+            # Cutting mid-UTF-8 multibyte sequence skips leading continuation bytes and stays <= max_bytes
+            mb = Path(td) / "multibyte.jsonl"
+            mb.write_text("—" * 25000 + "\n", encoding="utf-8")
+            for mb_limit in (65536, 65535, 65534):
+                mb_tail, mb_trunc = gj._tail_drone_log_meta(str(mb), max_bytes=mb_limit)
+                self.assertTrue(mb_trunc)
+                self.assertNotIn("\ufffd", mb_tail)
+                self.assertLessEqual(len(mb_tail.encode("utf-8")), mb_limit)
+            # Concurrent appends between seek(0, 2) and read() cannot exceed max_bytes
+            grow = Path(td) / "growing.jsonl"
+            grow.write_bytes(b"a" * 5000)
+            real_open = open
+            class _GrowingFile:
+                def __init__(self, f, path, append_bytes):
+                    self._f = f
+                    self._path = path
+                    self._append = append_bytes
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return self._f.__exit__(*a)
+                def seek(self, *a):
+                    return self._f.seek(*a)
+                def tell(self):
+                    pos = self._f.tell()
+                    if self._append:
+                        with real_open(self._path, "ab") as w:
+                            w.write(self._append)
+                        self._append = b""
+                    return pos
+                def read(self, n=-1):
+                    return self._f.read(n)
+            for max_b, init_b in ((4096, b"a" * 5000), (8192, b"b" * 3000)):
+                grow.write_bytes(init_b)
+                orig_open = gj.open if hasattr(gj, "open") else None
+                gj.open = lambda path, mode="r", *a, _ab=b"c" * 100000, **kw: _GrowingFile(real_open(path, mode, *a, **kw), path, _ab)
+                try:
+                    bounded_tail, _ = gj._tail_drone_log_meta(str(grow), max_bytes=max_b)
+                finally:
+                    if orig_open is None:
+                        delattr(gj, "open")
+                    else:
+                        gj.open = orig_open
+                self.assertLessEqual(len(bounded_tail.encode("utf-8")), max_b)
+
 
 class Hive(unittest.TestCase):
     def setUp(self):
@@ -2129,6 +2220,16 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
         conn.execute("UPDATE efforts SET status = 'done' WHERE id = ?", (eid,))
         conn.commit()
         self.assertEqual(get_json(url)["task"]["status"], "done")
+
+        # Over-64KiB log cut mid-JSONL-line keeps bounded raw tail and omits spurious leading ERR event
+        big_prefix = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": ("a" * 70000) + " error"}})
+        clean_tail = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Final clean msg"}})
+        log_file.write_text(big_prefix + "\n" + clean_tail + "\n")
+        big_res = get_json(url)
+        self.assertIn("error", big_res["log"].split("\n", 1)[0])
+        self.assertEqual(len(big_res["log"].encode("utf-8")), 65536)
+        self.assertEqual([e["kind"] for e in big_res["events"]], ["msg"])
+        self.assertIn("Final clean msg", big_res["events"][0]["title"])
 
     def test_hive_history_and_stats_http(self):
         get_json = self._serve_json()
@@ -2915,13 +3016,17 @@ console.log('OK');
         script = r"""
 const fs = require('fs'), vm = require('vm');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let keydown = null, drawerOpen = false;
+let keydown = null, onScroll = null, scrollOpts = null, onResize = null, drawerOpen = false;
 const sandbox = {
-  window: { HiveHost: { esc, ago: () => '2m' } },
+  window: { HiveHost: { esc, ago: () => '2m' }, addEventListener: (n, fn) => { if (n === 'resize') onResize = fn; } },
   document: {
     activeElement: null,
-    addEventListener: (n, fn) => { if (n === 'keydown') keydown = fn; },
+    addEventListener: (n, fn, opts) => {
+      if (n === 'keydown') keydown = fn;
+      if (n === 'scroll') { onScroll = fn; scrollOpts = opts; }
+    },
     querySelector: (sel) => sel === '#drawer.on' && drawerOpen ? {} : null,
+    querySelectorAll: () => [],
   },
   MouseEvent: function(type, opts) { this.type = type; this.opts = opts; },
 };
@@ -2948,21 +3053,63 @@ const fullSvg = topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, activ
 if (fullSvg.includes('<script>x</script>') || !fullSvg.includes('&lt;script&gt;x&lt;/script&gt;')) throw new Error('title not escaped');
 if (!fullSvg.includes('+15 archived')) throw new Error('missing +15 archived overflow badge');
 if (fullSvg.includes('PR #9') || fullSvg.includes('PR #10') || fullSvg.includes('PR #12') || !fullSvg.includes('PR #11')) throw new Error('PR state filter failed');
-if (!fullSvg.includes('data-topo-id="zt-2"') || !fullSvg.includes('data-hive-scroll="topo:zt-2"')) throw new Error('missing topo scroll attrs');
+if (!fullSvg.includes('data-topo-id="zt-2"') || !fullSvg.includes('<div class="z-topo-scroll" data-topo-scroll="zt-2" data-hive-scroll="topo:zt-2">')) {
+  throw new Error('missing topo scroll attrs');
+}
+if (!scrollOpts || scrollOpts.capture !== true) throw new Error('scroll listener must use capture: true');
 
 // Supply strip has 10 cocoon pips and labels pr_open accurately as PR open
 const strip = topo.renderSupplyStrip({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
 if ((strip.match(/class="z-pip /g) || []).length !== 10) throw new Error('expected 10 pips');
 if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
 
-// Horizontal scroll preservation across rerender microtask
-let currentWrap = { scrollLeft: 140 };
-const nextWrap = { scrollLeft: 0 };
-sandbox.document.querySelector = (sel) => sel === '#drawer.on' && drawerOpen ? {} : (sel === '.z-topo-wrap[data-topo-id="zt-2"]' ? currentWrap : null);
+// Horizontal scroll preservation & dynamic right-edge fade mask on the inner .z-topo-scroll container
+const mkScroller = (scrollLeft, clientWidth, scrollWidth) => {
+  const classes = new Set(['z-topo-scroll']);
+  return {
+    scrollLeft, clientWidth, scrollWidth,
+    classList: {
+      contains: k => classes.has(k),
+      toggle: (k, b) => { if (b) classes.add(k); else classes.delete(k); },
+    },
+  };
+};
+let currentScroll = mkScroller(140, 330, 520);
+const nextScroll = mkScroller(0, 330, 520);
+const outerWrap = { scrollLeft: 0 };
+sandbox.document.querySelector = (sel) => sel === '#drawer.on' && drawerOpen ? {}
+  : sel === '.z-topo-scroll[data-topo-scroll="zt-2"]' ? currentScroll
+  : sel === '.z-topo-wrap[data-topo-id="zt-2"]' ? outerWrap : null;
+sandbox.document.querySelectorAll = (sel) => sel === '.z-topo-scroll' ? [nextScroll] : [];
 topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
-currentWrap = nextWrap;
+currentScroll = nextScroll;
 Promise.resolve().then(() => {
-  if (nextWrap.scrollLeft !== 140) { console.error('scrollLeft not preserved:', nextWrap.scrollLeft); process.exit(1); }
+  if (nextScroll.scrollLeft !== 140 || outerWrap.scrollLeft !== 0) {
+    console.error('scrollLeft not preserved on inner scroller:', nextScroll.scrollLeft, outerWrap.scrollLeft);
+    process.exit(1);
+  }
+  if (!nextScroll.classList.contains('z-topo-fade-r')) {
+    console.error('expected right fade mask while more content remains to the right');
+    process.exit(1);
+  }
+  nextScroll.scrollLeft = 190; // 190 + 330 === 520 (scrolled to right end)
+  onScroll({ target: nextScroll });
+  if (nextScroll.classList.contains('z-topo-fade-r')) {
+    console.error('right fade mask stayed on at scroll end');
+    process.exit(1);
+  }
+  nextScroll.scrollLeft = 0;
+  onScroll({ target: nextScroll });
+  if (!nextScroll.classList.contains('z-topo-fade-r')) {
+    console.error('right fade mask did not restore when scrolling back from end');
+    process.exit(1);
+  }
+  nextScroll.clientWidth = 520; // no horizontal overflow after resize
+  onResize();
+  if (nextScroll.classList.contains('z-topo-fade-r')) {
+    console.error('right fade mask stayed on with no overflow');
+    process.exit(1);
+  }
   console.log('OK');
 });
 

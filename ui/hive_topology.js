@@ -22,9 +22,11 @@
     carapace: 'var(--z-carapace, #7c3e20)',
     creep: 'var(--z-creep, #a83c54)',
     blood: 'var(--z-blood, #e11d48)',
+    bloodFg: 'var(--z-blood-fg, #ff5c7c)',
     violet: 'var(--z-violet, #c882ff)',
     larva: 'var(--z-larva, #ff9c2a)',
     faint: 'var(--z-faint, #8f7a64)',
+    faintHi: 'var(--z-faint-hi, #a58f77)',
     fg: 'var(--z-fg, #f4eadc)',
     mut: 'var(--z-mut, #cbb7a0)',
     bg: 'var(--z-bg, #070405)',
@@ -511,20 +513,22 @@
     const meta = [casteShort, unitStatusText(t, st), detail].filter(Boolean).join(' · ');
     const aria = `Inspect task #${t.id}: ${t.title || 'untitled'} (${unitStatusText(t, st)})`;
     let g = `<g class="${esc(cls)}" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" `
-      + `aria-label="${esc(aria)}" cursor="pointer"${st === 'done' ? ' opacity=".72"' : ''}>`
+      + `aria-label="${esc(aria)}" cursor="pointer">`
       + `<title>${esc(unitTooltip(t, st))}</title>`
       + `<rect class="z-hit" x="${f1(ux - 14)}" y="${f1(uy - rowGap / 2)}" width="${f1(W - 6 - (ux - 14))}" height="${rowGap}" rx="3" fill="transparent"/>`;
     if (st === 'working') g += aura(ux, sy, U_S, 2, color, animate && !stalled);
-    g += socket(ux, sy, U_S, color, h || 'unknown', uid)
+    const sock = socket(ux, sy, U_S, color, h || 'unknown', uid)
       + `<rect class="z-hp ${st}" x="${f1(ux - U_S / 2)}" y="${f1(sy + U_S / 2)}" width="${U_S}" height="2.5" rx=".6" style="fill:${color}"/>`;
+    g += st === 'done' ? `<g opacity=".72">${sock}</g>` : sock;
     if (st === 'blocked') {
       // On the socket's right rim: clear of the art's center and of the neighboring rows' bars.
       const bx = ux + U_S / 2;
       g += `<rect x="${f1(bx - 3.5)}" y="${f1(sy - 8)}" width="7" height="7" rx="1.5" stroke-width=".8" style="fill:${C.blood};stroke:${WELL}"/>`
         + `<text x="${f1(bx)}" y="${f1(sy - 2.2)}" text-anchor="middle" font-size="7" font-weight="800" style="fill:${WELL}">!</text>`;
     }
+    const subFill = st === 'blocked' ? C.bloodFg : (st === 'done' || st === 'queued' ? C.faintHi : color);
     g += `<text x="${f1(lx)}" y="${f1(uy - 1.5)}" font-size="10.5" style="fill:${st === 'done' ? C.mut : C.fg}">${esc(clip(`#${t.id} ${t.title || 'untitled'}`, titleChars))}</text>`
-      + `<text x="${f1(lx)}" y="${f1(uy + 9.5)}" font-size="8.5" style="fill:${st === 'done' || st === 'queued' ? C.faint : color}">${esc(clip(meta, metaChars))}</text>`
+      + `<text x="${f1(lx)}" y="${f1(uy + 9.5)}" font-size="8.5" style="fill:${subFill}">${esc(clip(meta, metaChars))}</text>`
       + '</g>';
     return g;
   }
@@ -644,7 +648,7 @@
     out.push(`<g class="z-node overmind"><title>${esc(omTip)}</title>`
       + `<rect x="${OM - OM_S / 2 - 4}" y="${cy - OM_S / 2 - 4}" width="${OM_S + 8}" height="${OM_S + 8}" rx="6" opacity=".14" style="fill:${omColor}"/>`
       + socket(OM, cy, OM_S, omColor, 'overmind', uid, 1.4)
-      + nodeLabels(OM, cy + LABEL_DY, 'Overmind', decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : 'human gate', decisions ? C.larva : C.faint)
+      + nodeLabels(OM, cy + LABEL_DY, 'Overmind', decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : 'human gate', decisions ? C.larva : C.faintHi)
       + '</g>');
 
     // Overlord.
@@ -653,7 +657,7 @@
     out.push(`<g class="z-node overlord ${olState}"><title>${esc(olTip)}</title>`
       + (olState === 'working' ? aura(OL, cy, OL_S, 5, C.acid, animate) : '')
       + socket(OL, cy, OL_S, olColor, 'overlord', uid, 1.4)
-      + nodeLabels(OL, cy + LABEL_DY, 'Overlord', overlordText(sw), olState === 'working' ? C.acid : olState === 'stalled' ? C.larva : C.faint)
+      + nodeLabels(OL, cy + LABEL_DY, 'Overlord', overlordText(sw), olState === 'working' ? C.acid : olState === 'stalled' ? C.larva : C.faintHi)
       + '</g>');
 
     // Hatchery: bold beveled hub with a dark supply badge above it, clear of the artwork.
@@ -670,7 +674,7 @@
       + `<g class="z-hub-badge"><rect x="${f1(HX - bw / 2)}" y="${by}" width="${f1(bw)}" height="13" rx="2.5" stroke-width="1" style="fill:${WELL};stroke:${hubColor}"/>`
       + `<image href="${esc(sc2Url('supply'))}" x="${f1(HX - bw / 2 + 3)}" y="${by + 1.5}" width="10" height="10" aria-hidden="true"/>`
       + `<text x="${f1(HX - bw / 2 + 16)}" y="${by + 10}" font-size="9.5" font-weight="700" style="fill:${C.fg}">${esc(badge)}</text></g>`
-      + nodeLabels(HX, cy + LABEL_DY, 'Hatchery', clip(name, 18), C.faint)
+      + nodeLabels(HX, cy + LABEL_DY, 'Hatchery', clip(name, 18), C.faintHi)
       + '</g>');
 
     // Brood unit nodes.
@@ -681,7 +685,7 @@
         + `<rect x="${UX}" y="${cy - 11}" width="${U_S}" height="${U_S}" rx="3" fill="none" stroke-width="1.2" stroke-dasharray="2 3" style="stroke:${C.larva}"/>`
         + `<image href="${esc(sc2Url('cocoon'))}" x="${UX + 3}" y="${cy - 8}" width="16" height="16" opacity=".55" aria-hidden="true"/>`
         + `<text x="${UX + U_S + 8}" y="${cy - 2}" font-size="10.5" style="fill:${C.mut}">No brood hatched</text>`
-        + `<text x="${UX + U_S + 8}" y="${cy + 10}" font-size="8.5" style="fill:${C.faint}">Queue a task to hatch a Drone.</text>`
+        + `<text x="${UX + U_S + 8}" y="${cy + 10}" font-size="8.5" style="fill:${C.faintHi}">Queue a task to hatch a Drone.</text>`
         + '</g>');
     }
 
@@ -708,9 +712,10 @@
       + `<span class="z-topo-legend">${legendHtml()}</span>`
       + (hiddenUnits.length ? ` <span class="chip">${n}/${sup.tasks.length} plotted</span>` : '')
       + '</div>';
-    return `<div class="z-topo-wrap" data-topo-id="${esc(uid)}" data-hive-scroll="topo:${esc(uid)}">${head}`
+    return `<div class="z-topo-wrap" data-topo-id="${esc(uid)}">${head}`
+      + `<div class="z-topo-scroll" data-topo-scroll="${esc(uid)}" data-hive-scroll="topo:${esc(uid)}">`
       + `<svg class="z-topo-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" preserveAspectRatio="xMidYMid meet" `
-      + `role="group" aria-label="${esc(aria)}" font-family="${MONO}">${out.join('')}</svg></div>`;
+      + `role="group" aria-label="${esc(aria)}" font-family="${MONO}">${out.join('')}</svg></div></div>`;
   }
 
   function unitSelector(el) {
@@ -718,22 +723,33 @@
     return UNIT_SELS.find(sel => el.matches(sel)) || '';
   }
 
-  // The Hive view rebuilds #hive every 5s. Preserve horizontal map scroll and the focused map node or
-  // selection slot across the synchronous DOM swap via a microtask.
+  function findTopoScroller(uid) {
+    if (!uid) return null;
+    return document.querySelector(`.z-topo-scroll[data-topo-scroll="${uid}"]`)
+      || document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`);
+  }
+
+  function syncTopoFade(el) {
+    if (!el || !el.classList || typeof el.classList.toggle !== 'function') return;
+    const moreRight = el.scrollWidth > el.clientWidth + 1 && (el.scrollLeft + el.clientWidth) < (el.scrollWidth - 1);
+    el.classList.toggle('z-topo-fade-r', moreRight);
+  }
+
+  // The Hive view rebuilds #hive every 5s. Preserve horizontal map scroll, overflow fade state,
+  // and the focused map node or selection slot across the synchronous DOM swap via a microtask.
   function keepUnitFocus(uid) {
     if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return;
-    const prevWrap = uid ? document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`) : null;
+    const prevWrap = findTopoScroller(uid);
     const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
     const prev = document.activeElement;
     const sel = unitSelector(prev);
-    if (!sel && !prevScrollLeft) return;
+    if (!sel && !prevScrollLeft && !uid) return;
     const id = sel ? String(prev.getAttribute('data-id') || '').replace(/["\\]/g, '\\$&') : '';
     const later = typeof queueMicrotask === 'function' ? queueMicrotask : fn => Promise.resolve().then(fn);
     later(() => {
-      if (prevScrollLeft && uid) {
-        const nextWrap = document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`);
-        if (nextWrap && nextWrap !== prevWrap) nextWrap.scrollLeft = prevScrollLeft;
-      }
+      const nextWrap = uid ? findTopoScroller(uid) : null;
+      if (prevScrollLeft && nextWrap && nextWrap !== prevWrap) nextWrap.scrollLeft = prevScrollLeft;
+      if (nextWrap) syncTopoFade(nextWrap);
       if (!sel || prev.isConnected) return;
       const cur = document.activeElement;
       if (cur && cur !== document.body && cur !== document.documentElement) return;
@@ -756,6 +772,17 @@
       if (ev.repeat || document.querySelector('#drawer.on')) return;
       el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
+    document.addEventListener('scroll', ev => {
+      const t = ev && ev.target;
+      if (t && t.classList && t.classList.contains('z-topo-scroll')) syncTopoFade(t);
+    }, { capture: true, passive: true });
+    if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', () => {
+        if (typeof document.querySelectorAll === 'function') {
+          document.querySelectorAll('.z-topo-scroll').forEach(syncTopoFade);
+        }
+      }, { passive: true });
+    }
   }
 
   HiveUI.topology = { renderHeaderCounts, renderSupplyStrip, renderSwarmMap, freshnessChip };
