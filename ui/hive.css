@@ -248,7 +248,7 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
     linear-gradient(155deg, #c47743, #7c3e20 30%, #5a2b17 55%, #35190f 80%, #1e0e08);
   box-shadow: 0 0 0 1px #1e0e08, inset 0 1px 0 rgba(255, 220, 170, .3), 0 3px 8px rgba(0, 0, 0, .65);
 }
-.z-portrait-box.sm { width: 54px; height: 54px; }
+.z-portrait-box.sm { width: 60px; height: 60px; }
 .z-portrait-box.lg { width: 68px; height: 68px; }
 .z-portrait-img {
   display: block;
@@ -256,8 +256,9 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
   object-fit: cover;
   border-radius: 3px;
   background: #050304;
-  /* The GIFs frame a small unit in a wide black field: zoom 1.6x about the unit, then clip back to
-     the original well (insets = origin - origin / scale per side) so the carapace bezel stays visible. */
+  /* The GIFs frame a small dark unit in a wide black field: zoom 1.6x, lift exposure so creatures pop,
+     and clip back to the inner well so the carapace bezel stays crisp. */
+  filter: brightness(1.42) contrast(1.16) saturate(1.15);
   transform: scale(1.6);
   transform-origin: 50% 42%;
   clip-path: inset(15.75% 18.75% 21.75% 18.75% round 2px);
@@ -274,14 +275,16 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
   position: absolute; inset: 3px; z-index: 1;
   overflow: hidden;
   border-radius: 3px;
-  background: repeating-linear-gradient(180deg, rgba(0, 0, 0, .32) 0 1px, transparent 1px 3px);
+  background:
+    radial-gradient(circle at 50% 45%, rgba(255, 156, 42, .12), rgba(168, 60, 84, .08) 58%, rgba(0, 0, 0, .22) 100%),
+    repeating-linear-gradient(180deg, rgba(0, 0, 0, .14) 0 1px, transparent 1px 3px);
   pointer-events: none;
 }
 /* a faint CRT refresh band sweeping down the glass (transform-only: composited, no repaint) */
 .z-portrait-scanline::after {
   content: "";
   position: absolute; left: 0; right: 0; top: 0; height: 35%;
-  background: linear-gradient(180deg, transparent, rgba(255, 214, 150, .09), transparent);
+  background: linear-gradient(180deg, transparent, rgba(255, 214, 150, .12), transparent);
   transform: translateY(-110%);
   animation: z-scan 4.2s linear infinite;
 }
@@ -295,8 +298,8 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
 }
 .z-portrait-box.stalled { --z-rim: var(--z-amber, #ff9c2a); --z-rim-glow: rgba(255, 156, 42, .55); }
 .z-portrait-box.pr_open { --z-rim: var(--z-violet, #c792ff); --z-rim-glow: rgba(199, 146, 255, .45); }
-.z-portrait-box.offline .z-portrait-img, .z-portrait-box.dropped .z-portrait-img { filter: grayscale(.75) brightness(.6); }
-.z-portrait-box.done .z-portrait-img { filter: saturate(.6) brightness(.85); }
+.z-portrait-box.offline .z-portrait-img, .z-portrait-box.dropped .z-portrait-img { filter: grayscale(.65) brightness(.95) contrast(1.08); }
+.z-portrait-box.done .z-portrait-img { filter: saturate(.72) brightness(1.08) contrast(1.1); }
 
 /* ---------------------------------------------------------------- layout */
 .hive {
@@ -388,14 +391,16 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
 
 /* ---------------------------------------------------------------- swarm console header */
 .z-swarm-console {
-  display: flex; align-items: center; gap: 10px; min-width: 0;
-  margin-bottom: 4px; padding: 5px 8px 5px 5px;
+  display: flex; flex-direction: column; gap: 5px; min-width: 0;
+  margin-bottom: 4px; padding: 6px 8px;
   border: 1px solid rgba(124, 62, 32, .6);
   border-radius: 5px;
   background: linear-gradient(90deg, rgba(7, 4, 5, .88), rgba(30, 14, 8, .6) 55%, rgba(7, 4, 5, .35));
   box-shadow: inset 0 1px 0 rgba(196, 119, 67, .16), inset 0 -1px 0 rgba(0, 0, 0, .6);
 }
-.z-swarm-console-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.z-swarm-top { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.z-swarm-console-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; overflow-wrap: anywhere; }
+.z-ol-link { margin-left: auto; }
 .z-swarm-console .goal { margin: 0; }
 .z-swarm-console .dsub {
   align-self: flex-start; max-width: 100%;
@@ -420,6 +425,9 @@ body.view-hive .chip.merged { background: var(--z-violet-soft); color: var(--z-v
 body.view-hive .chip.warn { background: var(--z-larva-soft); color: var(--z-amber); box-shadow: inset 0 0 0 1px rgba(255, 156, 42, .4); }
 body.view-hive .chip.zero { opacity: 1; color: var(--z-faint-hi); }
 body.view-hive .chip.z-model { font-family: var(--mono); font-size: 10px; }
+body.view-hive .chip.z-caste-label.z-caste-claude { color: var(--z-claude); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--z-claude) 42%, transparent); }
+body.view-hive .chip.z-caste-label.z-caste-codex { color: var(--z-codex); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--z-codex) 42%, transparent); }
+body.view-hive .chip.z-caste-label.z-caste-gemini { color: var(--z-gemini); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--z-gemini) 42%, transparent); }
 .hive .ag { box-shadow: 0 0 5px currentColor; }
 .hive .ag.claude { background: var(--z-claude); color: var(--z-claude); }
 .hive .ag.codex { background: var(--z-codex); color: var(--z-codex); }
@@ -533,6 +541,7 @@ body.view-hive .z-pip.filled[data-hive-act]:focus-visible { outline: 1px solid v
   font-size: 10.5px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--z-amber);
 }
 .z-topo-legend { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px 10px; font-weight: 500; letter-spacing: .02em; text-transform: none; color: var(--z-mut); }
+.z-topo-scroll { width: 100%; overflow-x: auto; scrollbar-width: thin; }
 .z-topo-svg { display: block; width: 100%; height: auto; overflow: visible; font-family: inherit; }
 
 /* Nodes are <g> elements positioned with a transform attribute, so state shows through color and
@@ -634,7 +643,7 @@ body.view-hive .z-node:focus-visible { outline: none; }
 .hive .drone.dropped .dtitle { text-decoration: line-through; text-decoration-color: var(--z-faint); }
 .hive .drone.done .z-ico, .hive .drone.dropped .z-ico { opacity: .7; }
 .hive .drow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.hive .dtitle { font-weight: 650; flex: 1; min-width: 120px; color: var(--z-fg); }
+.hive .dtitle { font-weight: 650; flex: 1; min-width: min(100%, 30ch); color: var(--z-fg); }
 .hive .dsub { font-size: 11.5px; color: var(--z-mut); display: flex; align-items: center; gap: 6px; }
 .hive .drone.working .dsub span { color: var(--z-fg); }
 .hive .drone.blocked .dsub span { color: var(--z-blood-fg); }
@@ -642,7 +651,7 @@ body.view-hive .z-node:focus-visible { outline: none; }
 
 /* unit card: selection tile on the left, details on the right */
 .z-drone-layout { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
-.z-drone-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.z-drone-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
 
 /* SC2 selection box: 34px HotS icon over a 3px wireframe HP bar */
 .z-unit-tile {
@@ -711,14 +720,18 @@ body.view-hive .z-node:focus-visible { outline: none; }
 
 /* ---------------------------------------------------------------- evolution chamber */
 .hive .dec {
-  margin-top: 8px; padding: 9px 11px; border-radius: 4px;
+  margin-top: 6px; padding: 7px 10px; border-radius: 4px;
   border: 1px solid rgba(255, 156, 42, .28);
   background: linear-gradient(180deg, rgba(255, 156, 42, .05), transparent 60px), var(--z-surface);
   box-shadow: inset 0 1px 0 rgba(255, 194, 92, .1);
 }
 .hive .dec:first-of-type { margin-top: 0; }
+.hive .dec .md { margin-top: 4px; }
+.hive .dec .md.z-overmind-reply {
+  padding: 5px 9px; border-left: 2px solid var(--rev); background: var(--revsoft); border-radius: 4px;
+}
 .hive .dec textarea {
-  width: 100%; min-height: 56px; margin: 8px 0; padding: 6px 8px; resize: vertical;
+  width: 100%; min-height: 38px; margin: 5px 0; padding: 5px 8px; resize: vertical;
   border: 1px solid var(--z-border); border-radius: 4px;
   background: var(--z-bg); color: var(--z-fg); font: inherit;
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, .8);
@@ -726,7 +739,7 @@ body.view-hive .z-node:focus-visible { outline: none; }
 }
 .hive .dec textarea::placeholder { color: var(--z-faint); }
 .hive .dec textarea:focus { outline: none; border-color: var(--z-amber); box-shadow: inset 0 1px 3px rgba(0, 0, 0, .8), 0 0 0 2px var(--z-larva-soft); }
-.z-evo-history { --z-accent: var(--z-larva); margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(255, 156, 42, .3); }
+.z-evo-history { --z-accent: var(--z-larva); margin-top: 6px; padding-top: 5px; border-top: 1px dashed rgba(255, 156, 42, .3); }
 /* resolved decisions render as .dec.z-dec-resolved.<status>: outrank .hive .dec */
 .hive .dec.z-dec-resolved {
   --z-dec: var(--z-faint);
@@ -741,12 +754,12 @@ body.view-hive .z-node:focus-visible { outline: none; }
 
 /* ---------------------------------------------------------------- reports */
 .z-rep-filters {
-  display: inline-flex; gap: 2px; padding: 2px; margin-left: auto;
+  display: inline-flex; gap: 1px; padding: 2px; margin-left: auto; flex-wrap: wrap; max-width: 100%;
   border: 1px solid var(--z-border); border-radius: 4px; background: var(--z-well);
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, .8);
 }
 /* body.view-hive prefix: these must outrank the generic .btn / .btn.ok:hover rules above */
-body.view-hive .z-rep-filters .btn { border: 0; background: transparent; color: var(--z-mut); border-radius: 3px; padding: 1px 8px; box-shadow: none; text-shadow: none; }
+body.view-hive .z-rep-filters .btn { border: 0; background: transparent; color: var(--z-mut); border-radius: 3px; padding: 1px 6px; font-size: 11px; box-shadow: none; text-shadow: none; }
 body.view-hive .z-rep-filters .btn:hover { color: var(--z-fg); background: var(--z-surface-3); box-shadow: none; }
 body.view-hive .z-rep-filters .btn.ok, body.view-hive .z-rep-filters .btn.ok:hover {
   color: var(--z-amber-hi);
@@ -754,6 +767,7 @@ body.view-hive .z-rep-filters .btn.ok, body.view-hive .z-rep-filters .btn.ok:hov
   box-shadow: inset 0 0 0 1px var(--z-amber), 0 0 8px -2px var(--z-amber-glow);
 }
 .hive .rep { padding: 8px 0; border-bottom: 1px dashed rgba(124, 62, 32, .6); }
+.hive .rep .md { font-size: 12px; line-height: 1.45; }
 .hive .rep:last-child { border-bottom: 0; padding-bottom: 0; }
 .hive .rephead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; font-size: 11.5px; }
 .hive .rephead[data-hive-toggle] { cursor: pointer; border-radius: 3px; }
@@ -798,8 +812,8 @@ body.view-hive .z-rep-filters .btn.ok, body.view-hive .z-rep-filters .btn.ok:hov
 /* ---------------------------------------------------------------- markdown inside the hive */
 body.view-hive .md a { color: #ffb45e; }
 body.view-hive .md code { background: var(--z-surface-3); color: #ffd9a8; border-radius: 3px; }
-body.view-hive .md h1, body.view-hive .md h2 { margin: 12px 0 4px; font-size: 13.5px; font-weight: 700; color: var(--z-fg); }
-body.view-hive .md h3, body.view-hive .md h4 { color: var(--z-amber); }
+body.view-hive .md h1, body.view-hive .md h2 { margin: 8px 0 3px; font-size: 13px; font-weight: 700; color: var(--z-fg); }
+body.view-hive .md h3, body.view-hive .md h4 { margin: 6px 0 2px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--z-amber); }
 body.view-hive .md ol { margin: 2px 0; padding-left: 20px; }
 body.view-hive .md ol li::marker, body.view-hive .md ul li::marker { color: var(--z-amber-rim); }
 body.view-hive .md blockquote {
@@ -958,6 +972,11 @@ aside.wide .z-insp-tabs .tab.on, aside.wide .z-insp-tabs .tab.on:hover {
   .z-portrait-scanline::after { display: none; }
 }
 
+/* ---------------------------------------------------------------- tablet / split-screen */
+@media (max-width: 960px) {
+  .hive.on { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* ---------------------------------------------------------------- narrow windows */
 @media (max-width: 720px) {
   .hive.on { display: flex; flex-direction: column; padding: 8px; gap: 8px; }
@@ -968,16 +987,24 @@ aside.wide .z-insp-tabs .tab.on, aside.wide .z-insp-tabs .tab.on:hover {
   .z-supply-strip { flex-basis: 100%; }
   .z-pip { width: 24px; height: 28px; }
   .z-pip-ico { width: 18px; height: 18px; }
-  .z-swarm-console { gap: 8px; padding: 4px 6px 4px 4px; }
-  .z-portrait-box.sm { width: 46px; height: 46px; }
+  .z-swarm-console { gap: 5px; padding: 5px 6px; }
+  .z-swarm-top { gap: 8px; }
+  .z-portrait-box.sm { width: 44px; height: 44px; }
   .z-portrait-box.lg { width: 58px; height: 58px; }
   .z-drone-layout { gap: 8px; }
-  .z-rep-filters { margin-left: 0; max-width: 100%; overflow-x: auto; }
-  .z-topo-wrap { overflow-x: auto; }
+  .z-rep-filters { margin-left: 0; max-width: 100%; flex-wrap: wrap; overflow-x: auto; }
+  .z-topo-wrap { overflow: hidden; }
+  .z-topo-scroll { overflow-x: auto; -webkit-mask-image: linear-gradient(90deg, #000 92%, transparent); mask-image: linear-gradient(90deg, #000 92%, transparent); }
   .z-topo-svg { min-width: 520px; }
   .z-ci-bar-row { flex-wrap: wrap; }
   .z-ci-bar-label { flex-basis: 100%; }
   aside.wide { width: 100%; }
   .z-insp-meta { grid-template-columns: minmax(0, 1fr); }
-  body.view-hive header { gap: 6px 10px; }
+  body.view-hive header { gap: 5px 8px; padding: 7px 10px; }
+  body.view-hive header .grow { display: none; }
+  body.view-hive header .tools { width: 100%; }
+  body.view-hive #q { flex: 1; min-width: 0; }
+  .z-counts { gap: 4px 10px; }
+  .z-count { font-size: 11px; }
+  .z-count b { font-size: 13px; }
 }

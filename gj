@@ -2804,7 +2804,7 @@ def _parse_drone_stream_line(raw):
     return sid, doing, final
 
 
-def parse_drone_log_events(raw_text, max_events=200):
+def parse_drone_log_events(raw_text, max_events=200, drop_leading_partial=False):
     """Summarize a mixed Claude/Codex supervisor log tail in chronological order."""
     from collections import deque
 
@@ -2828,7 +2828,10 @@ def parse_drone_log_events(raw_text, max_events=200):
         error = obj.get("error") or obj.get("message") or obj.get("text")
         return (error.get("message") or error) if isinstance(error, dict) else error
 
-    for raw in raw_text.split("\n"):
+    lines = raw_text.split("\n")
+    if drop_leading_partial and any(line.strip() for line in lines[1:]):
+        lines = lines[1:]
+    for raw in lines:
         line = raw.strip()
         if not line:
             continue
@@ -2920,20 +2923,28 @@ def last_drone_doing(log_path):
     return ""
 
 
-def tail_drone_log(log_path, max_bytes=32768):
-    if not log_path:
-        return ""
+def _tail_drone_log_meta(log_path, max_bytes=32768):
+    if not log_path or max_bytes <= 0:
+        return "", False
     p = Path(log_path)
     if not p.exists():
-        return ""
+        return "", False
     try:
         with open(p, "rb") as f:
             f.seek(0, 2)
             size = f.tell()
-            f.seek(max(0, size - max_bytes))
-            return f.read().decode("utf-8", "replace")
+            if size > max_bytes:
+                f.seek(size - max_bytes - 1)
+                buf = f.read()
+                return buf[1:].decode("utf-8", "replace"), not buf.startswith(b"\n")
+            f.seek(0)
+            return f.read().decode("utf-8", "replace"), False
     except OSError:
-        return ""
+        return "", False
+
+
+def tail_drone_log(log_path, max_bytes=32768):
+    return _tail_drone_log_meta(log_path, max_bytes)[0]
 
 
 def _reap_dead_drones_tx(conn, swarm_id=None):
@@ -5739,10 +5750,10 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT * FROM prs WHERE effort_id = ? ORDER BY number", (row["effort_id"],))]
             task["resume"] = resume_cmd({"agent": row["harness"], "session_id": row["session_id"],
                                          "cwd": row["worktree"]}) if row["harness"] and row["session_id"] else ""
-            raw_log = tail_drone_log(row["log_path"], 65536)
+            raw_log, truncated_head = _tail_drone_log_meta(row["log_path"], 65536)
             self.send(200, json.dumps({
                 "id": row["id"], "title": row["title"], "log_path": row["log_path"], "log": raw_log,
-                "events": parse_drone_log_events(raw_log), "task": task}))
+                "events": parse_drone_log_events(raw_log, drop_leading_partial=truncated_head), "task": task}))
         else:
             self.send(404, '{"error":"not found"}')
 

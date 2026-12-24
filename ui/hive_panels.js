@@ -307,7 +307,7 @@
     return 'larvae';
   }
 
-  const STATUS_CHIP = {blocked: 'bad', done: 'ok', pr_open: 'merged', proposed: 'warn'};
+  const STATUS_CHIP = {claimed: 'ok', in_progress: 'ok', blocked: 'bad', done: 'ok', pr_open: 'merged', proposed: 'warn'};
 
   function droneCard(t, host, icons) {
     const {esc, ago, prChip} = host;
@@ -317,21 +317,22 @@
     const working = lv.state === 'working';
     const stalled = lv.state === 'stalled';
     const state = t.status === 'blocked' ? 'blocked' : stalled ? 'stalled' : working ? 'working' : t.status;
+    const casteKey = CASTE_URLS[t.harness] ? t.harness : 'unknown';
     const cls = ['drone', t.status, working ? 'working' : '', stalled ? 'stalled' : '', lv.pid_alive ? 'live' : '']
       .filter(Boolean).map(esc).join(' ');
     const doing = state === 'working' ? (lv.doing || 'Working…') : (t.blocker || t.result_summary || ((working || lv.pid_alive) ? lv.doing : '') || '');
     const pulse = !stalled && (working || lv.pid_alive)
       ? `<i class="pulse z-live-pulse" style="margin-top:0" title="${working ? 'Working' : 'Process alive'}"></i>` : '';
     return `<div class="${cls}" data-task-id="${id}">
-      <div class="z-drone-layout" style="display:flex;align-items:flex-start;gap:10px">
+      <div class="z-drone-layout">
         <span class="z-unit-tile ${esc(state)}" ${inspect} aria-label="Inspect Drone #${id}">
           ${icons.caste(t.harness, 34)}
           <span class="z-hp-bar"><span class="z-hp-fill"></span></span>
         </span>
-        <div class="z-drone-main" style="flex:1;min-width:0;overflow-wrap:anywhere">
+        <div class="z-drone-main">
           <div class="drow">
-            <span class="dtitle" ${inspect} style="min-width:min(100%,30ch)">#${id} ${esc(t.title)}</span>
-            <span class="chip z-caste-label">${esc(icons.label(t.harness))}</span>
+            <span class="dtitle" ${inspect}>#${id} ${esc(t.title)}</span>
+            <span class="chip z-caste-label z-caste-${esc(casteKey)}">${esc(icons.label(t.harness))}</span>
             ${t.model ? `<span class="chip z-model">${esc(t.model)}</span>` : ''}
             ${t.assignee ? `<span class="chip">${esc(t.assignee)}</span>` : ''}
             <span class="chip ${STATUS_CHIP[t.status] || ''}">${esc(t.status)}</span>
@@ -401,18 +402,20 @@
       }).join('');
 
     return `<section class="panel z-swarm" data-swarm-id="${esc(sid)}">
-      <div class="z-swarm-console" style="display:flex;align-items:center;gap:10px">
-        ${icons.overlord(olState)}
-        <div class="z-swarm-console-body" style="flex:1;min-width:0;overflow-wrap:anywhere">
-          <div class="swarm-head">
-            ${icons.caste('crest', 20)}
-            <span class="swarm-name">${esc(s.name)}</span>
+      <div class="z-swarm-console">
+        <div class="z-swarm-top">
+          ${icons.overlord(olState)}
+          <div class="z-swarm-console-body">
+            <div class="swarm-head">
+              ${icons.caste('crest', 20)}
+              <span class="swarm-name">${esc(s.name)}</span>
+              ${s.overlord_resume ? `<button class="btn sm z-cmd-btn z-ol-link" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">${icons.glyph('copy')} Overlord link</button>` : ''}
+            </div>
             ${safeRender(topo.renderSupplyStrip, s)}
-            ${s.overlord_resume ? `<button class="btn sm z-cmd-btn" style="margin-left:auto" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">${icons.glyph('copy')} Overlord link</button>` : ''}
           </div>
-          ${s.goal ? `<div class="goal" style="margin:3px 0">${esc(s.goal)}</div>` : ''}
-          ${ol.doing ? `<div class="dsub">${olState === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>Overlord: ${esc(ol.doing)}</span></div>` : ''}
         </div>
+        ${s.goal ? `<div class="goal">${esc(s.goal)}</div>` : ''}
+        ${ol.doing ? `<div class="dsub">${olState === 'working' ? '<i class="pulse" style="margin-top:0"></i>' : ''}<span>Overlord: ${esc(ol.doing)}</span></div>` : ''}
       </div>
       ${safeRender(topo.renderSwarmMap, s)}
       ${sigs.length ? `<div class="z-signals">
@@ -440,10 +443,10 @@
         ${d.swarm_name ? `<span class="chip">${esc(d.swarm_name)}</span>` : ''}
         ${d.task_id ? `<span class="chip" data-hive-act="inspect" data-id="${esc(d.task_id)}" role="button" tabindex="0" title="Inspect Drone #${esc(d.task_id)}">#${esc(d.task_id)}</span>` : ''}
         <span class="chip warn">${esc(d.status)}</span><span class="age">${ago(d.created_at)}</span></div>
-      ${d.context_md ? `<div class="md" style="margin-top:6px">${renderMarkdown(d.context_md)}</div>` : ''}
-      ${d.options_md ? `<div class="md" style="margin-top:6px"><h4>Options</h4>${renderMarkdown(d.options_md)}</div>` : ''}
-      ${d.recommendation ? `<div class="md" style="margin-top:6px"><b>Recommendation</b>${renderMarkdown(d.recommendation)}</div>` : ''}
-      ${d.overmind_reply ? `<div class="md" style="margin-top:6px;padding:6px 9px;border-left:2px solid var(--rev);background:var(--revsoft);border-radius:4px"><b>Overmind</b>${renderMarkdown(d.overmind_reply)}</div>` : ''}
+      ${d.context_md ? `<div class="md">${renderMarkdown(d.context_md)}</div>` : ''}
+      ${d.options_md ? `<div class="md"><h4>Options</h4>${renderMarkdown(d.options_md)}</div>` : ''}
+      ${d.recommendation ? `<div class="md"><h4>Recommendation</h4>${renderMarkdown(d.recommendation)}</div>` : ''}
+      ${d.overmind_reply ? `<div class="md z-overmind-reply"><b>Overmind</b>${renderMarkdown(d.overmind_reply)}</div>` : ''}
       <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to decision #${esc(d.id)}"${height ? ` style="height:${height}"` : ''} placeholder="Overmind feedback, conditions, or direction… (⌘/Ctrl+Enter to send as Discuss)">\n${esc(decDrafts[d.id] ?? '')}</textarea>
       <div class="dacts">
         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-id="${esc(d.id)}"${busy}>${image('/static/hive/sc2_transfusion.png')} Approve</button>
@@ -469,7 +472,7 @@
     const recent = Array.isArray(hiveData.recent_decisions) ? hiveData.recent_decisions : [];
     if (!open.length && !recent.length) return '';
     const histOpen = isOpen('evo-history', false);
-    const history = recent.length ? `<div class="z-evo-history${histOpen ? '' : ' collapsed'}" style="margin-top:8px">
+    const history = recent.length ? `<div class="z-evo-history${histOpen ? '' : ' collapsed'}">
         ${toggleHead('evo-history', histOpen, `<span class="z-group-label">Recent Decisions</span><span class="z-group-count">${recent.length}</span>`, 'z-group-head')}
         ${histOpen ? `<div class="z-group-body" data-hive-scroll="evo-history">${recent.map(d => resolvedDecisionHtml(d, host)).join('')}</div>` : ''}
       </div>` : '';
@@ -542,7 +545,7 @@
 
     return `<section class="panel z-reports">
       <div class="phead">${icons.caste('overlord', 18)}<h3>Reports</h3>${unreadTotal ? `<span class="chip warn">${esc(unreadTotal)} unread</span>` : ''}
-        <span class="z-rep-filters" style="display:flex;gap:4px;margin-left:auto;flex-wrap:wrap">${pills}</span>
+        <span class="z-rep-filters">${pills}</span>
       </div>
       <div class="z-rep-list" data-hive-scroll="reports">${body}</div>
     </section>`;

@@ -1791,6 +1791,39 @@ class DroneLog(unittest.TestCase):
             self.assertLessEqual(len(events[1][key]), 2000)
             self.assertTrue(events[1][key].endswith("…"))
 
+    def test_tail_drone_log_drops_partial_leading_line(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "task.jsonl"
+            line1 = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "error " + "x" * 120}})
+            line2 = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "clean second"}})
+            line3 = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "clean third"}})
+            p.write_text("\n".join([line1, line2, line3]) + "\n")
+            # Cut mid-way through line1: raw tail stays bounded, event parser drops the partial leading line
+            tail, truncated = gj._tail_drone_log_meta(str(p), max_bytes=len(line2) + len(line3) + 25)
+            self.assertTrue(truncated)
+            self.assertEqual(len(tail), len(line2) + len(line3) + 25)
+            events = gj.parse_drone_log_events(tail, drop_leading_partial=truncated)
+            self.assertEqual([e["kind"] for e in events], ["msg", "msg"])
+            self.assertIn("clean second", events[0]["title"])
+            # Exact line boundary cut preserves line2 without dropping it
+            exact, exact_trunc = gj._tail_drone_log_meta(str(p), max_bytes=len(line2) + len(line3) + 2)
+            self.assertFalse(exact_trunc)
+            self.assertTrue(exact.startswith(line2), exact)
+            self.assertEqual(len(gj.parse_drone_log_events(exact, drop_leading_partial=exact_trunc)), 2)
+            # Oversized final record > max_bytes preserves bounded raw tail & events with and without trailing newline
+            for suffix in ("\n", ""):
+                big = Path(td) / ("big_%d.jsonl" % len(suffix))
+                payload = ("prefix\n" + "fatal: " + ("z" * 3000) + " TAIL_MARKER" + suffix)
+                big.write_text(payload)
+                raw_tail = gj.tail_drone_log(str(big), max_bytes=2048)
+                self.assertEqual(len(raw_tail), 2048)
+                self.assertIn("TAIL_MARKER", raw_tail)
+                meta_tail, meta_trunc = gj._tail_drone_log_meta(str(big), max_bytes=1024)
+                self.assertTrue(meta_trunc)
+                big_events = gj.parse_drone_log_events(meta_tail, drop_leading_partial=meta_trunc)
+                self.assertEqual(len(big_events), 1)
+                self.assertIn("TAIL_MARKER", big_events[0]["title"] + big_events[0]["detail"])
+
 
 class Hive(unittest.TestCase):
     def setUp(self):
@@ -2129,6 +2162,15 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
         conn.execute("UPDATE efforts SET status = 'done' WHERE id = ?", (eid,))
         conn.commit()
         self.assertEqual(get_json(url)["task"]["status"], "done")
+
+        # Over-64KiB log cut mid-JSONL-line keeps bounded raw tail and omits spurious leading ERR event
+        big_prefix = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "error " + ("a" * 70000)}})
+        clean_tail = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Final clean msg"}})
+        log_file.write_text(big_prefix + "\n" + clean_tail + "\n")
+        big_res = get_json(url)
+        self.assertEqual(len(big_res["log"].encode("utf-8")), 65536)
+        self.assertEqual([e["kind"] for e in big_res["events"]], ["msg"])
+        self.assertIn("Final clean msg", big_res["events"][0]["title"])
 
     def test_hive_history_and_stats_http(self):
         get_json = self._serve_json()
@@ -2955,14 +2997,20 @@ const strip = topo.renderSupplyStrip({ id: 2, name: 'hive', max_supply: 10, acti
 if ((strip.match(/class="z-pip /g) || []).length !== 10) throw new Error('expected 10 pips');
 if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
 
-// Horizontal scroll preservation across rerender microtask
-let currentWrap = { scrollLeft: 140 };
-const nextWrap = { scrollLeft: 0 };
-sandbox.document.querySelector = (sel) => sel === '#drawer.on' && drawerOpen ? {} : (sel === '.z-topo-wrap[data-topo-id="zt-2"]' ? currentWrap : null);
+// Horizontal scroll preservation across rerender microtask on the inner .z-topo-scroll container
+let currentScroll = { scrollLeft: 140 };
+const nextScroll = { scrollLeft: 0 };
+const outerWrap = { scrollLeft: 0 };
+sandbox.document.querySelector = (sel) => sel === '#drawer.on' && drawerOpen ? {}
+  : sel === '.z-topo-scroll[data-topo-scroll="zt-2"]' ? currentScroll
+  : sel === '.z-topo-wrap[data-topo-id="zt-2"]' ? outerWrap : null;
 topo.renderSwarmMap({ id: 2, name: 'hive', max_supply: 10, active_supply: 2, status: 'active', tasks });
-currentWrap = nextWrap;
+currentScroll = nextScroll;
 Promise.resolve().then(() => {
-  if (nextWrap.scrollLeft !== 140) { console.error('scrollLeft not preserved:', nextWrap.scrollLeft); process.exit(1); }
+  if (nextScroll.scrollLeft !== 140 || outerWrap.scrollLeft !== 0) {
+    console.error('scrollLeft not preserved on inner scroller:', nextScroll.scrollLeft, outerWrap.scrollLeft);
+    process.exit(1);
+  }
   console.log('OK');
 });
 
