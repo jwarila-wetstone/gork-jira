@@ -834,7 +834,8 @@
   function focusSiblings(h, f) {
     return Array.from(h.querySelectorAll(`[${f.attr}]`)).filter(x => (
       x.dataset[f.prop] === f.val && x.tagName === f.tag && x.dataset.id === f.id
-      && x.dataset.v === f.v && x.dataset.opsAction === f.opsAction));
+      && x.dataset.v === f.v && x.dataset.opsAction === f.opsAction
+      && x.dataset.propRev === f.propRev && x.dataset.decRev === f.decRev));
   }
 
   function captureState(h) {
@@ -851,7 +852,8 @@
         if (ae.dataset[prop] === undefined) continue;
         st.focus = {
           prop, attr, val: ae.dataset[prop], id: ae.dataset.id, v: ae.dataset.v,
-          opsAction: ae.dataset.opsAction, tag: ae.tagName,
+          opsAction: ae.dataset.opsAction, propRev: ae.dataset.propRev, decRev: ae.dataset.decRev,
+          tag: ae.tagName,
         };
         st.focus.nth = Math.max(0, focusSiblings(h, st.focus).indexOf(ae));
         if (prop === 'decInput') st.focus.sel = [ae.selectionStart, ae.selectionEnd, ae.selectionDirection];

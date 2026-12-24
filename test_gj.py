@@ -6868,14 +6868,14 @@ console.log('OPS_UI_OK');
                                       gate_scope="swarm", task_id=t_blk["id"])
         with self.assertRaises(ValueError) as wk1:
             gj.hive_decision_update(conn, g_now["id"], ops_timing="pre_merge", expected_revision=g_now["revision"])
-        self.assertIn("exempts blocked task", str(wk1.exception))
+        self.assertIn("resume exemption", str(wk1.exception))
         gj.hive_decision_reply(conn, g_now["id"], "rejected", ops_action="skip", expected_revision=g_now["revision"])
 
         g_tpre = gj.hive_ops_gate_open(conn, "ops-r2", "Task pre_merge", "Hold", "echo 1", ops_timing="pre_merge",
                                        gate_scope="task", task_id=t_blk["id"])
         with self.assertRaises(ValueError) as wk2:
             gj.hive_decision_update(conn, g_tpre["id"], gate_scope="swarm", expected_revision=g_tpre["revision"])
-        self.assertIn("exempts blocked task", str(wk2.exception))
+        self.assertIn("resume exemption", str(wk2.exception))
         gj.hive_decision_reply(conn, g_tpre["id"], "rejected", ops_action="skip", expected_revision=g_tpre["revision"])
 
         # 3. post_merge resume checks explicit source_refs URL (including /files?w=1#diff) and unlinked tasks stay blocked
@@ -7089,6 +7089,212 @@ console.log('ROUND2_UI_OK');
             r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
             self.assertIn("ROUND2_UI_OK", r.stdout)
+
+    def test_manual_ops_gates_round3_canonical_repo_worktree_docs_and_quiet_gate(self):
+        import contextlib, io, shutil, subprocess
+        conn = gj.db()
+        gj.ensure_hive_schema(conn)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "remote", "add", "origin", "https://github.com/wetstone/drydock.git"],
+            check=True, capture_output=True,
+        )
+        other_repo = self.tmp / "other-repo"
+        other_repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(other_repo), check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/other/service.git"],
+                       cwd=str(other_repo), check=True)
+        sw = gj.hive_swarm_create(conn, "ops-r3", goal="Round 3 hardening", repo_root=str(self.repo), max_supply=4)
+
+        # Seed open PR #700 on wetstone/drydock (Swarm's repo)
+        e_sw = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Swarm PR', 'review', 'human', ?, 'codex', 'wetstone/drydock', 'feat/sw', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_sw, "https://github.com/wetstone/drydock/pull/700")
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE number = 700")
+        conn.commit()
+
+        # 1a. Task with repo_root override (other/service) and no synced #700 PR yet:
+        #     post_merge gate with pr_number=700 MUST stay blocked (cannot use wetstone/drydock#700!) and MUST NOT badge wetstone/drydock#700
+        t_ov = gj.hive_task_create(conn, "ops-r3", "Override task", status="queued", harness="codex")
+        conn.execute("UPDATE hive_tasks SET repo_root = ? WHERE id = ?", (str(other_repo), t_ov["id"]))
+        conn.commit()
+        g_ov = gj.hive_ops_gate_open(conn, "ops-r3", "Post-merge on other/service#700", "Wait", "echo 1",
+                                     ops_timing="post_merge", pr_number=700, task_id=t_ov["id"])
+        self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_ov["id"], is_resume=True)],
+                         [g_ov["id"]])
+        self.assertEqual(gj.board(conn)["efforts"][0]["prs"][0]["ops_gates"], [])
+        gj.hive_decision_reply(conn, g_ov["id"], "rejected", ops_action="skip", expected_revision=g_ov["revision"])
+
+        # 1b. Unrecognized explicit PR URL stays blocked even when task's effort has an OPEN GitHub PR
+        conn.execute("UPDATE hive_tasks SET effort_id = ?, repo_root = '' WHERE id = ?", (e_sw, t_ov["id"]))
+        conn.commit()
+        g_ext = gj.hive_ops_gate_open(
+            conn, "ops-r3", "External MR", "Wait", "echo 1", ops_timing="post_merge", task_id=t_ov["id"],
+            source_refs=[{"kind": "pr", "ref": "https://gitlab.example.com/org/repo/-/merge_requests/9"}],
+        )
+        self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_ov["id"], is_resume=True)],
+                         [g_ext["id"]])
+        gj.hive_decision_reply(conn, g_ext["id"], "rejected", ops_action="skip", expected_revision=g_ext["revision"])
+
+        # 2. Static future-exemption guard: changing now->post_merge (even with no PR yet) or post_merge->pre_merge is rejected
+        t_no_pr = gj.hive_task_create(conn, "ops-r3", "No PR yet", status="queued", harness="codex")
+        g_now = gj.hive_ops_gate_open(conn, "ops-r3", "Now gate", "Hold", "echo 1", ops_timing="now",
+                                      gate_scope="swarm", task_id=t_no_pr["id"])
+        with self.assertRaises(ValueError) as fut_err:
+            gj.hive_decision_update(conn, g_now["id"], ops_timing="post_merge", expected_revision=g_now["revision"])
+        self.assertIn("introduce a task resume exemption", str(fut_err.exception))
+        gj.hive_decision_reply(conn, g_now["id"], "rejected", ops_action="skip", expected_revision=g_now["revision"])
+
+        g_pm = gj.hive_ops_gate_open(conn, "ops-r3", "Post merge", "Hold", "echo 1", ops_timing="post_merge",
+                                     gate_scope="swarm", task_id=t_no_pr["id"])
+        with self.assertRaises(ValueError) as pm_err:
+            gj.hive_decision_update(conn, g_pm["id"], ops_timing="pre_merge", expected_revision=g_pm["revision"])
+        self.assertIn("introduce a task resume exemption", str(pm_err.exception))
+        gj.hive_decision_reply(conn, g_pm["id"], "rejected", ops_action="skip", expected_revision=g_pm["revision"])
+
+        # 3. Pre-merge runbook docs resolve against verified task worktree (seeing new & updated files; rejecting symlinks)
+        prev_doc_roots = gj.DECISION_REPO_ROOTS
+        gj.DECISION_REPO_ROOTS = (self.tmp,)
+        self.addCleanup(setattr, gj, "DECISION_REPO_ROOTS", prev_doc_roots)
+        (self.repo / "RUNBOOK.md").write_text("# Old Master Version\n", encoding="utf-8")
+        subprocess.run(["git", "add", "RUNBOOK.md"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-qm", "add runbook"], cwd=str(self.repo), check=True)
+        wt_doc = self.tmp / "wt-doc-test"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "hive/doc-test", str(wt_doc), "HEAD"],
+                       check=True, capture_output=True)
+        (wt_doc / "RUNBOOK.md").write_text("# Updated PR Branch Version\n", encoding="utf-8")
+        (wt_doc / "NEW_CUTOVER.md").write_text("# Brand New Pre-Merge Runbook\n", encoding="utf-8")
+        outside_secret = self.tmp / "outside.md"
+        outside_secret.write_text("SECRET", encoding="utf-8")
+        os.symlink(str(outside_secret), str(wt_doc / "ESCAPE.md"))
+        t_doc = gj.hive_task_create(conn, "ops-r3", "Doc task", status="pr_open", harness="codex",
+                                    worktree=str(wt_doc), branch="hive/doc-test")
+        g_doc = gj.hive_ops_gate_open(
+            conn, "ops-r3", "Pre-merge doc check", "Read runbook", "echo 1", ops_timing="pre_merge",
+            task_id=t_doc["id"],
+            source_refs=[
+                {"kind": "doc", "label": "RUNBOOK", "ref": "RUNBOOK.md"},
+                {"kind": "doc", "label": "NEW_CUTOVER", "ref": "NEW_CUTOVER.md"},
+                {"kind": "doc", "label": "ESCAPE", "ref": "ESCAPE.md"},
+            ],
+        )
+        enr = gj.hive_decision_get(conn, g_doc["id"], include_real_paths=True)
+        docs_by_lbl = {x["label"]: x for x in enr["lineage"]["docs"]}
+        self.assertTrue(docs_by_lbl["RUNBOOK"]["readable"])
+        self.assertTrue(docs_by_lbl["NEW_CUTOVER"]["readable"])
+        self.assertFalse(docs_by_lbl["ESCAPE"]["readable"])
+        loaded_upd = gj.load_decision_doc(docs_by_lbl["RUNBOOK"]["_real_path"], repo_root=str(self.repo),
+                                          extra_roots=enr.get("_doc_roots") or ())
+        self.assertIn("Updated PR Branch Version", loaded_upd["content"])
+        loaded_new = gj.load_decision_doc(docs_by_lbl["NEW_CUTOVER"]["_real_path"], repo_root=str(self.repo),
+                                          extra_roots=enr.get("_doc_roots") or ())
+        self.assertIn("Brand New Pre-Merge Runbook", loaded_new["content"])
+        gj.hive_decision_reply(conn, g_doc["id"], "rejected", ops_action="skip", expected_revision=g_doc["revision"])
+        gj.hive_task_update(conn, t_doc["id"], status="done")
+
+        # 4. decision-wait without --since ignores obsolete human reply after agent reopens an ops gate
+        g_re = gj.hive_ops_gate_open(conn, "ops-r3", "Agent reopen wait", "Check", "echo 1", ops_timing="cleanup")
+        d_disc = gj.hive_decision_reply(conn, g_re["id"], "discussing", ops_action="discuss", reply="Old human note",
+                                        expected_revision=g_re["revision"])
+        gj.hive_decision_update(conn, g_re["id"], comment="Updated runbook for round 2", reopen=True,
+                                expected_revision=d_disc["revision"])
+        with self.assertRaises(SystemExit) as reopen_wait:
+            with contextlib.redirect_stdout(io.StringIO()):
+                gj.cmd_decision_wait(type("A", (), {
+                    "decision_id": g_re["id"], "since": None, "timeout": -1, "interval": 0.01,
+                })())
+        self.assertEqual(reopen_wait.exception.code, 2)
+
+        # 5. Monotonic completed_at under clock rollback: swarm-wait --since still wakes!
+        g_re_cur = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (g_re["id"],)).fetchone())
+        auth_clk = gj.hive_decision_reply(conn, g_re["id"], "approved", ops_action="authorize", reply="Run it",
+                                          expected_revision=g_re_cur["revision"],
+                                          expected_proposal_rev=g_re_cur["proposal_rev"])
+        orig_now = gj.now
+        gj.now = lambda: auth_clk["decided_at"] - 10.0
+        try:
+            comp_clk = gj.hive_ops_gate_complete(conn, g_re["id"], "Done under clock skew",
+                                                 expected_authorization_seq=auth_clk["authorized_seq"])
+        finally:
+            gj.now = orig_now
+        self.assertGreater(comp_clk["completed_at"], auth_clk["decided_at"])
+        out_clk = io.StringIO()
+        with contextlib.redirect_stdout(out_clk):
+            gj.cmd_swarm_wait(type("A", (), {
+                "swarm": "ops-r3", "since": auth_clk["decided_at"], "since_rev": None, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("Done under clock skew", out_clk.getvalue())
+
+        # 6. Supervisor abort by swarm-wide gate sets blocked_by_ops_gate_id so report_gate stays quiet while Overmind-blocked
+        g_sw = gj.hive_ops_gate_open(conn, "ops-r3", "Swarm pause gate", "Pause all", "echo pause", ops_timing="now")
+        t_ab = gj.hive_task_create(conn, "ops-r3", "Aborted by swarm gate", status="queued", harness="codex",
+                                   worktree=str(wt_doc), branch="hive/doc-test")
+        conn.execute("UPDATE hive_tasks SET status = 'in_progress', launch_token = 'tok-ab', repo_root = ?, log_path = ? WHERE id = ?",
+                     (str(self.repo), str(self.tmp / "ab.jsonl"), t_ab["id"]))
+        conn.commit()
+        gj.supervise_drone(t_ab["id"], token="tok-ab")
+        ab_row = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_ab["id"],)).fetchone())
+        self.assertEqual(ab_row["status"], "blocked")
+        self.assertEqual(ab_row["blocked_by_ops_gate_id"], g_sw["id"])
+        snap_q = gj.hive_status_data(conn, swarm_ref="ops-r3")
+        gj.hive_report_post(conn, "hourly", "overlord:ops-r3", "Paused on gate", swarm_ref="ops-r3",
+                            snapshot_at=snap_q["swarms"][0]["report_gate"]["snapshot_at"],
+                            activity_rev=snap_q["swarms"][0]["report_gate"]["activity_rev"])
+        snap_q2 = gj.hive_status_data(conn, swarm_ref="ops-r3")
+        self.assertTrue(snap_q2["swarms"][0]["report_gate"]["waiting_on_overmind"])
+        self.assertTrue(snap_q2["swarms"][0]["report_gate"]["skip_hourly"])
+        # Once gate is skipped, the aborted task becomes Overlord work (skip_hourly -> False)
+        gj.hive_decision_reply(conn, g_sw["id"], "rejected", ops_action="skip", expected_revision=g_sw["revision"])
+        snap_q3 = gj.hive_status_data(conn, swarm_ref="ops-r3")
+        self.assertFalse(snap_q3["swarms"][0]["report_gate"]["waiting_on_overmind"])
+        self.assertFalse(snap_q3["swarms"][0]["report_gate"]["skip_hourly"])
+
+        # 7. Zero git remote lookups for historical repo-override tasks when no active ops gates exist
+        t_done_ov = gj.hive_task_create(conn, "ops-r3", "Done override", status="done", harness="codex")
+        conn.execute("UPDATE hive_tasks SET repo_root = ? WHERE id = ?", (str(other_repo), t_done_ov["id"]))
+        conn.commit()
+        git_calls = []
+        orig_sw_gh = gj._swarm_github_repo
+        gj._swarm_github_repo = lambda rr, tasks=(): (git_calls.append(rr) or orig_sw_gh(rr, tasks))
+        try:
+            gj.hive_status_data(conn, swarm_ref="ops-r3")
+        finally:
+            gj._swarm_github_repo = orig_sw_gh
+        self.assertNotIn(str(other_repo), git_calls)
+
+        # 8. Focus capture/restore in ui/hive_panels.js refuses to refocus Authorize when proposal_rev changed
+        if shutil.which("node"):
+            ui_dir = Path(gj.__file__).resolve().parent / "ui"
+            script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const uiDir = process.argv[1];
+const sandbox = { window: {}, document: { activeElement: null, querySelectorAll: () => [] }, console, setTimeout, clearTimeout };
+sandbox.window.HiveUI = {};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(uiDir, 'hive_panels.js'), 'utf8'), sandbox, { filename: 'hive_panels.js' });
+const mkBtn = rev => ({ tagName: 'BUTTON', dataset: { decAct: 'approved', id: '5', opsAction: 'authorize', propRev: String(rev), decRev: String(rev) }, focused: false, focus() { this.focused = true; } });
+const oldBtn = mkBtn(1), newBtn = mkBtn(2);
+let phase = 0;
+const root = {
+  scrollTop: 0,
+  contains: el => el === oldBtn,
+  querySelectorAll: sel => sel === '[data-dec-act]' ? [phase ? newBtn : oldBtn] : [],
+  set innerHTML(_) { phase = 1; },
+};
+sandbox.document.activeElement = oldBtn;
+const host = { $: () => root, esc: s => String(s), ago: () => '', prChip: () => '', getRepFilter: () => 'all' };
+const gate = { id: 5, kind: 'ops', ops_state: 'pending', title: 'deploy', ops_timing: 'now', gate_scope: 'swarm', revision: 2, proposal_rev: 2, commands_md: 'echo second' };
+sandbox.window.HiveUI.panels.renderHive({ swarms: [], open_ops_gates: [gate], open_decisions: [], open_signals: [], reports: [], ci_failures: [], summary: {} }, '', host);
+if (newBtn.focused) throw new Error('focus restored to Authorize after proposal_rev changed!');
+console.log('ROUND3_FOCUS_OK');
+"""
+            r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertIn("ROUND3_FOCUS_OK", r.stdout)
 
 
 if __name__ == "__main__":
