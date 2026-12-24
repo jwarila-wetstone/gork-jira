@@ -2834,6 +2834,43 @@ def tail_drone_log(log_path, max_bytes=32768):
         return ""
 
 
+def hive_drone_log(conn, task_id, max_bytes=16384, max_lines=40):
+    if not hive_tables_exist(conn):
+        raise ValueError("no task #%s" % task_id)
+    row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
+    if not row:
+        raise ValueError("no task #%s" % task_id)
+    mb = max(1, min(65536, int(16384 if max_bytes is None else max_bytes)))
+    ml = max(1, min(500, int(40 if max_lines is None else max_lines)))
+    lines = []
+    lp = Path(row["log_path"]) if row["log_path"] else None
+    if lp and lp.exists():
+        try:
+            lines = tail_lines(lp, mb)
+        except OSError:
+            lines = []
+        if not lines:
+            lines = tail_drone_log(row["log_path"], max_bytes=mb).splitlines()
+    tail = "\n".join(lines[-ml:]) if lines else ""
+    t = dict(row)
+    return {
+        "id": t["id"],
+        "title": t["title"],
+        "status": t["status"],
+        "assignee": t["assignee"],
+        "harness": t["harness"],
+        "model": t["model"],
+        "worktree": t["worktree"],
+        "branch": t["branch"],
+        "log_path": t["log_path"],
+        "exit_code": t["exit_code"],
+        "blocker": t["blocker"],
+        "result_summary": t["result_summary"],
+        "live": task_liveness(t),
+        "tail": tail,
+    }
+
+
 def _reap_dead_drones_tx(conn, swarm_id=None):
     """Reap confirmed-dead supervised tasks and abandoned launch reservations inside a write tx."""
     q = ("SELECT * FROM hive_tasks WHERE harness IN ('codex', 'claude') "
@@ -4239,6 +4276,153 @@ def cmd_decide(args):
     print("gj: decision #%d -> %s" % (dec["id"], dec["status"]))
 
 
+def _read_stdin_fields(values):
+    if sum(1 for v in values.values() if v == "-") > 1:
+        raise ValueError("at most one option may read from '-' (stdin)")
+    stdin_text = sys.stdin.read() if any(v == "-" for v in values.values()) else None
+    return {k: (stdin_text if v == "-" else v) for k, v in values.items()}
+
+
+def cmd_swarm_create(args):
+    conn = db()
+    try:
+        sw = hive_swarm_create(
+            conn, args.name, goal=args.goal, repo_root=args.repo_root,
+            overlord_session=args.overlord_session,
+            max_supply=args.max_supply, status=args.status,
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    print(json.dumps(sw, indent=2, default=str))
+
+
+def cmd_task_create(args):
+    conn = db()
+    try:
+        vals = _read_stdin_fields({"spec": args.spec})
+        task = hive_task_create(
+            conn, args.swarm, args.title,
+            spec=vals["spec"] or "", harness=args.harness or "",
+            model=args.model or "", assignee=args.assignee or "",
+            priority=args.priority, status=args.status,
+            worktree=args.worktree or "", branch=args.branch or "",
+            session_id=args.session_id or "",
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    print(json.dumps(task, indent=2, default=str))
+
+
+def cmd_task_update(args):
+    conn = db()
+    try:
+        vals = _read_stdin_fields({
+            "spec": args.spec,
+            "result_summary": args.result_summary,
+            "blocker": args.blocker,
+        })
+        task = hive_task_update(
+            conn, args.task_id,
+            title=args.title, spec=vals["spec"], status=args.status,
+            harness=args.harness, model=args.model, assignee=args.assignee,
+            session_id=args.session_id, worktree=args.worktree, branch=args.branch,
+            effort_id=args.effort_id, priority=args.priority,
+            result_summary=vals["result_summary"], blocker=vals["blocker"],
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    print(json.dumps(task, indent=2, default=str))
+
+
+def cmd_signal_post(args):
+    conn = db()
+    try:
+        vals = _read_stdin_fields({"body": args.body})
+        sig = hive_signal_post(
+            conn, args.swarm, args.from_agent, args.to_agent,
+            args.kind, vals["body"], task_id=args.task_id,
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    print(json.dumps(sig, indent=2, default=str))
+
+
+def cmd_signal_resolve(args):
+    conn = db()
+    try:
+        vals = _read_stdin_fields({"resolution": args.resolution})
+        sig = hive_signal_resolve(conn, args.signal_id, resolution=vals["resolution"] or "")
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    print(json.dumps(sig, indent=2, default=str))
+
+
+def cmd_decision_open(args):
+    conn = db()
+    try:
+        vals = _read_stdin_fields({
+            "context_md": args.context,
+            "options_md": args.options,
+            "recommendation": args.recommendation,
+        })
+        dec = hive_decision_open(
+            conn, args.swarm, args.title, vals["context_md"],
+            options_md=vals["options_md"] or "",
+            recommendation=vals["recommendation"] or "",
+            task_id=args.task_id,
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    print(json.dumps(dec, indent=2, default=str))
+
+
+def cmd_report_post(args):
+    conn = db()
+    try:
+        vals = _read_stdin_fields({"summary_md": args.summary})
+        rep = hive_report_post(
+            conn, args.kind, args.author, vals["summary_md"],
+            swarm_ref=args.swarm, metrics=args.metrics or "{}",
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    print(json.dumps(rep, indent=2, default=str))
+
+
+def cmd_drone_log(args):
+    conn = db()
+    try:
+        info = hive_drone_log(conn, args.task_id, max_bytes=args.bytes, max_lines=args.lines)
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(info, indent=2, default=str))
+        return
+    live = info["live"]
+    doing = ("  doing=" + clip(live["doing"], 120)) if live.get("doing") else ""
+    print("#%d [%s] %s (%s) live=%s%s" % (
+        info["id"], info["status"], info["assignee"] or "-", info["harness"] or "-",
+        live.get("state") or "idle", doing))
+    if info["tail"]:
+        print(info["tail"])
+
+
 def cmd_supervise(args):
     if args.daemonize:
         cmd = [sys.executable, str(Path(__file__).resolve()), "_supervise", str(args.task_id)]
@@ -4270,7 +4454,7 @@ MCP_INSTRUCTIONS = (
     "When linking rows to efforts(id), use plain effort_id INTEGER or ON DELETE SET NULL / ON DELETE CASCADE. "
     "For Zerg Swarm coordination, use the Hive tools (hive_status, swarm_create, task_create, task_update, "
     "spawn_drone [codex/claude only; never gemini], resume_drone, kill_drone, signal_post, signal_resolve, "
-    "decision_open, report_post)."
+    "decision_open, report_post, drone_log)."
 )
 MCP_TOOLS = [
     {
@@ -4653,12 +4837,35 @@ MCP_TOOLS = [
             "openWorldHint": False,
         },
     },
+    {
+        "name": "drone_log",
+        "description": (
+            "Read-only tail of a Hive Drone task's JSONL log along with its current status and live state. "
+            "Use instead of shell `tail`/`cat` on drone log files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "Task ID of the Drone."},
+                "max_bytes": {"type": "integer", "description": "Max trailing bytes to read (1-65536, default 16384)."},
+                "max_lines": {"type": "integer", "description": "Max trailing lines to return (1-500, default 40)."},
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
 ]
 MCP_TOOL_NAMES = frozenset(t["name"] for t in MCP_TOOLS)
 HIVE_MCP_TOOLS = frozenset({
     "hive_status", "swarm_create", "task_create", "task_update",
     "spawn_drone", "resume_drone", "kill_drone",
-    "signal_post", "signal_resolve", "decision_open", "report_post",
+    "signal_post", "signal_resolve", "decision_open", "report_post", "drone_log",
 })
 
 
@@ -4727,6 +4934,14 @@ def _mcp_hive_call(name, args):
             res = hive_report_post(
                 conn, args.get("kind"), args.get("author"), args.get("summary_md"),
                 swarm_ref=args.get("swarm"), metrics=args.get("metrics_json") or "{}",
+            )
+        elif name == "drone_log":
+            if args.get("task_id") is None:
+                raise ValueError("task_id is required")
+            res = hive_drone_log(
+                conn, args["task_id"],
+                max_bytes=args.get("max_bytes", 16384),
+                max_lines=args.get("max_lines", 40),
             )
         else:
             return "unknown hive tool: %s" % name, True
@@ -5848,7 +6063,7 @@ hand off durable state:
 When operating inside a Swarm (Overlord, Drone/Zergling, Queen, or Defiler), load the matching skill
 (`overlord`, `drone`, `queen`, or `defiler`) and coordinate via `gj` MCP Hive tools (`hive_status`,
 `swarm_create`, `task_create`, `task_update`, `spawn_drone`, `resume_drone`, `kill_drone`,
-`signal_post`, `signal_resolve`, `decision_open`, `report_post`):
+`signal_post`, `signal_resolve`, `decision_open`, `report_post`, `drone_log`):
 
 - **No acks / no chatter:** task state transitions in `gj.db` replace status messages; post signals
   only on `BLOCKED`, `DESIGN`, `ESCALATE`, `META_REDIRECT`, or `QUEEN_FIX`.
@@ -5857,6 +6072,10 @@ When operating inside a Swarm (Overlord, Drone/Zergling, Queen, or Defiler), loa
   subagents and track them with `task_create`/`task_update`).
 - **Human gates:** open an Evolution Chamber decision (`decision_open` + `gj decision-wait`) for
   design/schema/API changes; never run `gh pr merge`.
+- **CLI fallback & permission hygiene:** if the `gj` MCP server is stale (missing Hive tools), run
+  matching single `gj` subcommands (`gj swarm-create`, `gj task-create`, `gj task-update`, `gj spawn`,
+  `gj report-post`, `gj drone-log`, etc.) rather than writing throwaway scratch scripts, and never
+  chain unsandboxed commands with `&&`, `;`, `||`, or `|`.
 
 `gj` detects the agent and session on its own. If a `gj` command fails, mention it once and keep working.
 """ + MARK_END + "\n"
@@ -5879,6 +6098,8 @@ CODEX_SAFE_SUBCMDS = (
     "start", "stage", "pr", "status", "note", "edit", "ls", "sync",
     "codex-wait", "ci-wait", "merge-wait", "history", "scan", "sql",
     "hive", "decision-wait", "swarm-wait", "summary",
+    "swarm-create", "task-create", "task-update", "signal-post",
+    "signal-resolve", "decision-open", "report-post", "drone-log",
 )
 CODEX_RULES_TEXT = (
     CODEX_RULES_HEADER
@@ -6067,6 +6288,9 @@ def cmd_install(args):
         if agent == "codex":
             codex_sandbox(args.uninstall)
             codex_rules(args.uninstall)
+        elif agent == "gemini" and not args.uninstall:
+            print("gj: in Antigravity Settings -> Permissions, allow write_file(%s) "
+                  "and reload the gj MCP server after upgrades" % DB_PATH.parent)
 
 
 CODEX_BLOCK = '# gj:begin\n[sandbox_workspace_write]\nwritable_roots = [%s]\n# gj:end\n'
@@ -6247,6 +6471,84 @@ def main(argv=None):
     p.add_argument("--reply", default="")
     p.set_defaults(fn=cmd_decide)
 
+    p = sub.add_parser("swarm-create", help="create or update a Hive Swarm")
+    p.add_argument("name")
+    p.add_argument("--goal")
+    p.add_argument("--repo-root")
+    p.add_argument("--overlord-session")
+    p.add_argument("--max-supply", type=int)
+    p.add_argument("--status", choices=HIVE_SWARM_STATUSES)
+    p.set_defaults(fn=cmd_swarm_create)
+
+    p = sub.add_parser("task-create", help="create a task in a Swarm's Spawning Pool")
+    p.add_argument("--swarm", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--spec", default="", help="task spec, or '-' to read stdin")
+    p.add_argument("--harness", choices=HIVE_HARNESSES, default="")
+    p.add_argument("--model")
+    p.add_argument("--assignee")
+    p.add_argument("--status", choices=HIVE_TASK_STATUSES, default="queued")
+    p.add_argument("--priority", type=int, default=50)
+    p.add_argument("--worktree")
+    p.add_argument("--branch")
+    p.add_argument("--session-id")
+    p.set_defaults(fn=cmd_task_create)
+
+    p = sub.add_parser("task-update", help="update a Hive task")
+    p.add_argument("task_id", type=int)
+    p.add_argument("--title")
+    p.add_argument("--spec", help="updated spec, or '-' to read stdin")
+    p.add_argument("--status", choices=HIVE_TASK_STATUSES)
+    p.add_argument("--harness", choices=HIVE_HARNESSES)
+    p.add_argument("--model")
+    p.add_argument("--assignee")
+    p.add_argument("--session-id")
+    p.add_argument("--worktree")
+    p.add_argument("--branch")
+    p.add_argument("--effort-id", type=int)
+    p.add_argument("--priority", type=int)
+    p.add_argument("--result-summary", help="summary text, or '-' to read stdin")
+    p.add_argument("--blocker", help="blocker text, or '-' to read stdin")
+    p.set_defaults(fn=cmd_task_update)
+
+    p = sub.add_parser("signal-post", help="post an out-of-band Hive signal")
+    p.add_argument("--swarm", required=True)
+    p.add_argument("--from", dest="from_agent", required=True)
+    p.add_argument("--to", dest="to_agent", required=True)
+    p.add_argument("--kind", required=True, type=str.upper, choices=HIVE_SIGNAL_KINDS)
+    p.add_argument("--body", required=True, help="signal body, or '-' to read stdin")
+    p.add_argument("--task-id", type=int)
+    p.set_defaults(fn=cmd_signal_post)
+
+    p = sub.add_parser("signal-resolve", help="resolve an open Hive signal")
+    p.add_argument("signal_id", type=int)
+    p.add_argument("--resolution", default="", help="resolution note, or '-' to read stdin")
+    p.set_defaults(fn=cmd_signal_resolve)
+
+    p = sub.add_parser("decision-open", help="open an Evolution Chamber design decision")
+    p.add_argument("--swarm", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--context", required=True, help="markdown context, or '-' to read stdin")
+    p.add_argument("--options", default="", help="markdown options, or '-' to read stdin")
+    p.add_argument("--recommendation", default="", help="recommended option, or '-' to read stdin")
+    p.add_argument("--task-id", type=int)
+    p.set_defaults(fn=cmd_decision_open)
+
+    p = sub.add_parser("report-post", help="publish a Hive report (hourly, meta_2h, queen_patrol, daily_sweep)")
+    p.add_argument("--kind", required=True, choices=HIVE_REPORT_KINDS)
+    p.add_argument("--author", required=True)
+    p.add_argument("--summary", required=True, help="markdown report, or '-' to read stdin")
+    p.add_argument("--swarm")
+    p.add_argument("--metrics", default="{}", help="JSON object of structured metrics")
+    p.set_defaults(fn=cmd_report_post)
+
+    p = sub.add_parser("drone-log", help="show trailing lines and live status of a Drone task log")
+    p.add_argument("task_id", type=int)
+    p.add_argument("--bytes", type=int, default=16384)
+    p.add_argument("--lines", type=int, default=40)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_drone_log)
+
     p = sub.add_parser("decision-wait", help="wait for Overmind reply on an Evolution Chamber decision")
     p.add_argument("decision_id", type=int)
     p.add_argument("--since", type=float, help="only return discussing replies newer than this decided_at timestamp")
@@ -6293,7 +6595,7 @@ def main(argv=None):
     p.add_argument("--path", action="store_true", help="print the SQLite database path")
     p.set_defaults(fn=cmd_sql)
 
-    p = sub.add_parser("mcp", help="run stdio MCP server exposing schema, query, and sql tools")
+    p = sub.add_parser("mcp", help="run stdio MCP server exposing SQL and Hive coordination tools")
     p.set_defaults(fn=cmd_mcp)
 
     p = sub.add_parser("note", help="set the effort's note")
