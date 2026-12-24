@@ -2939,7 +2939,11 @@ def _tail_drone_log_meta(log_path, max_bytes=32768):
             if size > max_bytes:
                 f.seek(size - max_bytes - 1)
                 buf = f.read(max_bytes + 1)
-                return buf[1:].decode("utf-8", "replace"), not buf.startswith(b"\n")
+                tail = buf[1:]
+                i = 0
+                while i < len(tail) and (tail[i] & 0xC0) == 0x80:
+                    i += 1
+                return tail[i:].decode("utf-8", "replace"), not buf.startswith(b"\n")
             f.seek(0)
             return f.read(size).decode("utf-8", "replace"), False
     except OSError:
