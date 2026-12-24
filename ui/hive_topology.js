@@ -1,7 +1,10 @@
-/* Hive topology: header counts, supply cocoon strip, and the creep topology SVG map.
+/* Hive topology: header counts, the SC2 Heart of the Swarm 10-slot unit selection grid, and the
+ * tactical-minimap Creep Topology SVG.
  * Exports window.HiveUI.topology = { renderHeaderCounts, renderSupplyStrip, renderSwarmMap, freshnessChip }.
  * Every dynamic string goes through HiveHost.esc. SVG colors use --z-* variables with hex fallbacks,
- * set through inline style because var() is not reliable inside SVG presentation attributes. */
+ * set through inline style because var() is not reliable inside SVG presentation attributes.
+ * Unit art is the Blizzard HotS icon set under /static/hive/: HiveUI.icons.casteUrl when the icon module
+ * provides it, else the local SC2_ICONS map, so real icons render with either hive_icons.js. */
 (function () {
   'use strict';
   const HiveUI = (window.HiveUI = window.HiveUI || {});
@@ -13,19 +16,23 @@
   const HARNESSES = { claude: 1, codex: 1, gemini: 1 };
   const STATUSES = { proposed: 1, queued: 1, claimed: 1, in_progress: 1, pr_open: 1, blocked: 1, done: 1, dropped: 1 };
   const C = {
-    acid: 'var(--z-acid, #39ff88)',
-    creep: 'var(--z-creep, #9b5de5)',
-    blood: 'var(--z-blood, #f43f5e)',
-    violet: 'var(--z-violet, #c084fc)',
-    larva: 'var(--z-larva, #f59e0b)',
-    faint: 'var(--z-faint, #75698f)',
-    fg: 'var(--z-fg, #efeaf8)',
-    mut: 'var(--z-mut, #a99ec2)',
-    bg: 'var(--z-bg, #0c0a12)',
-    surface: 'var(--z-surface, #14101f)',
-    surface2: 'var(--z-surface-2, #1c162b)',
-    border: 'var(--z-border, #2e2444)',
+    acid: 'var(--z-acid, #26f54d)',
+    amber: 'var(--z-amber, #ff9c2a)',
+    bezel: 'var(--z-amber-dim, #c96a1c)',
+    carapace: 'var(--z-carapace, #7c3e20)',
+    creep: 'var(--z-creep, #a83c54)',
+    blood: 'var(--z-blood, #e11d48)',
+    violet: 'var(--z-violet, #c882ff)',
+    larva: 'var(--z-larva, #ff9c2a)',
+    faint: 'var(--z-faint, #8f7a64)',
+    fg: 'var(--z-fg, #f4eadc)',
+    mut: 'var(--z-mut, #cbb7a0)',
+    bg: 'var(--z-bg, #070405)',
+    surface: 'var(--z-surface, #140a0c)',
+    surface2: 'var(--z-surface-2, #1f0f10)',
+    border: 'var(--z-border, #5a2b17)',
   };
+  const WELL = '#040203'; // pitch-black SC2 socket well
   const STATE_COLOR = { working: C.acid, blocked: C.blood, pr_open: C.violet, queued: C.larva, done: C.faint };
   const STATE_RANK = { working: 0, blocked: 1, pr_open: 2, queued: 3, done: 4 };
   const LEGEND = [['working', 'working'], ['blocked', 'blocked'], ['pr_open', 'PR open'], ['queued', 'larvae'], ['done', 'done']];
@@ -33,6 +40,19 @@
     claude: 'Drone · Claude', codex: 'Hydralisk · Codex', gemini: 'Zergling · Gemini',
     overlord: 'Overlord', overmind: 'Overmind', hatchery: 'Hatchery',
   };
+
+  const SC2_BASE = '/static/hive/';
+  const SC2_ICONS = {
+    overmind: 'sc2_hive.png', hive: 'sc2_hive.png', overlord: 'sc2_overlord.png', hatchery: 'sc2_hatchery.png',
+    pool: 'sc2_pool.png', evo: 'sc2_evo.png', claude: 'sc2_drone.png', codex: 'sc2_hydralisk.png',
+    gemini: 'sc2_zergling.png', queen: 'sc2_queen.png', defiler: 'sc2_viper.png', infestor: 'sc2_infestor.png',
+    overseer: 'sc2_overseer.png', creep: 'sc2_creep.gif', supply: 'sc2_supply.gif', cocoon: 'sc2_cocoon.gif',
+    crest: 'sc2_zerg_crest.png', unknown: 'sc2_cocoon.gif',
+  };
+  // Whatever an icon module returns, only same-origin HotS assets reach a src/href.
+  const SC2_URL_RE = /^\/static\/hive\/sc2_[A-Za-z0-9_-]+\.(?:png|gif)$/;
+  // Interactive targets that open the Drone Inspector: map nodes and selection-grid slots.
+  const UNIT_SELS = ['.z-node[data-hive-act]', '.z-pip[data-hive-act]'];
 
   /* ---------- helpers ---------- */
 
@@ -66,6 +86,10 @@
     return String(Math.round(n * 10) / 10);
   }
 
+  function classes(...parts) {
+    return parts.filter(Boolean).join(' ');
+  }
+
   // Clip on code points before escaping so entities and surrogate pairs are never cut.
   function clip(s, max) {
     const chars = Array.from(String(s == null ? '' : s).replace(/\s+/g, ' ').trim());
@@ -86,6 +110,7 @@
     }
   }
 
+  // Inline glyph from hive_icons.js (HTML context only; the map draws SC2 art with <image>).
   function icon(kind, size, isGlyph) {
     const ic = HiveUI.icons;
     const fn = ic && (isGlyph ? ic.glyph : ic.caste);
@@ -95,6 +120,24 @@
     } catch (e) {
       return '';
     }
+  }
+
+  function sc2Url(kind) {
+    const k = String(kind || '').toLowerCase();
+    const ic = HiveUI.icons;
+    if (ic && typeof ic.casteUrl === 'function') {
+      try {
+        const u = ic.casteUrl(k);
+        if (typeof u === 'string' && SC2_URL_RE.test(u)) return u;
+      } catch (e) { /* fall back to the local map */ }
+    }
+    return SC2_BASE + (Object.prototype.hasOwnProperty.call(SC2_ICONS, k) ? SC2_ICONS[k] : SC2_ICONS.unknown);
+  }
+
+  // Decorative HotS icon for HTML contexts (header counts, supply pill, selection grid).
+  function sc2Img(kind, size, cls, lazy) {
+    const { esc } = host();
+    return `<img class="${cls || 'z-ico z-sc2-ico'}" src="${esc(sc2Url(kind))}" width="${size}" height="${size}" alt="" aria-hidden="true"${lazy ? ' loading="lazy"' : ''}>`;
   }
 
   function casteLabel(kind) {
@@ -176,6 +219,12 @@
       + `<circle cx="${d / 2}" cy="${d / 2}" r="${r || 3.5}" style="fill:${color}"/></svg>`;
   }
 
+  // Legend swatch: a tiny beveled SC2 socket in the state color.
+  function swatch(color) {
+    return '<svg class="z-dot z-swatch" width="9" height="9" viewBox="0 0 9 9" aria-hidden="true" style="vertical-align:middle">'
+      + `<rect x=".75" y=".75" width="7.5" height="7.5" rx="1.5" stroke-width="1.5" style="fill:${WELL};stroke:${color}"/></svg>`;
+  }
+
   /* ---------- header counts ---------- */
 
   function renderHeaderCounts(sm) {
@@ -184,15 +233,15 @@
     const used = num(m.total_supply);
     const cap = num(m.max_supply) || MAX_UNITS;
     const items = [
-      ['working', `${used}/${cap}`, used, 'supply', icon('cocoon', 12),
+      ['working', `${used}/${cap}`, used, 'supply', sc2Img('supply', 14),
         `Supply: ${used} of ${cap} Drone slots in use across active Swarms`],
-      ['you', num(m.open_decisions), num(m.open_decisions), 'evolution', icon('evo', 12),
+      ['you', num(m.open_decisions), num(m.open_decisions), 'evolution', sc2Img('evo', 14),
         'Evolution Chamber design decisions waiting on the Overmind'],
-      ['you', num(m.open_signals), num(m.open_signals), 'creep signals', icon('creep', 12),
+      ['you', num(m.open_signals), num(m.open_signals), 'creep signals', sc2Img('creep', 14),
         'Open creep signals (BLOCKED / DESIGN / ESCALATE) from the brood'],
-      ['review', num(m.merge_gate_prs), num(m.merge_gate_prs), 'merge gate', icon('pr', 12, true),
+      ['review', num(m.merge_gate_prs), num(m.merge_gate_prs), 'merge gate', icon('pr', 13, true),
         'PRs waiting at the human merge gate'],
-      ['idle', num(m.unread_reports), num(m.unread_reports), 'unread reports', icon('report', 12, true),
+      ['idle', num(m.unread_reports), num(m.unread_reports), 'unread reports', icon('report', 13, true),
         'Overlord / Queen / Defiler reports not yet acknowledged'],
     ];
     return items.map(([k, shown, n, label, ico, tip]) =>
@@ -200,7 +249,7 @@
     ).join('');
   }
 
-  /* ---------- supply strip ---------- */
+  /* ---------- supply strip: SC2 unit selection grid ---------- */
 
   function freshnessChip(ts, label, warnMins) {
     const { esc } = host();
@@ -266,6 +315,29 @@
     return `<span class="chip z-brood${n ? ' ' + cls : ' zero'}" title="${esc(tip)}"><b>${n}</b> ${esc(label)}</span>`;
   }
 
+  // One selected unit: HotS icon over the green wireframe health bar; click or Enter/Space inspects it.
+  function pipSlot(t, i, cap, lvl) {
+    const { esc } = host();
+    const hp = '<span class="z-pip-hp"></span>';
+    if (!t) {
+      return `<span class="${classes('z-pip', 'filled', 'unknown', lvl)}" title="${esc(`Supply slot ${i + 1}/${cap} in use`)}">`
+        + sc2Img('cocoon', 22, 'z-pip-ico', true) + hp + '</span>';
+    }
+    const h = harnessOf(t);
+    const lv = liveOf(t);
+    const cond = t.status === 'blocked' ? 'blocked' : lv.state === 'stalled' ? 'stalled' : '';
+    const tip = [
+      `#${t.id} ${t.assignee || 'unassigned'} (${t.harness || 'any'}) — ${t.title || 'untitled'}`,
+      lv.doing ? `${lv.state === 'stalled' ? 'stalled' : 'doing'}: ${lv.doing}` : '',
+      cond === 'blocked' && t.blocker ? `Blocker: ${t.blocker}` : '',
+      'Click to open the Drone Inspector',
+    ].filter(Boolean).join('\n');
+    const aria = `Inspect task #${t.id}: ${t.title || 'untitled'}${cond ? ' (' + cond + ')' : ''}`;
+    return `<span class="${classes('z-pip', 'filled', h || 'unknown', cond, lvl)}" data-hive-act="inspect" data-id="${esc(t.id)}" `
+      + `role="button" tabindex="0" title="${esc(tip)}" aria-label="${esc(aria)}">`
+      + sc2Img(h || 'unknown', 22, 'z-pip-ico', true) + hp + '</span>';
+  }
+
   function renderSupplyStrip(s) {
     const { esc } = host();
     const sw = s || {};
@@ -273,23 +345,12 @@
     const lvl = sup.level ? ' ' + sup.level : '';
     let pips = '';
     for (let i = 0; i < sup.cap; i++) {
-      if (i >= sup.used) {
-        pips += `<span class="z-pip empty" title="${esc(`Empty supply cocoon · slot ${i + 1}/${sup.cap}`)}"></span>`;
-        continue;
-      }
-      const t = sup.active[i];
-      if (!t) {
-        pips += `<span class="z-pip filled${lvl}" title="${esc(`Supply slot ${i + 1}/${sup.cap} in use`)}"></span>`;
-        continue;
-      }
-      const h = harnessOf(t);
-      const lv = liveOf(t);
-      const tip = `#${t.id} ${t.assignee || 'unassigned'} (${t.harness || 'any'}) — ${t.title || 'untitled'}`
-        + (lv.doing ? `\n${lv.state === 'stalled' ? 'stalled' : 'doing'}: ${lv.doing}` : '');
-      pips += `<span class="z-pip filled${h ? ' ' + h : ''}${lvl}" title="${esc(tip)}"></span>`;
+      pips += i >= sup.used
+        ? `<span class="z-pip empty" title="${esc(`Empty supply slot ${i + 1}/${sup.cap}`)}"></span>`
+        : pipSlot(sup.active[i], i, sup.cap, sup.level);
     }
     const c = broodCounts(sup.tasks);
-    const supplyTip = `${sup.used} of ${sup.cap} supply cocoons filled`
+    const supplyTip = `${sup.used} of ${sup.cap} supply slots filled`
       + (sup.level === 'full' ? ' — at cap, no new Drones can hatch' : sup.level === 'warn' ? ' — nearing cap' : '');
     const vitals = [
       swarmStatusChip(sw),
@@ -302,26 +363,29 @@
       broodChip(c.queued, 'larvae', 'warn', 'Queued and proposed tasks'),
     ].join('');
     return `<span class="z-supply-strip${lvl}">`
-      + `<span class="z-pips${lvl}" role="img" aria-label="${esc(supplyTip)}">${pips}</span>`
-      + `<span class="supply${lvl}" title="${esc(supplyTip)}">${sup.used}/${sup.cap} supply</span>`
+      + `<span class="z-pips z-sc2-grid${lvl}" role="group" aria-label="${esc('Unit selection: ' + supplyTip)}">${pips}</span>`
+      + `<span class="supply${lvl}" title="${esc(supplyTip)}">${sc2Img('supply', 14)} ${sup.used}/${sup.cap} supply</span>`
       + `<span class="z-vitals">${vitals}</span>`
       + '</span>';
   }
 
-  /* ---------- creep topology map ---------- */
+  /* ---------- creep topology: SC2 tactical minimap ---------- */
+
+  // Spine and node geometry (viewBox units). Brood units fan out on an arc right of UX.
+  const OM = 44;
+  const OL = 146;
+  const HX = 262;
+  const UX = 392;
+  const OM_S = 34;
+  const OL_S = 32;
+  const HX_S = 40;
+  const U_S = 22;
+  const HUB = HX_S / 2 + 4; // half-size of the Hatchery's outer tactical ring
+  const LABEL_DY = 35; // name baseline below each spine node's center
 
   function curve(x1, y1, x2, y2, bend) {
     const dx = (x2 - x1) * 0.5;
     return `M${f1(x1)} ${f1(y1)} C${f1(x1 + dx)} ${f1(y1 - bend)} ${f1(x2 - dx)} ${f1(y2 + bend)} ${f1(x2)} ${f1(y2)}`;
-  }
-
-  function hexPoints(cx, cy, r) {
-    const pts = [];
-    for (let i = 0; i < 6; i++) {
-      const a = Math.PI / 3 * i;
-      pts.push(f1(cx + r * Math.cos(a)) + ',' + f1(cy + r * Math.sin(a)));
-    }
-    return pts.join(' ');
   }
 
   const TENDRIL_STYLE = {
@@ -347,18 +411,33 @@
     return out;
   }
 
-  function halo(cx, cy, r0, r1, color) {
-    return `<circle class="z-halo" cx="${f1(cx)}" cy="${f1(cy)}" r="${r0}" fill="none" stroke-width="2" style="stroke:${color}">`
-      + `<animate attributeName="r" values="${r0};${r1}" dur="2.5s" repeatCount="indefinite"/>`
-      + '<animate attributeName="opacity" values=".75;0" dur="2.5s" repeatCount="indefinite"/></circle>';
+  // Pulsing glow plate behind a socket (working Overlord / Drones). Only opacity animates.
+  function aura(cx, cy, s, pad, color, animate) {
+    const w = s + pad * 2;
+    return `<rect class="z-aura" x="${f1(cx - w / 2)}" y="${f1(cy - w / 2)}" width="${f1(w)}" height="${f1(w)}" rx="${pad + 3}" `
+      + `stroke-width="1" opacity="${animate ? '.3' : '.22'}" style="fill:${color};fill-opacity:.35;stroke:${color}">`
+      + (animate ? '<animate attributeName="opacity" values=".12;.5;.12" dur="2.4s" repeatCount="indefinite"/>' : '')
+      + '</rect>';
   }
 
-  function nodeIcon(kind, cx, cy, size, color, fallbackR) {
-    const ico = icon(kind, size);
-    if (ico) {
-      return `<g transform="translate(${f1(cx - size / 2)} ${f1(cy - size / 2)})" style="color:${color}">${ico}</g>`;
-    }
-    return `<circle cx="${f1(cx)}" cy="${f1(cy)}" r="${fallbackR}" style="fill:${color}"/>`;
+  // Beveled SC2 socket: pitch-black well, state-colored rim, clipped HotS icon, inner corner accents.
+  function socket(cx, cy, s, color, kind, uid, sw) {
+    const { esc } = host();
+    const x = cx - s / 2;
+    const y = cy - s / 2;
+    const inset = s >= 30 ? 2 : 1.5;
+    const L = Math.max(3, Math.round(s * 0.2));
+    const a = x + 2;
+    const b = y + 2;
+    const c = x + s - 2;
+    const d = y + s - 2;
+    const corners = `M${f1(a)} ${f1(b + L)}V${f1(b)}H${f1(a + L)}M${f1(c - L)} ${f1(b)}H${f1(c)}V${f1(b + L)}`
+      + `M${f1(c)} ${f1(d - L)}V${f1(d)}H${f1(c - L)}M${f1(a + L)} ${f1(d)}H${f1(a)}V${f1(d - L)}`;
+    return `<rect class="z-sock-rim" x="${f1(x - 0.5)}" y="${f1(y - 0.5)}" width="${s + 1}" height="${s + 1}" rx="3.5" fill="none" stroke-width="1" opacity=".7" style="stroke:#000"/>`
+      + `<rect class="z-sock" x="${f1(x + 0.5)}" y="${f1(y + 0.5)}" width="${s - 1}" height="${s - 1}" rx="3" stroke-width="${sw || 1.2}" style="fill:${WELL};stroke:${color}"/>`
+      + `<image class="z-sc2-img" href="${esc(sc2Url(kind))}" x="${f1(x + inset)}" y="${f1(y + inset)}" width="${f1(s - inset * 2)}" height="${f1(s - inset * 2)}" `
+      + `preserveAspectRatio="xMidYMid slice" clip-path="url(#${uid}-clip)" aria-hidden="true"/>`
+      + `<path class="z-bevel" d="${corners}" fill="none" stroke-width="1" opacity=".9" style="stroke:${color}"/>`;
   }
 
   function nodeLabels(cx, cy, name, sub, subColor) {
@@ -402,35 +481,47 @@
     ].filter(Boolean).join('\n');
   }
 
-  function renderUnit(u, ux, uy, animate) {
+  // A working Drone whose heartbeat went stale reads amber everywhere: socket, bar, tendril, text.
+  function isStalled(u) {
+    return u.st === 'working' && liveOf(u.t).state === 'stalled';
+  }
+
+  function unitColor(u) {
+    return isStalled(u) ? C.larva : STATE_COLOR[u.st];
+  }
+
+  // A brood unit row: 22x22 socket centered at (ux, uy - 1), a 22x2.5 wireframe status bar flush
+  // beneath it, then title and meta text. The row's hit area is exactly one rowGap tall.
+  function renderUnit(u, ux, uy, animate, uid, rowGap) {
     const { esc } = host();
     const t = u.t;
     const st = u.st;
     const h = harnessOf(t);
     const status = statusOf(t);
     const lv = liveOf(t);
-    const color = STATE_COLOR[st];
-    const classes = ['z-node', 'unit', st];
-    if (status && status !== st) classes.push(status);
-    classes.push(h || 'unknown');
-    if (lv.state === 'stalled') classes.push('stalled');
-    const lx = ux + 16;
+    const stalled = isStalled(u);
+    const color = unitColor(u);
+    const cls = classes('z-node', 'unit', st, status !== st && status, h || 'unknown', lv.state === 'stalled' && 'stalled');
+    const sy = uy - 1;
+    const lx = ux + U_S / 2 + 6;
     const titleChars = Math.max(8, Math.floor((W - 10 - lx) / 6.3));
     const metaChars = Math.max(8, Math.floor((W - 10 - lx) / 5.1));
     const detail = unitDetail(t, st);
     const casteShort = casteLabel(h || t.harness).split(' · ')[0];
     const meta = [casteShort, unitStatusText(t, st), detail].filter(Boolean).join(' · ');
     const aria = `Inspect task #${t.id}: ${t.title || 'untitled'} (${unitStatusText(t, st)})`;
-    let g = `<g class="${esc(classes.join(' '))}" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" `
+    let g = `<g class="${esc(cls)}" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" `
       + `aria-label="${esc(aria)}" cursor="pointer"${st === 'done' ? ' opacity=".72"' : ''}>`
       + `<title>${esc(unitTooltip(t, st))}</title>`
-      + `<rect class="z-hit" x="${f1(ux - 14)}" y="${f1(uy - 13)}" width="${f1(W - 6 - (ux - 14))}" height="26" rx="6" fill="transparent"/>`;
-    if (st === 'working' && animate) g += halo(ux, uy, 10, 17, color);
-    g += `<circle cx="${f1(ux)}" cy="${f1(uy)}" r="10" stroke-width="2" style="fill:${C.surface};stroke:${color}"/>`
-      + nodeIcon(h || 'unknown', ux, uy, 13, color, 3.5);
+      + `<rect class="z-hit" x="${f1(ux - 14)}" y="${f1(uy - rowGap / 2)}" width="${f1(W - 6 - (ux - 14))}" height="${rowGap}" rx="3" fill="transparent"/>`;
+    if (st === 'working') g += aura(ux, sy, U_S, 2, color, animate && !stalled);
+    g += socket(ux, sy, U_S, color, h || 'unknown', uid)
+      + `<rect class="z-hp ${st}" x="${f1(ux - U_S / 2)}" y="${f1(sy + U_S / 2)}" width="${U_S}" height="2.5" rx=".6" style="fill:${color}"/>`;
     if (st === 'blocked') {
-      g += `<circle cx="${f1(ux + 8)}" cy="${f1(uy - 8)}" r="4.5" style="fill:${C.blood}"/>`
-        + `<text x="${f1(ux + 8)}" y="${f1(uy - 5.2)}" text-anchor="middle" font-size="7.5" font-weight="800" style="fill:${C.bg}">!</text>`;
+      // On the socket's right rim: clear of the art's center and of the neighboring rows' bars.
+      const bx = ux + U_S / 2;
+      g += `<rect x="${f1(bx - 3.5)}" y="${f1(sy - 8)}" width="7" height="7" rx="1.5" stroke-width=".8" style="fill:${C.blood};stroke:${WELL}"/>`
+        + `<text x="${f1(bx)}" y="${f1(sy - 2.2)}" text-anchor="middle" font-size="7" font-weight="800" style="fill:${WELL}">!</text>`;
     }
     g += `<text x="${f1(lx)}" y="${f1(uy - 1.5)}" font-size="10.5" style="fill:${st === 'done' ? C.mut : C.fg}">${esc(clip(`#${t.id} ${t.title || 'untitled'}`, titleChars))}</text>`
       + `<text x="${f1(lx)}" y="${f1(uy + 9.5)}" font-size="8.5" style="fill:${st === 'done' || st === 'queued' ? C.faint : color}">${esc(clip(meta, metaChars))}</text>`
@@ -439,7 +530,37 @@
   }
 
   function legendHtml() {
-    return LEGEND.map(([st, label]) => `<span class="z-legend ${st}">${dot(STATE_COLOR[st], 3)} ${label}</span>`).join(' ');
+    return LEGEND.map(([st, label]) => `<span class="z-legend ${st}">${swatch(STATE_COLOR[st])} ${label}</span>`).join(' ');
+  }
+
+  // Faint organic creep veins radiating from the Hatchery (deterministic, no randomness).
+  function creepVeins(cx, cy, rx, ry) {
+    const angles = [196, 164, 128, 232, 300, 60, 24, 336];
+    return angles.map((deg, i) => {
+      const rad = deg * Math.PI / 180;
+      const reach = i % 2 ? 0.6 : 0.82;
+      const ex = cx + Math.cos(rad) * rx * reach;
+      const ey = cy + Math.sin(rad) * ry * reach;
+      const sway = (i % 2 ? 1 : -1) * 9;
+      const mx = (cx + ex) / 2 + Math.sin(rad) * sway;
+      const my = (cy + ey) / 2 - Math.cos(rad) * sway;
+      return `M${f1(cx)} ${f1(cy)}Q${f1(mx)} ${f1(my)} ${f1(ex)} ${f1(ey)}`;
+    }).join('');
+  }
+
+  // Minimap chrome: edge ticks every grid cell and amber corner brackets.
+  function minimapTicks(H) {
+    let d = '';
+    for (let x = 34; x < W - 4; x += 34) d += `M${x} 1v3M${x} ${H - 1}v-3`;
+    for (let y = 34; y < H - 4; y += 34) d += `M1 ${y}h3M${W - 1} ${y}h-3`;
+    return `<path class="z-topo-ticks" d="${d}" fill="none" stroke-width=".8" opacity=".45" style="stroke:${C.bezel}"/>`;
+  }
+
+  function minimapCorners(H) {
+    const k = 11;
+    const d = `M1.5 ${1.5 + k}V1.5H${1.5 + k}M${W - 1.5 - k} 1.5H${W - 1.5}V${1.5 + k}`
+      + `M${W - 1.5} ${H - 1.5 - k}V${H - 1.5}H${W - 1.5 - k}M${1.5 + k} ${H - 1.5}H1.5V${H - 1.5 - k}`;
+    return `<path class="z-topo-corners" d="${d}" fill="none" stroke-width="1.6" opacity=".85" style="stroke:${C.amber}"/>`;
   }
 
   function renderSwarmMap(s, opts) {
@@ -453,96 +574,114 @@
     const units = ranked.slice(0, maxUnits);
     const hiddenUnits = ranked.slice(maxUnits);
     const n = units.length;
-    const rowGap = n <= 5 ? 30 : 28;
+    const rowGap = n <= 5 ? 27 : 25;
     const span = n > 1 ? (n - 1) * rowGap : 0;
-    const H = n === 0 ? 130 : Math.max(185, span + 70);
-    const cy = n === 0 ? 54 : Math.round(H / 2) - 4;
+    const H = n === 0 ? 114 : Math.max(154, span + 58);
+    const cy = n === 0 ? 50 : Math.round(H / 2) - 4;
     const uid = 'zt-' + (String(sw.id == null ? sw.name || '' : sw.id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'swarm');
     keepUnitFocus(uid);
-    const OM = 50;
-    const OL = 168;
-    const HX = 298;
     const name = String(sw.name || 'swarm');
     const ol = sw.overlord_live || {};
     const olState = overlordState(sw);
-    const olColor = olState === 'working' ? C.acid : C.creep;
+    const olColor = olState === 'working' ? C.acid : olState === 'stalled' ? C.larva : olState === 'idle' ? C.bezel : C.carapace;
     const decisions = Array.isArray(sw.open_decisions) ? sw.open_decisions.length : 0;
     const signals = Array.isArray(sw.open_signals) ? sw.open_signals.length : 0;
     const counts = broodCounts(sup.tasks);
-    const hexColor = sup.level === 'full' ? C.blood : sup.level === 'warn' ? C.larva : C.creep;
+    const hubColor = sup.level === 'full' ? C.blood : sup.level === 'warn' ? C.larva : C.bezel;
 
     const out = [];
-    out.push(`<defs><radialGradient id="${uid}-creep" cx="50%" cy="50%" r="50%">`
-      + `<stop offset="0%" style="stop-color:${C.creep};stop-opacity:.32"/>`
-      + `<stop offset="55%" style="stop-color:${C.creep};stop-opacity:.10"/>`
-      + `<stop offset="100%" style="stop-color:${C.creep};stop-opacity:0"/></radialGradient></defs>`);
-    out.push(`<rect class="z-topo-bg" x="0" y="0" width="${W}" height="${H}" rx="10" style="fill:${C.bg}"/>`);
-    const creepR = 78 + n * 13;
-    out.push(`<ellipse class="z-creep" cx="${HX + 40}" cy="${cy}" rx="${f1(creepR * 1.5)}" ry="${f1(Math.min(creepR, H / 2 + 24))}" fill="url(#${uid}-creep)"/>`);
-    out.push(`<ellipse class="z-creep" cx="${(OM + HX) / 2}" cy="${cy}" rx="170" ry="42" opacity=".7" fill="url(#${uid}-creep)"/>`);
+    out.push('<defs>'
+      + `<radialGradient id="${uid}-creep" cx="50%" cy="50%" r="50%">`
+      + `<stop offset="0%" style="stop-color:${C.creep};stop-opacity:.4"/>`
+      + `<stop offset="55%" style="stop-color:${C.creep};stop-opacity:.13"/>`
+      + `<stop offset="100%" style="stop-color:${C.creep};stop-opacity:0"/></radialGradient>`
+      + `<pattern id="${uid}-grid" width="34" height="34" patternUnits="userSpaceOnUse">`
+      + `<path d="M34 0H0V34" fill="none" stroke-width=".6" style="stroke:${C.carapace}"/></pattern>`
+      + `<clipPath id="${uid}-clip" clipPathUnits="objectBoundingBox"><rect width="1" height="1" rx=".12" ry=".12"/></clipPath>`
+      + '</defs>');
+
+    // Tactical well, radar grid, frame, and creep spread.
+    out.push(`<rect class="z-topo-bg" x="0" y="0" width="${W}" height="${H}" rx="6" style="fill:${C.bg}"/>`);
+    out.push(`<rect class="z-topo-grid" x="0" y="0" width="${W}" height="${H}" rx="6" fill="url(#${uid}-grid)" opacity=".3"/>`);
+    out.push(`<rect class="z-topo-frame" x=".5" y=".5" width="${W - 1}" height="${H - 1}" rx="6" fill="none" stroke-width="1" style="stroke:${C.carapace}"/>`);
+    const creepR = 70 + n * 11;
+    const creepRy = Math.min(creepR, H / 2 + 18);
+    out.push(`<ellipse class="z-creep" cx="${HX + 30}" cy="${cy}" rx="${f1(creepR * 1.5)}" ry="${f1(creepRy)}" fill="url(#${uid}-creep)"/>`);
+    out.push(`<ellipse class="z-creep" cx="${(OM + HX) / 2}" cy="${cy}" rx="160" ry="38" opacity=".75" fill="url(#${uid}-creep)"/>`);
+    out.push(`<path class="z-creep-vein" d="${creepVeins(HX, cy, 118, Math.min(creepRy, H / 2 - 8))}" fill="none" stroke-width=".9" stroke-linecap="round" opacity=".45" style="stroke:${C.creep}"/>`);
+
+    // Radar rings and crosshairs centered on the Hatchery, kept clear of labels and the brood column.
+    out.push(`<g class="z-radar" fill="none" stroke-width=".7" opacity=".16" style="stroke:${C.amber}">`
+      + `<circle cx="${HX}" cy="${cy}" r="52"/>`
+      + `<circle cx="${HX}" cy="${cy}" r="92" stroke-dasharray="2 5"/>`
+      + `<path d="M8 ${cy}H${UX - 26}M${HX} 4V${cy - HUB - 18}M${HX} ${cy + LABEL_DY + 16}V${H - 4}" stroke-dasharray="1 5"/>`
+      + '</g>');
+    out.push(minimapTicks(H));
 
     // Spine tendrils: Overmind → Overlord → Hatchery.
     const spineKind = olState === 'working' ? 'active' : 'idle';
-    out.push(tendril(curve(OM + 20, cy, OL - 18, cy, 12), spineKind, 'spine', olColor, animate));
-    out.push(tendril(curve(OL + 18, cy, HX - 27, cy, -12), spineKind, 'spine', olColor, animate));
+    out.push(tendril(curve(OM + OM_S / 2 + 3, cy, OL - OL_S / 2 - 3, cy, 10), spineKind, 'spine', olColor, animate));
+    out.push(tendril(curve(OL + OL_S / 2 + 3, cy, HX - HUB - 3, cy, -10), spineKind, 'spine', olColor, animate));
 
     // Brood tendrils fan out from the Hatchery along a gentle arc.
     const pos = units.map((u, i) => {
       const tt = n === 1 ? 0.5 : i / (n - 1);
-      return { x: 452 + 26 * (1 - Math.pow(2 * tt - 1, 2)), y: cy - span / 2 + i * rowGap };
+      return { x: UX + 24 * (1 - Math.pow(2 * tt - 1, 2)), y: cy - span / 2 + i * rowGap };
     });
     units.forEach((u, i) => {
-      const kind = u.st === 'working' ? 'active' : u.st === 'blocked' ? 'blocked' : 'idle';
-      out.push(tendril(curve(HX + 27, cy, pos[i].x - 11, pos[i].y, 0), kind, u.st, STATE_COLOR[u.st], animate));
+      const kind = u.st === 'working' && !isStalled(u) ? 'active' : u.st === 'blocked' ? 'blocked' : 'idle';
+      out.push(tendril(curve(HX + HUB + 3, cy, pos[i].x - U_S / 2 - 2, pos[i].y - 1, 0), kind, u.st, unitColor(u), animate));
     });
     if (n === 0) {
-      out.push(tendril(curve(HX + 27, cy, 424, cy, 0), 'idle', 'queued', C.faint, false));
+      out.push(tendril(curve(HX + HUB + 3, cy, UX - 2, cy, 0), 'idle', 'queued', C.faint, false));
     }
 
     // Overmind.
+    const omColor = decisions ? C.larva : C.bezel;
     const omTip = ['Overmind — the human merge gate and design authority',
       decisions ? `${decisions} Evolution Chamber decision${decisions === 1 ? '' : 's'} waiting` : 'No open decisions',
       signals ? `${signals} open creep signal${signals === 1 ? '' : 's'}` : ''].filter(Boolean).join('\n');
     out.push(`<g class="z-node overmind"><title>${esc(omTip)}</title>`
-      + `<circle cx="${OM}" cy="${cy}" r="25" opacity=".12" style="fill:${C.violet}"/>`
-      + `<circle cx="${OM}" cy="${cy}" r="19" stroke-width="1.8" style="fill:${C.surface2};stroke:${C.violet}"/>`
-      + nodeIcon('overmind', OM, cy, 22, C.violet, 6)
-      + nodeLabels(OM, cy + 36, 'Overmind', decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : 'human gate', decisions ? C.larva : C.faint)
+      + `<rect x="${OM - OM_S / 2 - 4}" y="${cy - OM_S / 2 - 4}" width="${OM_S + 8}" height="${OM_S + 8}" rx="6" opacity=".14" style="fill:${omColor}"/>`
+      + socket(OM, cy, OM_S, omColor, 'overmind', uid, 1.4)
+      + nodeLabels(OM, cy + LABEL_DY, 'Overmind', decisions ? `${decisions} decision${decisions === 1 ? '' : 's'}` : 'human gate', decisions ? C.larva : C.faint)
       + '</g>');
 
     // Overlord.
-    const olSub = overlordText(sw);
     const olTip = [`Overlord (Gemini) — ${olState}`, ol.doing ? `Doing: ${ol.doing}` : '',
       num(ol.seen) ? `Last seen ${agoText(num(ol.seen))}` : ''].filter(Boolean).join('\n');
-    let olG = `<g class="z-node overlord ${olState}"><title>${esc(olTip)}</title>`;
-    if (olState === 'working') {
-      olG += `<circle cx="${OL}" cy="${cy}" r="23" opacity=".18" style="fill:${C.acid}"/>`;
-      if (animate) olG += halo(OL, cy, 17, 28, C.acid);
-    }
-    olG += `<circle cx="${OL}" cy="${cy}" r="17" stroke-width="2" style="fill:${C.surface2};stroke:${olColor}"/>`
-      + nodeIcon('overlord', OL, cy, 20, olColor, 5)
-      + nodeLabels(OL, cy + 34, 'Overlord', olSub, olState === 'working' ? C.acid : olState === 'stalled' ? C.larva : C.faint)
-      + '</g>';
-    out.push(olG);
+    out.push(`<g class="z-node overlord ${olState}"><title>${esc(olTip)}</title>`
+      + (olState === 'working' ? aura(OL, cy, OL_S, 5, C.acid, animate) : '')
+      + socket(OL, cy, OL_S, olColor, 'overlord', uid, 1.4)
+      + nodeLabels(OL, cy + LABEL_DY, 'Overlord', overlordText(sw), olState === 'working' ? C.acid : olState === 'stalled' ? C.larva : C.faint)
+      + '</g>');
 
-    // Hatchery hub.
+    // Hatchery: bold beveled hub with a dark supply badge above it, clear of the artwork.
     const hxTip = [`Hatchery · ${name}`, `Supply ${sup.used}/${sup.cap}${sup.level === 'full' ? ' (at cap)' : sup.level === 'warn' ? ' (nearing cap)' : ''}`,
       `${counts.working} working · ${counts.blocked} blocked · ${counts.pr_open} PR open · ${counts.queued} larvae · ${counts.done} done`].join('\n');
+    const badge = `${sup.used}/${sup.cap}`;
+    const bw = 22 + badge.length * 5.8;
+    const by = cy - HUB - 17;
+    const hubTicks = `M${HX} ${cy - HUB - 3}v4M${HX} ${cy + HUB - 1}v4M${HX - HUB - 3} ${cy}h4M${HX + HUB - 1} ${cy}h4`;
     out.push(`<g class="z-node hatchery${sup.level ? ' ' + sup.level : ''}"><title>${esc(hxTip)}</title>`
-      + `<polygon points="${hexPoints(HX, cy, 27)}" stroke-width="2" style="fill:${C.surface2};stroke:${hexColor}"/>`
-      + `<polygon points="${hexPoints(HX, cy, 21)}" fill="none" stroke-width="1" opacity=".45" style="stroke:${C.creep}"/>`
-      + `<text x="${HX}" y="${cy + 4}" text-anchor="middle" font-size="12" font-weight="700" style="fill:${C.fg}">${sup.used}/${sup.cap}</text>`
-      + nodeLabels(HX, cy + 42, 'Hatchery', clip(name, 18), C.faint)
+      + `<rect class="z-hub" x="${HX - HUB}" y="${cy - HUB}" width="${HUB * 2}" height="${HUB * 2}" rx="5" stroke-width="1.5" style="fill:${C.surface2};stroke:${C.carapace}"/>`
+      + `<path class="z-hub-ticks" d="${hubTicks}" fill="none" stroke-width="1.4" style="stroke:${hubColor}"/>`
+      + socket(HX, cy, HX_S, hubColor, 'hatchery', uid, 2)
+      + `<g class="z-hub-badge"><rect x="${f1(HX - bw / 2)}" y="${by}" width="${f1(bw)}" height="13" rx="2.5" stroke-width="1" style="fill:${WELL};stroke:${hubColor}"/>`
+      + `<image href="${esc(sc2Url('supply'))}" x="${f1(HX - bw / 2 + 3)}" y="${by + 1.5}" width="10" height="10" aria-hidden="true"/>`
+      + `<text x="${f1(HX - bw / 2 + 16)}" y="${by + 10}" font-size="9.5" font-weight="700" style="fill:${C.fg}">${esc(badge)}</text></g>`
+      + nodeLabels(HX, cy + LABEL_DY, 'Hatchery', clip(name, 18), C.faint)
       + '</g>');
 
     // Brood unit nodes.
-    units.forEach((u, i) => out.push(renderUnit(u, pos[i].x, pos[i].y, animate)));
+    units.forEach((u, i) => out.push(renderUnit(u, pos[i].x, pos[i].y, animate, uid, rowGap)));
 
     if (n === 0) {
       out.push('<g class="z-empty">'
-        + `<circle cx="433" cy="${cy}" r="8" fill="none" stroke-width="1.3" stroke-dasharray="2 3" style="stroke:${C.larva}"/>`
-        + `<text x="452" y="${cy - 2}" font-size="10.5" style="fill:${C.mut}">No brood hatched</text>`
-        + `<text x="452" y="${cy + 10}" font-size="8.5" style="fill:${C.faint}">Queue a task to hatch a Drone.</text>`
+        + `<rect x="${UX}" y="${cy - 11}" width="${U_S}" height="${U_S}" rx="3" fill="none" stroke-width="1.2" stroke-dasharray="2 3" style="stroke:${C.larva}"/>`
+        + `<image href="${esc(sc2Url('cocoon'))}" x="${UX + 3}" y="${cy - 8}" width="16" height="16" opacity=".55" aria-hidden="true"/>`
+        + `<text x="${UX + U_S + 8}" y="${cy - 2}" font-size="10.5" style="fill:${C.mut}">No brood hatched</text>`
+        + `<text x="${UX + U_S + 8}" y="${cy + 10}" font-size="8.5" style="fill:${C.faint}">Queue a task to hatch a Drone.</text>`
         + '</g>');
     }
 
@@ -552,15 +691,20 @@
         .filter(([k]) => hc[k]).map(([k, l]) => `${hc[k]} ${l}`).join(', ');
       // Done/dropped rank last, so overflow is usually finished work; say "more" when it is not.
       const label = `+${hiddenUnits.length} ${hc.done === hiddenUnits.length ? 'archived' : 'more'}`;
-      const bw = 16 + label.length * 5.4;
+      const bwx = 16 + label.length * 5.4;
       out.push(`<g class="z-archived"><title>${esc(`${hiddenUnits.length} lower-priority task${hiddenUnits.length === 1 ? '' : 's'} not plotted (${breakdown}). See the Spawning Pool below.`)}</title>`
-        + `<rect x="${f1(HX - bw / 2)}" y="${H - 25}" width="${f1(bw)}" height="16" rx="8" stroke-width="1" style="fill:${C.surface2};stroke:${C.border}"/>`
-        + `<text x="${HX}" y="${H - 14}" text-anchor="middle" font-size="9" style="fill:${C.mut}">${esc(label)}</text>`
+        + `<rect x="${f1(HX - bwx / 2)}" y="${H - 22}" width="${f1(bwx)}" height="15" rx="3" stroke-width="1" style="fill:${WELL};stroke:${C.border}"/>`
+        + `<text x="${HX}" y="${H - 11.5}" text-anchor="middle" font-size="9" style="fill:${C.mut}">${esc(label)}</text>`
         + '</g>');
     }
 
+    out.push(minimapCorners(H));
+
     const aria = `Creep topology for swarm ${name}: Overlord ${olState}, supply ${sup.used} of ${sup.cap}, ${sup.tasks.length} task${sup.tasks.length === 1 ? '' : 's'}`;
-    const head = `<div class="z-topo-head">${icon('topology', 14, true)} <span class="z-topo-title">Creep Topology</span> `
+    // Generate Creep is an ability icon, not a caste, so it bypasses casteUrl (which maps unknowns to cocoon).
+    const head = '<div class="z-topo-head">'
+      + `<img class="z-ico z-sc2-ico" src="${SC2_BASE}sc2_gen_creep.png" width="15" height="15" alt="" aria-hidden="true"> `
+      + '<span class="z-topo-title">Creep Topology</span> '
       + `<span class="z-topo-legend">${legendHtml()}</span>`
       + (hiddenUnits.length ? ` <span class="chip">${n}/${sup.tasks.length} plotted</span>` : '')
       + '</div>';
@@ -569,37 +713,46 @@
       + `role="group" aria-label="${esc(aria)}" font-family="${MONO}">${out.join('')}</svg></div>`;
   }
 
-  // The Hive view rebuilds #hive every 5s. Preserve horizontal map scroll and focused unit node
-  // across the synchronous DOM swap via a microtask.
+  function unitSelector(el) {
+    if (!el || typeof el.matches !== 'function') return '';
+    return UNIT_SELS.find(sel => el.matches(sel)) || '';
+  }
+
+  // The Hive view rebuilds #hive every 5s. Preserve horizontal map scroll and the focused map node or
+  // selection slot across the synchronous DOM swap via a microtask.
   function keepUnitFocus(uid) {
     if (typeof document === 'undefined' || !document || typeof document.querySelector !== 'function') return;
     const prevWrap = uid ? document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`) : null;
     const prevScrollLeft = prevWrap ? prevWrap.scrollLeft : 0;
     const prev = document.activeElement;
-    const keepFocus = !!(prev && typeof prev.matches === 'function' && prev.matches('.z-node[data-hive-act]'));
-    if (!keepFocus && !prevScrollLeft) return;
-    const id = keepFocus ? String(prev.getAttribute('data-id') || '').replace(/["\\]/g, '\\$&') : '';
+    const sel = unitSelector(prev);
+    if (!sel && !prevScrollLeft) return;
+    const id = sel ? String(prev.getAttribute('data-id') || '').replace(/["\\]/g, '\\$&') : '';
     const later = typeof queueMicrotask === 'function' ? queueMicrotask : fn => Promise.resolve().then(fn);
     later(() => {
       if (prevScrollLeft && uid) {
         const nextWrap = document.querySelector(`.z-topo-wrap[data-topo-id="${uid}"]`);
         if (nextWrap && nextWrap !== prevWrap) nextWrap.scrollLeft = prevScrollLeft;
       }
-      if (!keepFocus || prev.isConnected) return;
+      if (!sel || prev.isConnected) return;
       const cur = document.activeElement;
       if (cur && cur !== document.body && cur !== document.documentElement) return;
-      const next = document.querySelector(`.z-node[data-hive-act][data-id="${id}"]`);
+      const next = document.querySelector(`${sel}[data-id="${id}"]`);
       if (next && typeof next.focus === 'function') next.focus({ preventScroll: true });
     });
   }
 
-  // Unit nodes are role="button"; let Enter/Space open the inspector like a click does.
+  // Map nodes and selection slots are role="button"; Enter/Space opens the inspector like a click.
+  // hive_panels.js also clicks [role=button][data-hive-act] on these keys (and SVG nodes have no
+  // .click()), so stop the event here: one activation per key press, none on repeat or an open drawer.
   if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
     document.addEventListener('keydown', ev => {
       if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
       const el = ev.target;
-      if (!el || typeof el.matches !== 'function' || !el.matches('.z-node[data-hive-act]')) return;
+      if (!unitSelector(el)) return;
       ev.preventDefault();
+      if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
       if (ev.repeat || document.querySelector('#drawer.on')) return;
       el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
