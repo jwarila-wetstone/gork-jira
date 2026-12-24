@@ -4932,6 +4932,42 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   }
   onCloseFn();
 
+  // Intermediate sync (rev 5) lacking requested doc or reply textarea must NOT discard pendingDocIdx / pendingFocusReply before GET (rev 6) arrives
+  const footPart = parts['.z-evo-foot-wrap'];
+  let focusHits = 0;
+  footPart.querySelector = sel => (sel === '[data-dec-input]' && footPart.innerHTML.includes('<textarea')) ? { value: '', focus() { focusHits++; } } : null;
+  for (const [kind, testId] of [['missing_doc', 13], ['unreadable_doc', 14], ['focus_reply', 15]]) {
+    const base13 = { ...freshDocDec, id: testId };
+    const stale13 = { ...staleDocDec, id: testId, lineage: base13.lineage };
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [base13], recent_decisions: [] });
+    const pSeed = evo.open(testId, sandbox.window.HiveHost);
+    pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => base13 });
+    await pSeed;
+    listeners[listeners.length - 2].fn({ target: { closest: sel => sel === '[data-evo-opt]' ? { dataset: { evoOpt: 'B', evoOptTitle: 'Keep pods' } } : null }, preventDefault() {} });
+    onCloseFn();
+    sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [stale13], recent_decisions: [] });
+    focusHits = 0;
+    const beforeCalls = fetchCalls.length;
+    const pOpenKind = evo.open(testId, sandbox.window.HiveHost, kind === 'focus_reply' ? { focusReply: true } : { docIdx: 0 });
+    const detailP = pending[pending.length - 1];
+    if (kind === 'focus_reply') {
+      evo.sync({ open_decisions: [], recent_decisions: [{ ...base13, revision: 5, status: 'revised' }] });
+    } else {
+      const docs5 = kind === 'missing_doc' ? [] : [{ ...base13.lineage.docs[0], readable: false, doc_id: '' }];
+      evo.sync({ open_decisions: [{ ...base13, revision: 5, lineage: { ...base13.lineage, docs: docs5 } }], recent_decisions: [] });
+    }
+    detailP.resolve({ ok: true, status: 200, json: async () => ({ ...base13, revision: 6, proposal_rev: kind === 'focus_reply' ? 3 : 2, status: 'open' }) });
+    await pOpenKind;
+    if (kind === 'focus_reply') {
+      if (focusHits !== 1) throw new Error('intermediate sync dropped pendingFocusReply before GET rev 6: ' + focusHits);
+    } else {
+      const docCount = fetchCalls.slice(beforeCalls).filter(f => f.url === `/api/decision/doc?id=${testId}&idx=0`).length;
+      if (docCount !== 1) throw new Error(`intermediate sync (${kind}) dropped pendingDocIdx before GET rev 6: ` + docCount);
+    }
+    onCloseFn();
+  }
+  footPart.querySelector = () => null;
+
   // Cross-repo doc_id mismatch (same idx, display_path, label, and proposal_rev) is rejected without rendering stale doc
   const decDocId = { ...dec, id: 8, revision: 1, proposal_rev: 1, lineage: { ...dec.lineage, docs: [{ idx: 0, doc_id: 'tok-repo-2', label: 'plan.md', display_path: 'docs/plan.md', readable: true }] } };
   sandbox.window.HiveHost.getHiveData = () => ({ open_decisions: [decDocId], recent_decisions: [] });

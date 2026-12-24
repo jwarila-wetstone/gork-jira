@@ -823,7 +823,14 @@
     }, sigOpt);
 
     function consumePendingActions(finalAttempt) {
-      if (active !== session || !session.dec) return;
+      if (active !== session) return;
+      if (!session.dec) {
+        if (finalAttempt) {
+          pendingDocIdx = null;
+          pendingFocusReply = false;
+        }
+        return;
+      }
       if (pendingDocIdx !== null && !session.docState) {
         const idxToLoad = pendingDocIdx;
         const docs = ((session.dec.lineage || {}).docs || []);
@@ -832,7 +839,7 @@
         if (meta && meta.readable && idMatches) {
           pendingDocIdx = null;
           loadDoc(idxToLoad);
-        } else if (finalAttempt || (meta && !idMatches)) {
+        } else if (finalAttempt) {
           pendingDocIdx = null;
         }
       }
@@ -876,7 +883,7 @@
       }
       session.dec = incoming;
       render(Boolean(force || revised || selOutdated || docInvalidated));
-      consumePendingActions(true);
+      consumePendingActions(false);
       return true;
     }
 
@@ -907,7 +914,7 @@
       });
     }
 
-    return refreshDecisionDetail();
+    return refreshDecisionDetail().finally(() => consumePendingActions(true));
   }
 
   function sync(hiveData) {
