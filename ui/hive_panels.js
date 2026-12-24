@@ -700,13 +700,17 @@
     h.scrollTop = st.scrollTop;
   }
 
-  function pruneDrafts(openDecisions) {
+  function pruneDrafts(openDecisions, recentDecisions) {
     const openIds = new Set((openDecisions || []).map(d => String(d.id)));
-    Object.keys(decDrafts).forEach(id => { if (!openIds.has(id)) clearDraft(id); });
-    Object.keys(decView).forEach(id => { if (!openIds.has(id)) delete decView[id]; });
+    const keep = id => openIds.has(id) || Boolean(
+      HiveUI.evolution && typeof HiveUI.evolution.keepActiveOpen === 'function'
+      && HiveUI.evolution.keepActiveOpen(id, recentDecisions)
+    );
+    Object.keys(decDrafts).forEach(id => { if (!keep(id)) clearDraft(id); });
+    Object.keys(decView).forEach(id => { if (!keep(id)) delete decView[id]; });
     if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
       document.querySelectorAll('[data-dec-input]').forEach(el => {
-        if (!openIds.has(String(el.dataset.decInput))) el.value = '';
+        if (!keep(String(el.dataset.decInput))) el.value = '';
       });
     }
   }
@@ -720,9 +724,9 @@
     const topo = HiveUI.topology || {};
     const st = captureState(h);
     // Forget drafts of decisions that were resolved elsewhere (CLI, MCP, another tab).
-    pruneDrafts(hiveData.open_decisions);
+    pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
     if (HiveUI.evolution && typeof HiveUI.evolution.pruneDrafts === 'function') {
-      HiveUI.evolution.pruneDrafts(hiveData.open_decisions);
+      HiveUI.evolution.pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
     }
 
     const swarms =(hiveData.swarms || []).map(s => swarmHtml(s, q, host, icons, topo)).join('');

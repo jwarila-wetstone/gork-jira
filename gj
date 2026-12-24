@@ -3373,24 +3373,26 @@ def _validated_doc_repo(repo_root):
 
 
 def decision_doc_entries(repo_root=""):
-    """Return trusted (anchor, sub_parts, root_real) doc root entries without re-canonicalizing repo_root."""
+    """Return trusted (anchor, sub_parts, root_real) doc root entries without following symlinks."""
     entries, seen = [], set()
     repo_entry = _validated_doc_repo_entry(repo_root)
     if repo_entry:
         entries.append(repo_entry)
         seen.add(repo_entry[2])
-    for c in (
-        HOME / ".codex" / "visualizations",
-        HOME / ".gemini" / "antigravity" / "brain",
-        HOME / ".claude" / "plans",
+    home_anchor = os.path.realpath(str(HOME))
+    for parts in (
+        (".codex", "visualizations"),
+        (".gemini", "antigravity", "brain"),
+        (".claude", "plans"),
     ):
-        try:
-            real = os.path.realpath(os.path.expanduser(str(c)))
-        except OSError:
+        fd = _open_dir_under_anchor(home_anchor, parts)
+        if fd is None:
             continue
-        if real not in seen and os.path.isdir(real):
-            seen.add(real)
-            entries.append((real, (), real))
+        os.close(fd)
+        root_real = os.path.join(home_anchor, *parts)
+        if root_real not in seen:
+            seen.add(root_real)
+            entries.append((home_anchor, parts, root_real))
     return entries
 
 
@@ -4032,10 +4034,8 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
         row = conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (int(decision_id),)).fetchone()
         if not row:
             raise ValueError("no decision #%s" % decision_id)
-        if row["status"] == "approved" and (substantive or reopen):
-            raise ValueError("cannot modify or reopen an approved decision; open a new decision instead")
-        if row["status"] == "rejected" and reopen:
-            raise ValueError("cannot reopen a rejected decision; open a new decision instead")
+        if row["status"] in ("approved", "rejected") and (substantive or reopen):
+            raise ValueError("cannot modify or reopen a %s decision; open a new decision instead" % row["status"])
         updates, params = [], []
         if title is not None:
             clean_title = str(title).strip()
@@ -4071,8 +4071,10 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
         if source_refs is not None:
             updates.append("source_refs_json = ?")
             params.append(json.dumps(_norm_decision_refs(source_refs), ensure_ascii=False))
-        if clean_comment:
+        did_reopen = bool(reopen and row["status"] in ("discussing", "revised"))
+        if clean_comment or (did_reopen and row["overmind_reply"]):
             comments = _parse_json_list(row["comments_json"])
+            comments_changed = False
             if not comments and row["overmind_reply"]:
                 comments.append({
                     "author": "overmind",
@@ -4081,18 +4083,23 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
                     "body": row["overmind_reply"],
                     "at": row["decided_at"] or row["created_at"],
                 })
-            comments.append({
-                "author": clean_author,
-                "role": "agent",
-                "status": "comment",
-                "body": clean_comment,
-                "at": t,
-            })
-            updates.append("comments_json = ?")
-            params.append(json.dumps(comments, ensure_ascii=False))
-        did_reopen = bool(reopen and row["status"] in ("discussing", "revised"))
+                comments_changed = True
+            if clean_comment:
+                comments.append({
+                    "author": clean_author,
+                    "role": "agent",
+                    "status": "comment",
+                    "body": clean_comment,
+                    "at": t,
+                })
+                comments_changed = True
+            if comments_changed:
+                updates.append("comments_json = ?")
+                params.append(json.dumps(comments, ensure_ascii=False))
         if did_reopen:
             updates.append("status = 'open'")
+            updates.append("overmind_reply = ''")
+            updates.append("decided_at = NULL")
         if not updates:
             raise ValueError("provide at least one field or comment to update")
         updates.append("revision = ?")
@@ -6145,7 +6152,7 @@ pre { white-space:pre-wrap; background:var(--soft); padding:8px 10px; border-rad
 <main class="board" id="board"></main>
 <main class="hive" id="hive"></main>
 <div class="shade" id="shade"></div>
-<aside id="drawer" aria-hidden="true"></aside>
+<aside id="drawer" role="dialog" aria-modal="true" tabindex="-1" aria-hidden="true"></aside>
 <div class="toast" id="toast"></div>
 <script>
 const LANES = [
@@ -6171,7 +6178,7 @@ function path(e) {
   const i = STAGES.indexOf(e.stage);
   return `<div class="path">${STAGES.map((s, j) => `<span class="${j < i ? 'd' : j === i ? 'c' : ''}">${j < i ? '✓ ' : ''}${STAGE_NAMES[s]}</span>`).join('')}</div>`;
 }
-let data = null, hiveData = null, lastOk = 0, openId = null, drawerOpen = false, drawerCleanup = null, view = location.hash === '#hive' ? 'hive' : 'efforts', repFilter = 'all';
+let data = null, hiveData = null, lastOk = 0, openId = null, drawerOpen = false, drawerCleanup = null, drawerReturnFocus = null, view = location.hash === '#hive' ? 'hive' : 'efforts', repFilter = 'all';
 window.HiveUI = window.HiveUI || {};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -6320,22 +6327,45 @@ function openDecision(id, opts) {
   toast('Evolution Chamber asset failed to load — reload the page');
 }
 
+function setBackgroundInert(on) {
+  const hdr = typeof document.querySelector === 'function' ? document.querySelector('header') : null;
+  for (const el of [hdr, $('board'), $('hive')]) {
+    if (!el) continue;
+    el.inert = Boolean(on);
+    if (on) { if (typeof el.setAttribute === 'function') el.setAttribute('aria-hidden', 'true'); }
+    else if (typeof el.removeAttribute === 'function') el.removeAttribute('aria-hidden');
+  }
+}
+
+function focusDrawer() {
+  const dr = $('drawer');
+  if (!dr || (document.activeElement && typeof dr.contains === 'function' && dr.contains(document.activeElement))) return;
+  const target = (typeof dr.querySelector === 'function' && dr.querySelector('[data-act="close"]')) || dr;
+  if (target && typeof target.focus === 'function') target.focus({preventScroll: true});
+}
+
 function openDrawerHtml(html, opts) {
   const o = opts || {};
+  if (!drawerOpen) drawerReturnFocus = document.activeElement || null;
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   openId = null; sumKind = null; drawerOpen = true;
+  setBackgroundInert(true);
   $('drawer').classList.toggle('wide', !!o.wide);
   $('drawer').classList.toggle('evo-wide', !!o.evo);
   $('drawer').innerHTML = html;
   $('drawer').classList.add('on'); $('shade').classList.add('on'); $('drawer').setAttribute('aria-hidden', 'false');
   drawerCleanup = typeof o.onClose === 'function' ? o.onClose : null;
+  focusDrawer();
 }
 
 function drawer() {
   const e = data && data.efforts.find(x => x.id === openId);
   if (!e) return closeDrawer();
+  const wasOpen = drawerOpen;
+  if (!wasOpen) drawerReturnFocus = document.activeElement || null;
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   drawerOpen = true;
+  setBackgroundInert(true);
   $('drawer').classList.remove('wide', 'evo-wide');
   const prs = e.prs.map(p => `<div class="prrow"><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.repo)}#${p.number}</a> ${prChip(p)} ${esc(p.title)}</div>`).join('');
   const live = e.live || {};
@@ -6357,6 +6387,7 @@ function drawer() {
     </div>`;
   $('drawer').querySelector('.dbody').scrollTop = top;
   $('drawer').classList.add('on'); $('shade').classList.add('on'); $('drawer').setAttribute('aria-hidden', 'false');
+  if (!wasOpen) focusDrawer();
 }
 function openDrawer(id) { sumKind = null; openId = id; $('drawer').innerHTML = ''; render(); }
 function closeDrawer() {
@@ -6368,7 +6399,13 @@ function closeDrawer() {
   }
   dr.classList.remove('on', 'wide', 'evo-wide'); $('shade').classList.remove('on'); dr.setAttribute('aria-hidden', 'true');
   dr.innerHTML = '';
+  setBackgroundInert(false);
   document.querySelectorAll('.sel').forEach(x => x.classList.remove('sel'));
+  const ret = drawerReturnFocus;
+  drawerReturnFocus = null;
+  if (ret && typeof ret.focus === 'function' && ret.isConnected !== false) {
+    try { ret.focus({preventScroll: true}); } catch (e) {}
+  }
 }
 
 // ---- Claude summaries: nothing runs until a button is clicked
@@ -6390,8 +6427,11 @@ function md(t) {
 }
 function sumView(kind, row, busy, err) {
   if (sumKind !== kind) return;
+  const wasOpen = drawerOpen;
+  if (!wasOpen) drawerReturnFocus = document.activeElement || null;
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   drawerOpen = true;
+  setBackgroundInert(true);
   $('drawer').classList.remove('wide', 'evo-wide');
   const when = row && row.created_at ? new Date(row.created_at * 1000) : null;
   const model = row && row.model ? row.model.replace('claude-', '').replace(/-(\d+)-(\d+)$/, ' $1.$2').replace(/^./, c => c.toUpperCase()) : '';
@@ -6404,6 +6444,7 @@ function sumView(kind, row, busy, err) {
         ${kind === 'weekly' && !busy ? '<button class="btn" data-sum="weekly" data-run="1">Run again</button>' : ''}</div>` : ''}
     </div>`;
   $('drawer').classList.add('on'); $('shade').classList.add('on'); $('drawer').setAttribute('aria-hidden', 'false');
+  if (!wasOpen) focusDrawer();
 }
 async function summary(kind, rerun) {
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
@@ -6442,8 +6483,8 @@ async function refresh() {
     if (seq <= hiveAppliedSeq) return;
     hiveAppliedSeq = seq;
     hiveData = next;
-    if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions);
-    if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(hiveData.open_decisions);
+    if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
+    if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
     apply();
   }).catch(() => {});
   await Promise.all([loadBoard, loadHive]);
@@ -6565,15 +6606,15 @@ async function submitDecision(id, status, btn) {
       && Number(existing.decided_at) > Number(saved.decided_at));
     const stale = staleByRev || staleByTime;
     wasStale = stale;
+    if (!isQuick) {
+      const cur = document.querySelector(`[data-dec-input="${id}"]`);
+      if (cur && cur.value === rawReply) cur.value = '';
+      if (inp && inp !== cur && inp.value === rawReply) inp.value = '';
+      if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id, rawReply);
+      if (HiveUI.evolution && HiveUI.evolution.clearDraft) HiveUI.evolution.clearDraft(id, rawReply, !stale && status !== 'discussing');
+    }
     if (!stale) {
       hiveAppliedSeq = ++refreshSeq;
-      if (!isQuick) {
-        const cur = document.querySelector(`[data-dec-input="${id}"]`);
-        if (cur && cur.value === rawReply) cur.value = '';
-        if (inp && inp !== cur && inp.value === rawReply) inp.value = '';
-        if (HiveUI.panels && HiveUI.panels.clearDraft) HiveUI.panels.clearDraft(id, rawReply);
-        if (HiveUI.evolution && HiveUI.evolution.clearDraft) HiveUI.evolution.clearDraft(id, rawReply, status !== 'discussing');
-      }
       if (hiveData && Array.isArray(hiveData.open_decisions)) {
         const nextStatus = (saved && saved.status) || status;
         const applyList = list => {
@@ -6607,8 +6648,8 @@ async function submitDecision(id, status, btn) {
           const prev = Array.isArray(hiveData.recent_decisions) ? hiveData.recent_decisions.filter(x => String(x.id) !== key) : [];
           hiveData.recent_decisions = [Object.assign({}, existing || {}, saved), ...prev].slice(0, 10);
         }
-        if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions);
-        if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(hiveData.open_decisions);
+        if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
+        if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(hiveData.open_decisions, hiveData.recent_decisions);
       }
     }
     toast(`Decision #${id} → ${status}`);
@@ -6814,12 +6855,12 @@ class Handler(BaseHTTPRequestHandler):
                 if fresh:
                     row = fresh
                     live = task_liveness(dict(row))
-            task = {k: row[k] for k in (
+            # Match hive_status_data when a linked PR closed after the Drone exited (reconcile full row with pid/launch_token).
+            full_row = _reconcile_task_status(dict(row), row["effort_status"])
+            task = {k: full_row[k] for k in (
                 "id", "swarm_id", "swarm_name", "title", "spec", "status", "harness", "model", "assignee",
                 "worktree", "branch", "session_id", "exit_code", "result_summary", "blocker",
                 "created_at", "started_at", "finished_at", "updated_at")}
-            # Match hive_status_data when a linked PR closed after the Drone exited.
-            _reconcile_task_status(task, row["effort_status"])
             task["live"] = live
             task["prs"] = []
             if row["effort_id"]:

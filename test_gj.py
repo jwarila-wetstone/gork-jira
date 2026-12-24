@@ -2223,6 +2223,13 @@ print(json.dumps({"type": "result", "session_id": sid, "result": "claude finishe
         conn.execute("UPDATE efforts SET status = 'done' WHERE id = ?", (eid,))
         conn.commit()
         self.assertEqual(get_json(url)["task"]["status"], "done")
+        # Actively supervised pr_open task (with pid + launch_token) must NOT be reconciled to done
+        conn.execute("UPDATE hive_tasks SET status = 'pr_open', pid = ?, launch_token = 'tok-live' WHERE id = ?",
+                     (os.getpid(), task["id"]))
+        conn.commit()
+        self.assertEqual(get_json(url)["task"]["status"], "pr_open")
+        conn.execute("UPDATE hive_tasks SET pid = NULL, launch_token = '' WHERE id = ?", (task["id"],))
+        conn.commit()
 
         # Over-64KiB log cut mid-JSONL-line keeps bounded raw tail and omits spurious leading ERR event
         big_prefix = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": ("a" * 70000) + " error"}})
@@ -2972,16 +2979,39 @@ const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', '
     throw new Error('Discuss full response did not replace cached decision in both lists');
   }
 
-  // Closing drawer clears mounted drawer DOM and blocks Ctrl/Meta+Enter on detached textarea
+  // Closing drawer clears mounted drawer DOM, lifts inert, restores focus, and blocks Ctrl/Meta+Enter on detached textarea
   let keyPosts = 0;
   sandbox.fetch = (url) => { if (url === '/api/decision') keyPosts++; return origFetch(url); };
+  if (!els.hive.inert || !els.board.inert) throw new Error('background not inert while drawer is open');
   const hiddenTa = { dataset: { decInput: '4' }, value: 'stale hidden draft', blur() {} };
   sandbox.document.activeElement = hiddenTa;
   sandbox.closeDrawer();
   if (els.drawer.innerHTML !== '') throw new Error('closeDrawer did not unmount drawer children');
+  if (els.hive.inert || els.board.inert) throw new Error('background remained inert after closeDrawer');
   for (const fn of (hooks.keydown || [])) fn({ metaKey: true, ctrlKey: false, key: 'Enter', preventDefault() {} });
   if (keyPosts !== 0) throw new Error('Ctrl/Meta+Enter submitted hidden draft after closeDrawer');
   sandbox.document.activeElement = null;
+
+  // Newer agent comment arriving before Discuss response still clears matching submitted draft (prevents duplicate submit)
+  sample.open_decisions = [{ ...savedDec, revision: 6, proposal_rev: 2 }];
+  await click('[data-evo-open]', { evoOpen: '4' });
+  draftEl = { dataset: { decInput: '4' }, value: 'already submitted text', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  sandbox.fetch = (url) => url === '/api/decision'
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ id: 4, status: 'discussing', revision: 5, proposal_rev: 2, overmind_reply: 'already submitted text', comments: [] }) })
+    : new Promise(() => {});
+  await sandbox.submitDecision(4, 'discussing', null);
+  if (draftEl.value !== '') throw new Error('matching submitted draft stayed populated when newer revision existed: ' + JSON.stringify(draftEl.value));
+
+  // Stale /api/hive poll showing closed rev 2 must NOT prune draft typed against newer reopened rev 3 in active drawer
+  sandbox.fetch = (url) => url.startsWith('/api/decision?id=')
+    ? Promise.resolve({ ok: true, status: 200, json: async () => ({ ...savedDec, id: 4, status: 'open', revision: 10, proposal_rev: 3 }) })
+    : origFetch(url);
+  await click('[data-evo-open]', { evoOpen: '4' });
+  draftEl = { dataset: { decInput: '4' }, value: 'draft on reopened rev 10', selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange() {} };
+  sandbox.window.HiveUI.panels.pruneDrafts([], [{ id: 4, status: 'revised', revision: 9 }]);
+  sandbox.window.HiveUI.evolution.pruneDrafts([], [{ id: 4, status: 'revised', revision: 9 }]);
+  if (draftEl.value !== 'draft on reopened rev 10') throw new Error('older hive snapshot erased reopened drawer draft: ' + JSON.stringify(draftEl.value));
+  sandbox.closeDrawer();
   draftEl = null;
 
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
@@ -4231,10 +4261,42 @@ open(out_path, "w").write(msg)
         self.assertEqual(body_stale["code"], "already_resolved")
         self.assertEqual(body_stale["decision"]["status"], "approved")
 
-        #    (j) Rejected decision cannot be reopened via decision_update(reopen=True)
+        #    (j) Rejected decision rejects BOTH substantive edits AND reopen via decision_update (comment-only allowed)
         d_rej = gj.hive_decision_open(conn, "evo", "Reject me", "ctx")
         gj.hive_decision_reply(conn, d_rej["id"], "rejected", reply="No")
         self.assertTrue(call("decision_update", {"decision_id": d_rej["id"], "reopen": True})["isError"])
+        self.assertTrue(call("decision_update", {"decision_id": d_rej["id"], "title": "Rewrite rejected"})["isError"])
+        self.assertFalse(call("decision_update", {"decision_id": d_rej["id"], "comment": "Superseded by #99"})["isError"])
+
+        #    (j2) Reopening a legacy revised decision without an agent comment materializes the human reply with status='revised'
+        #         and clears overmind_reply and decided_at
+        d_leg_rev = gj.hive_decision_open(conn, "evo", "Legacy revised", "ctx")
+        conn.execute(
+            "UPDATE hive_decisions SET status = 'revised', overmind_reply = 'Needs smaller scope', "
+            "comments_json = '[]', decided_at = 555 WHERE id = ?", (d_leg_rev["id"],))
+        conn.commit()
+        upd_leg = call("decision_update", {"decision_id": d_leg_rev["id"], "summary": "Narrowed scope", "reopen": True})
+        self.assertFalse(upd_leg["isError"], upd_leg)
+        leg_after = get_json("/api/decision?id=%d" % d_leg_rev["id"])
+        self.assertEqual(leg_after["status"], "open")
+        self.assertEqual(leg_after["overmind_reply"], "")
+        self.assertIsNone(leg_after["decided_at"])
+        self.assertEqual(len(leg_after["comments"]), 1)
+        self.assertEqual((leg_after["comments"][0]["status"], leg_after["comments"][0]["body"]),
+                         ("revised", "Needs smaller scope"))
+
+        #    (j3) Symlinked ~/.claude/plans or ~/.codex/visualizations pointing to HOME is rejected as a doc root
+        fake_home = self.tmp / "sym_home"
+        (fake_home / ".claude").mkdir(parents=True)
+        (fake_home / "private.md").write_text("PRIVATE HOME FILE\n", encoding="utf-8")
+        (fake_home / ".claude" / "plans").symlink_to(fake_home)
+        prev_home = gj.HOME
+        gj.HOME = fake_home
+        try:
+            self.assertEqual(gj.decision_doc_roots(""), [])
+            self.assertIsNone(gj.load_decision_doc(os.path.realpath(str(fake_home / "private.md")), repo_root=""))
+        finally:
+            gj.HOME = prev_home
 
         #    (k) Empty Discuss appends an empty discussion event so comments[-1].body == '' and clears overmind_reply
         d_emp = gj.hive_decision_open(conn, "evo", "Empty discuss", "ctx")
@@ -4363,6 +4425,28 @@ const postNegOpts = evo.parseOptions({
 if (postNegOpts.some(o => o.recommended)) {
   throw new Error('post-identifier negation misclassified as recommended: ' + JSON.stringify(postNegOpts));
 }
+const notPrefOpts = evo.parseOptions({
+  options_md: '- **Option A (not preferred)**: Legacy.\n- **Option B**: Modern.',
+  recommendation: 'Option A should be rejected.',
+});
+if (notPrefOpts.some(o => o.recommended)) {
+  throw new Error('not preferred / should be rejected misclassified as recommended: ' + JSON.stringify(notPrefOpts));
+}
+// Ordinary prose ("Option A is cheaper.") must NOT become a duplicate Option A card; duplicate IDs fall back to raw markdown
+const proseOpts = evo.parseOptions({
+  options_md: '- **Option A**: Fast.\nOption A is cheaper.\n- **Option B**: Slow.',
+  recommendation: 'Go with Option A.',
+});
+if (proseOpts.length !== 2 || !proseOpts[0].bodyMd.includes('Option A is cheaper.') || !proseOpts[0].recommended) {
+  throw new Error('prose Option line split incorrectly: ' + JSON.stringify(proseOpts));
+}
+const dupIdOpts = evo.parseOptions({
+  options_md: '- **Option A**: First.\n- **Option A**: Duplicate.',
+  recommendation: '',
+});
+if (dupIdOpts.length !== 0) {
+  throw new Error('duplicate option IDs should fall back to raw markdown: ' + JSON.stringify(dupIdOpts));
+}
 
 const preambleDec = {
   id: 99, title: 'Legacy preamble', status: 'open', revision: 1, proposal_rev: 1,
@@ -4428,6 +4512,19 @@ pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => d
   await new Promise(r => setImmediate(r));
   if (parts['.z-evo-body'].innerHTML.includes('STALE DOC CONTENT')) throw new Error('stale doc response leaked after proposal revision');
   // Fresh doc click loads cleanly with XSS escaping
+  clickFn({ target: { closest: sel => sel === '[data-evo-doc]' ? { dataset: { evoDoc: '0' } } : null }, preventDefault() {} });
+  // First simulate a mismatched doc payload (reordered index on server) -> must reject and refresh decision detail
+  const mismatchCallCount = fetchCalls.length;
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => ({ decision_id: 2, idx: 0, label: 'other.md', display_path: 'docs/other.md', content: 'WRONG DOC', truncated: false, bytes: 9 }) });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  if (parts['.z-evo-body'].innerHTML.includes('WRONG DOC')) throw new Error('mismatched doc payload rendered');
+  if (fetchCalls.length <= mismatchCallCount || !fetchCalls[fetchCalls.length - 1].url.startsWith('/api/decision?id=')) {
+    throw new Error('doc identity mismatch did not trigger decision lineage refresh');
+  }
+  pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => ({ ...dec, revision: 5, proposal_rev: 2 }) });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
   clickFn({ target: { closest: sel => sel === '[data-evo-doc]' ? { dataset: { evoDoc: '0' } } : null }, preventDefault() {} });
   pending[pending.length - 1].resolve({ ok: true, status: 200, json: async () => ({ decision_id: 2, idx: 0, label: 'plan.md', display_path: 'docs/plan.md', content: '# Full Plan\n<script>bad</script>', truncated: false, bytes: 32 }) });
   await new Promise(r => setImmediate(r));

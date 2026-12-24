@@ -64,13 +64,17 @@
     const lines = md.split('\n');
     const preambleLines = [];
     const blocks = [];
-    const optStart = /^(?:[-*+]\s+|\d+[.)]\s+|#{1,4}\s+)?\*{0,2}Option\s+([A-Z0-9]{1,4})\b([^:\n]*?)\*{0,2}(?:\s*:\s*(.*))?$/i;
+    // Require explicit option heading syntax (list/heading prefix, bold Option label, or Option X[:—–]) so prose lines never split into fake cards.
+    const optStart = /^(?:(?:[-*+]\s+|\d+[.)]\s+|#{1,6}\s+)\*{0,2}Option\s+([A-Z0-9]{1,4})\b([^:\n]*?)\*{0,2}(?:\s*:\s*(.*))?|\*\*Option\s+([A-Z0-9]{1,4})\b([^:*\n]*?)\*\*(?:\s*[:—–-]\s*(.*)|\s*$)|Option\s+([A-Z0-9]{1,4})\b(?:\s*\(([^)\n]{1,120})\))?\s*[:—–]\s*(.*))$/i;
     let cur = null;
     for (const raw of lines) {
       const m = !/^\s{2,}/.test(raw) ? raw.trim().match(optStart) : null;
       if (m) {
         if (cur) blocks.push(cur);
-        cur = { id: m[1].toUpperCase(), headRest: (m[2] || '').trim(), tail: (m[3] || '').trim(), lines: [] };
+        const id = (m[1] || m[4] || m[7] || '').toUpperCase();
+        const headRest = (m[2] !== undefined ? m[2] : (m[5] !== undefined ? m[5] : (m[8] ? `(${m[8]})` : ''))).trim();
+        const tail = (m[3] || m[6] || m[9] || '').trim();
+        cur = { id, headRest, tail, lines: [] };
       } else if (cur) {
         cur.lines.push(raw);
       } else {
@@ -79,25 +83,37 @@
     }
     if (cur) blocks.push(cur);
     if (blocks.length < 2) return { preamble: '', options: [] };
+    const seenIds = new Set();
+    for (const b of blocks) {
+      if (!b.id || seenIds.has(b.id)) return { preamble: '', options: [] };
+      seenIds.add(b.id);
+    }
 
-    // Explicit affirmative recommendation check: exclude negations before or after the option ID and ambiguous prose.
+    // Explicit affirmative recommendation check: exclude negated headers and require affirmative recommendation language.
+    function headerNegated(h) {
+      return /\b(?:not|never|non[-\s]?|un)\s*(?:recommended|preferred|rec)\b|\b(?:avoid|reject(?:ed)?|do\s+not\s+(?:use|pick|choose))\b/i.test(h);
+    }
     function headerRecommended(h) {
-      if (/\b(?:not|non[-\s]?|un)\s*recommended\b|\bnot\s+rec\b/i.test(h)) return false;
+      if (headerNegated(h)) return false;
       return /\b(?:recommended|preferred)\b/i.test(h);
     }
+    const negatedHeaderIds = new Set(blocks.filter(b => headerNegated(b.headRest)).map(b => b.id));
     const headerRecIds = blocks.filter(b => headerRecommended(b.headRest)).map(b => b.id);
     let recId = '';
     if (headerRecIds.length === 0) {
       const recText = String((d && d.recommendation) || '').trim();
       const firstSentenceRec = recText.split(/(?<=[.!?])\s+|\n/)[0] || recText;
       const mentioned = [...new Set([...recText.matchAll(/\bOption\s+([A-Z0-9]{1,4})\b/gi)].map(m => m[1].toUpperCase()))];
-      const leadMatch = recText.match(/^(?:go\s+with\s+|choose\s+|pick\s+|use\s+|prefer\s+|recommend(?:ed|ing)?\s*:?\s*)?Option\s+([A-Z0-9]{1,4})\b/i);
-      if (leadMatch && mentioned.length === 1) {
-        const cid = leadMatch[1].toUpperCase();
-        const negBefore = new RegExp(`\\b(?:not|never|avoid|reject|don'?t\\s+(?:pick|use|choose|recommend))\\s+(?:to\\s+)?(?:pick|use|choose|go\\s+with\\s+)?Option\\s+${cid}\\b`, 'i');
-        const negAfter = new RegExp(`\\bOption\\s+${cid}\\b[^.!?;,\\n]{0,40}\\b(?:not|never|no\\s+longer|don'?t|doesn'?t|isn'?t|aren'?t|shouldn'?t|won'?t|cannot|can'?t|avoid|reject|unrecommended|non[-\\s]?recommended)\\b`, 'i');
-        const negClause = /\b(?:not\s+recommended|unrecommended|non[-\s]?recommended|do\s+not\s+(?:use|pick|choose|ship)|don'?t\s+(?:use|pick|choose|ship))\b/i;
-        if (!negBefore.test(recText) && !negAfter.test(recText) && !negClause.test(firstSentenceRec)) {
+      if (mentioned.length === 1 && !negatedHeaderIds.has(mentioned[0])) {
+        const cid = mentioned[0];
+        const affirmative = new RegExp(
+          `^(?:(?:we\\s+)?(?:strongly\\s+)?(?:recommend(?:ed|ing|s)?|prefer(?:red|s)?|go\\s+with|choose|pick|use|adopt|ship|select)\\s*:?\\s*Option\\s+${cid}\\b`
+          + `|Option\\s+${cid}\\s*(?:$|[.:—–-])`
+          + `|Option\\s+${cid}\\b[^.!?;\\n]{0,40}\\b(?:is\\s+(?:the\\s+)?(?:recommended|preferred|best|clear\\s+winner)|recommended|preferred)\\b)`,
+          'i'
+        );
+        const negAny = /\b(?:not|never|no\s+longer|don'?t|doesn'?t|isn'?t|aren'?t|shouldn'?t|won'?t|cannot|can'?t|avoid|reject(?:ed|ing)?|discard|drop|skip|against|unrecommended|non[-\s]?recommended)\b/i;
+        if (affirmative.test(firstSentenceRec) && !negAny.test(firstSentenceRec)) {
           recId = cid;
         }
       }
@@ -207,13 +223,34 @@
     return true;
   }
 
-  function pruneDrafts(openDecisions) {
+  function activeOpenDecision() {
+    if (!active || !active.dec) return null;
+    if (active.dec.status !== 'open' && active.dec.status !== 'discussing') return null;
+    return {
+      id: active.id,
+      revision: active.dec.revision != null ? Number(active.dec.revision) : null,
+      decided_at: active.dec.decided_at != null ? Number(active.dec.decided_at) : null,
+    };
+  }
+
+  function keepActiveOpen(id, recentDecisions) {
+    const ao = activeOpenDecision();
+    if (!ao || ao.id !== String(id)) return false;
+    const closed = Array.isArray(recentDecisions) ? recentDecisions.find(d => String(d.id) === String(id)) : null;
+    if (!closed) return false;
+    if (closed.revision != null && ao.revision != null) return Number(closed.revision) < ao.revision;
+    if (closed.decided_at != null && ao.decided_at != null) return Number(closed.decided_at) < ao.decided_at;
+    return false;
+  }
+
+  function pruneDrafts(openDecisions, recentDecisions) {
     const openIds = new Set((openDecisions || []).map(d => String(d.id)));
-    Object.keys(drafts).forEach(id => { if (!openIds.has(id)) delete drafts[id]; });
-    Object.keys(selectedOpts).forEach(id => { if (!openIds.has(id)) delete selectedOpts[id]; });
+    const keep = id => openIds.has(id) || keepActiveOpen(id, recentDecisions);
+    Object.keys(drafts).forEach(id => { if (!keep(id)) delete drafts[id]; });
+    Object.keys(selectedOpts).forEach(id => { if (!keep(id)) delete selectedOpts[id]; });
     if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
       document.querySelectorAll('[data-dec-input]').forEach(el => {
-        if (!openIds.has(String(el.dataset.decInput))) el.value = '';
+        if (!keep(String(el.dataset.decInput))) el.value = '';
       });
     }
   }
@@ -549,8 +586,13 @@
 
       const head = headerHtml(d, host);
       if (force || head !== session.lastHeadSig) {
+        const hadHeadFocus = Boolean(headEl && document.activeElement && headEl.contains && headEl.contains(document.activeElement));
         headEl.innerHTML = head;
         session.lastHeadSig = head;
+        if (hadHeadFocus) {
+          const closeBtn = headEl.querySelector && headEl.querySelector('[data-act="close"]');
+          if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus({ preventScroll: true });
+        }
       }
 
       const mainScroll = bodyEl.querySelector('.z-evo-main')?.scrollTop || 0;
@@ -634,6 +676,14 @@
         const payload = await resp.json();
         if (active !== session || session.docController !== ctrl || !session.docState
             || session.docState.idx !== Number(idx) || session.docState.docIdentity !== expectedIdentity) return true;
+        if (String(payload.decision_id) !== session.id || Number(payload.idx) !== Number(idx)
+            || docIdentity(payload) !== expectedIdentity) {
+          clearDocView();
+          noticeEl.innerHTML = '<div class="z-evo-trunc">Source document list changed while loading — refreshing decision context.</div>';
+          render(true);
+          refreshDecisionDetail();
+          return true;
+        }
         session.docState = {
           idx: Number(idx), label: payload.label, displayPath: payload.display_path,
           docIdentity: expectedIdentity, loading: false, error: '', data: payload,
@@ -760,30 +810,34 @@
       noticeEl.innerHTML = '<div class="wait"><span class="pulse"></span>Loading decision…</div>';
     }
 
-    return fetch('/api/decision?id=' + encodeURIComponent(id), {
-      cache: 'no-store', signal: session.controller.signal,
-    }).then(async resp => {
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || resp.statusText || ('HTTP ' + resp.status));
-      }
-      const fresh = await resp.json();
-      if (active !== session) return;
-      if (!isNewerOrEqual(fresh, session.dec)) return;
-      applyDecision(fresh, true);
-      if (pendingDocIdx !== null && !session.docState) {
-        const idxToLoad = pendingDocIdx;
-        pendingDocIdx = null;
-        loadDoc(idxToLoad);
-      }
-      if (pendingFocusReply) {
-        const ta = footEl.querySelector('[data-dec-input]');
-        if (ta) { ta.focus(); pendingFocusReply = false; }
-      }
-    }).catch(e => {
-      if (e && e.name === 'AbortError') return;
-      if (active === session) noticeEl.innerHTML = `<div class="txt why">${esc(e.message || 'Failed to load decision')}</div>`;
-    });
+    function refreshDecisionDetail() {
+      return fetch('/api/decision?id=' + encodeURIComponent(id), {
+        cache: 'no-store', signal: session.controller.signal,
+      }).then(async resp => {
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          throw new Error(err.error || resp.statusText || ('HTTP ' + resp.status));
+        }
+        const fresh = await resp.json();
+        if (active !== session) return;
+        if (!isNewerOrEqual(fresh, session.dec)) return;
+        applyDecision(fresh, true);
+        if (pendingDocIdx !== null && !session.docState) {
+          const idxToLoad = pendingDocIdx;
+          pendingDocIdx = null;
+          loadDoc(idxToLoad);
+        }
+        if (pendingFocusReply) {
+          const ta = footEl.querySelector('[data-dec-input]');
+          if (ta) { ta.focus(); pendingFocusReply = false; }
+        }
+      }).catch(e => {
+        if (e && e.name === 'AbortError') return;
+        if (active === session) noticeEl.innerHTML = `<div class="txt why">${esc(e.message || 'Failed to load decision')}</div>`;
+      });
+    }
+
+    return refreshDecisionDetail();
   }
 
   function sync(hiveData) {
@@ -817,6 +871,6 @@
 
   HiveUI.evolution = {
     open, close, sync, onDecided, onConflict, clearDraft, pruneDrafts,
-    selectedReply, isOpenFor, currentProposalRev, parseOptions,
+    selectedReply, isOpenFor, currentProposalRev, activeOpenDecision, keepActiveOpen, parseOptions,
   };
 })();
