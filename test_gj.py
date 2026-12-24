@@ -6397,13 +6397,25 @@ print(json.dumps({"type": "thread.started", "thread_id": "cx-ops"}), flush=True)
         self.assertEqual([g["id"] for g in dry_eff["prs"][0]["ops_gates"]], [gate["id"]])
         self.assertEqual(other_eff["prs"][0]["ops_gates"], [])
 
-        # 3. Safety invariant: agent CANNOT self-complete a pending ops gate
-        res_self = call("ops_gate_complete", {"decision_id": gate["id"], "evidence": "ran it anyway"})
+        # 3. Safety invariants: agent CANNOT self-complete a pending ops gate OR weaken gate_scope
+        res_self = call("ops_gate_complete", {
+            "decision_id": gate["id"], "evidence": "ran it anyway", "expected_authorization_seq": 1,
+        })
         self.assertTrue(res_self["isError"])
-        self.assertIn("pending Overmind authorization", res_self["content"][0]["text"])
+        self.assertIn("not authorized", res_self["content"][0]["text"])
+        res_weaken = call("decision_update", {
+            "decision_id": gate["id"], "gate_scope": "none", "expected_revision": gate["revision"],
+        })
+        self.assertTrue(res_weaken["isError"])
+        self.assertIn("cannot reduce", res_weaken["content"][0]["text"])
+        res_weaken2 = call("decision_update", {
+            "decision_id": gate["id"], "gate_scope": "task", "expected_revision": gate["revision"],
+        })
+        self.assertTrue(res_weaken2["isError"])
+        self.assertIn("cannot reduce", res_weaken2["content"][0]["text"])
 
         # 4. Path 1 (Authorize Overlord to run) via HTTP POST /api/decision:
-        #    wakes Overlord, KEEPS gate active & blocking, locks runbook against edits, marks report_gate active
+        #    wakes Overlord with authorized_seq, KEEPS gate active & blocking, locks runbook, marks report_gate active
         srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
@@ -6422,24 +6434,30 @@ print(json.dumps({"type": "thread.started", "thread_id": "cx-ops"}), flush=True)
 
         rev_before_auth = gj.hive_status_data(conn, swarm_ref="ops-sw")["swarms"][0]["activity_rev"]
         st_code, auth_dec = post_json("/api/decision", {
-            "id": gate["id"], "status": "approved", "ops_action": "authorize", "reply": "Go ahead and run cutover",
+            "id": gate["id"], "status": "approved", "ops_action": "authorize",
+            "reply": "Go ahead and run cutover", "expected_revision": gate["revision"],
         })
         self.assertEqual(st_code, 200)
         self.assertEqual(auth_dec["ops_state"], "authorized")
         self.assertEqual(auth_dec["status"], "approved")
+        self.assertGreater(auth_dec["authorized_seq"], 0)
 
-        # Double-authorize returns 409 conflict
+        # Double-authorize returns 409 conflict (both with stale revision and current revision)
         with self.assertRaises(urllib.error.HTTPError) as conflict_err:
-            post_json("/api/decision", {"id": gate["id"], "status": "approved", "ops_action": "authorize"})
+            post_json("/api/decision", {
+                "id": gate["id"], "status": "approved", "ops_action": "authorize",
+                "expected_revision": auth_dec["revision"],
+            })
         self.assertEqual(conflict_err.exception.code, 409)
 
-        # Wakes swarm-wait --since-rev with ops_state=authorized
+        # Wakes swarm-wait --since-rev with ops_state=authorized and authorized_seq
         out_auth = io.StringIO()
         with contextlib.redirect_stdout(out_auth):
             gj.cmd_swarm_wait(type("A", (), {
                 "swarm": "ops-sw", "since": None, "since_rev": rev_before_auth, "timeout": -1, "interval": 0.01,
             })())
         self.assertIn("ops_state=authorized", out_auth.getvalue())
+        self.assertIn("authorized_seq=%d" % auth_dec["authorized_seq"], out_auth.getvalue())
 
         # Still blocking spawns while authorized!
         with self.assertRaises(ValueError) as still_blk:
@@ -6462,16 +6480,35 @@ print(json.dumps({"type": "thread.started", "thread_id": "cx-ops"}), flush=True)
         self.assertEqual(snap_auth["summary"]["open_ops_gates"], 1)
         self.assertFalse(snap_auth["swarms"][0]["report_gate"]["waiting_on_overmind"])
 
-        # Overlord finishes & calls ops_gate_complete -> clears block, records evidence, removes PR badge
+        # Overlord finishes & calls ops_gate_complete -> clears block, records evidence, removes PR badge, wakes swarm-wait
+        rev_before_comp = snap_auth["swarms"][0]["activity_rev"]
+        ts_before_comp = gj.now() - 0.01
         res_comp = call("ops_gate_complete", {
             "decision_id": gate["id"],
             "evidence": "Cutover committed; extract-schema synced; tileserver HTTP 200 on 19/19 layers.",
+            "expected_authorization_seq": auth_dec["authorized_seq"],
             "author": "overlord:ops-sw",
         })
         self.assertFalse(res_comp["isError"], res_comp)
         comp = json.loads(res_comp["content"][0]["text"])
         self.assertEqual(comp["ops_state"], "completed")
         self.assertIn("HTTP 200", comp["ops_evidence"])
+        self.assertGreater(comp["completed_seq"], rev_before_comp)
+
+        # Both swarm-wait --since-rev AND --since wake on agent completion
+        out_comp_rev = io.StringIO()
+        with contextlib.redirect_stdout(out_comp_rev):
+            gj.cmd_swarm_wait(type("A", (), {
+                "swarm": "ops-sw", "since": None, "since_rev": rev_before_comp, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("[completed · agent]", out_comp_rev.getvalue())
+        self.assertIn("HTTP 200", out_comp_rev.getvalue())
+        out_comp_ts = io.StringIO()
+        with contextlib.redirect_stdout(out_comp_ts):
+            gj.cmd_swarm_wait(type("A", (), {
+                "swarm": "ops-sw", "since": ts_before_comp, "since_rev": None, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("[completed · agent]", out_comp_ts.getvalue())
 
         snap_done = gj.hive_status_data(conn, swarm_ref="ops-sw")
         self.assertEqual(snap_done["summary"]["open_ops_gates"], 0)
@@ -6484,7 +6521,7 @@ print(json.dumps({"type": "thread.started", "thread_id": "cx-ops"}), flush=True)
         gj.hive_task_update(conn, t_unblocked["id"], status="done")
 
         # 5. gate_scope='task' blocks only its linked task; cleanup defaults to gate_scope='none';
-        #    human override ("I ran it" / "Revoke & Discuss" / "Skip") works on pending & authorized gates
+        #    revoking & revising rejects stale browser reauthorize (409) and stale expected_authorization_seq
         with self.assertRaises(ValueError):
             gj.hive_ops_gate_open(conn, "ops-sw", "Missing task", "s", "echo 1", gate_scope="task")
         g_task = gj.hive_ops_gate_open(
@@ -6496,24 +6533,60 @@ print(json.dumps({"type": "thread.started", "thread_id": "cx-ops"}), flush=True)
         # Unrelated task is NOT blocked
         t_par = gj.hive_task_create(conn, "ops-sw", "Parallel ok", status="in_progress", harness="gemini")
         gj.hive_task_update(conn, t_par["id"], status="done")
-        # Authorize -> human revokes via Discuss -> human marks Done manually
-        gj.hive_decision_reply(conn, g_task["id"], "approved", ops_action="authorize")
-        revoked = gj.hive_decision_reply(conn, g_task["id"], "discussing", ops_action="discuss", reply="Hold on")
-        self.assertEqual((revoked["status"], revoked["ops_state"]), ("discussing", "pending"))
-        done_human = gj.hive_decision_reply(conn, g_task["id"], "approved", ops_action="complete", reply="Applied manually")
+        # Authorize -> revoke via Discuss -> stale tab reauthorize MUST 409!
+        auth1 = gj.hive_decision_reply(conn, g_task["id"], "approved", ops_action="authorize",
+                                       expected_revision=g_task["revision"])
+        revoked = gj.hive_decision_reply(conn, g_task["id"], "discussing", ops_action="discuss",
+                                         reply="Hold on", expected_revision=auth1["revision"])
+        self.assertEqual((revoked["status"], revoked["ops_state"], revoked["authorized_seq"]), ("discussing", "pending", 0))
+        with self.assertRaises(urllib.error.HTTPError) as stale_tab_err:
+            post_json("/api/decision", {
+                "id": g_task["id"], "status": "approved", "ops_action": "authorize",
+                "expected_revision": g_task["revision"], "expected_proposal_rev": g_task["proposal_rev"],
+            })
+        self.assertEqual(stale_tab_err.exception.code, 409)
+        # Reopen with --reply preserves the human's reply in swarm-wait output
+        rev_before_reopen = gj.hive_status_data(conn, swarm_ref="ops-sw")["swarms"][0]["activity_rev"]
+        reopened = gj.hive_decision_reply(conn, g_task["id"], "open", reply="Updated secret path, please revise",
+                                          expected_revision=revoked["revision"])
+        out_reopen = io.StringIO()
+        with contextlib.redirect_stdout(out_reopen):
+            gj.cmd_swarm_wait(type("A", (), {
+                "swarm": "ops-sw", "since": None, "since_rev": rev_before_reopen, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("Updated secret path, please revise", out_reopen.getvalue())
+        # Revise commands -> re-authorize -> stale auth1.authorized_seq MUST fail; new auth2.authorized_seq succeeds
+        revised_g = gj.hive_decision_update(conn, g_task["id"], commands_md="kubectl apply -f secret-v2.yaml",
+                                            expected_revision=reopened["revision"])
+        auth2 = gj.hive_decision_reply(conn, g_task["id"], "approved", ops_action="authorize",
+                                       expected_revision=revised_g["revision"],
+                                       expected_proposal_rev=revised_g["proposal_rev"])
+        self.assertGreater(auth2["authorized_seq"], auth1["authorized_seq"])
+        with self.assertRaises(gj.DecisionConflictError):
+            gj.hive_ops_gate_complete(conn, g_task["id"], "stale completion",
+                                      expected_authorization_seq=auth1["authorized_seq"])
+        done_human = gj.hive_decision_reply(conn, g_task["id"], "approved", ops_action="complete",
+                                            reply="Applied manually", expected_revision=auth2["revision"],
+                                            expected_proposal_rev=auth2["proposal_rev"])
         self.assertEqual((done_human["status"], done_human["ops_state"]), ("approved", "completed"))
         self.assertEqual(done_human["ops_evidence"], "Applied manually")
 
-        # Cleanup defaults to gate_scope='none' and skips cleanly
+        # Cleanup defaults to gate_scope='none', can tighten scope to swarm (never reduce back), and skips cleanly
         g_clean = gj.hive_ops_gate_open(
             conn, "ops-sw", "Drop legacy schema", "Optional cleanup", "DROP SCHEMA nodule_runs_legacy CASCADE;",
             ops_timing="cleanup",
         )
         self.assertEqual(g_clean["gate_scope"], "none")
+        g_tight = gj.hive_decision_update(conn, g_clean["id"], gate_scope="swarm", expected_revision=g_clean["revision"])
+        self.assertEqual(g_tight["gate_scope"], "swarm")
+        with self.assertRaises(ValueError):
+            gj.hive_decision_update(conn, g_clean["id"], gate_scope="none", expected_revision=g_tight["revision"])
+        skipped = gj.hive_decision_reply(conn, g_clean["id"], "rejected", ops_action="skip",
+                                         reply="Keep for 24h", expected_revision=g_tight["revision"],
+                                         expected_proposal_rev=g_tight["proposal_rev"])
+        self.assertEqual((skipped["status"], skipped["ops_state"]), ("rejected", "skipped"))
         t_par2 = gj.hive_task_create(conn, "ops-sw", "Still unblocked", status="in_progress", harness="gemini")
         gj.hive_task_update(conn, t_par2["id"], status="done")
-        skipped = gj.hive_decision_reply(conn, g_clean["id"], "rejected", ops_action="skip", reply="Keep for 24h")
-        self.assertEqual((skipped["status"], skipped["ops_state"]), ("rejected", "skipped"))
 
         # 6. Additive migration on legacy hive_decisions table (without ops columns) preserves existing design decisions
         legacy_db = self.tmp / "legacy_ops.db"
@@ -6539,11 +6612,238 @@ print(json.dumps({"type": "thread.started", "thread_id": "cx-ops"}), flush=True)
         lconn.commit()
         gj.ensure_hive_schema(lconn)
         migrated_cols = {r[1] for r in lconn.execute("PRAGMA table_info(hive_decisions)")}
-        self.assertTrue({"kind", "gate_scope", "ops_timing", "commands_md", "verify_md", "ops_state", "ops_evidence", "pr_number", "opened_seq"}.issubset(migrated_cols))
+        self.assertTrue({
+            "kind", "gate_scope", "ops_timing", "commands_md", "verify_md", "ops_state",
+            "ops_evidence", "pr_number", "opened_seq", "authorized_seq", "completed_seq", "completed_at",
+        }.issubset(migrated_cols))
         old_row = dict(lconn.execute("SELECT * FROM hive_decisions WHERE id = 1").fetchone())
         self.assertEqual(old_row["kind"], "design")
         self.assertEqual(old_row["title"], "Old RFC")
         lconn.close()
+
+    def test_manual_ops_gates_supervisor_multi_pr_post_merge_and_ui_invariants(self):
+        import shutil, subprocess
+        conn = gj.db()
+        gj.ensure_hive_schema(conn)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "remote", "add", "origin", "https://github.com/wetstone/drydock.git"],
+            check=True, capture_output=True,
+        )
+        sw = gj.hive_swarm_create(conn, "ops-reg", goal="Regression tests", repo_root=str(self.repo), max_supply=4)
+
+        # 1. Multi-PR effort badge precision + post_merge resume exception while PR is OPEN vs MERGED
+        eff_id = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Stacked PR effort', 'review', 'human', ?, 'codex', 'wetstone/drydock', 'feat/post', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, eff_id, "https://github.com/wetstone/drydock/pull/4050")
+        gj.add_pr(conn, eff_id, "https://github.com/wetstone/drydock/pull/4115")
+        conn.execute("UPDATE prs SET state = 'MERGED', checks = 'pass', draft = 0 WHERE number = 4050")
+        conn.execute("UPDATE prs SET state = 'OPEN', checks = 'pass', draft = 0 WHERE number = 4115")
+        t_pm = gj.hive_task_create(conn, "ops-reg", "Delete CronJob after #4115", status="pr_open",
+                                   harness="codex", assignee="drone-pm", worktree=str(self.repo), session_id="sid-pm")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (eff_id, t_pm["id"]))
+        conn.commit()
+
+        g_pm = gj.hive_ops_gate_open(
+            conn, "ops-reg", "Delete legacy CronJob after PR #4115 merges",
+            summary="Delete CronJob right after #4115 merges.",
+            commands_md="```bash\nkubectl delete cj legacy-job\n```",
+            ops_timing="post_merge", pr_number=4115, task_id=t_pm["id"],
+        )
+        # ONLY PR #4115 is badged (NOT older merged PR #4050 on the same effort) on BOTH hive & board!
+        snap = gj.hive_status_data(conn, swarm_ref="ops-reg")
+        hive_prs = {p["number"]: p["ops_gates"] for p in snap["swarms"][0]["tasks"][0]["prs"]}
+        self.assertEqual([g["id"] for g in hive_prs[4115]], [g_pm["id"]])
+        self.assertEqual(hive_prs[4050], [])
+        brd_prs = {p["number"]: p["ops_gates"] for p in gj.board(conn)["efforts"][0]["prs"]}
+        self.assertEqual([g["id"] for g in brd_prs[4115]], [g_pm["id"]])
+        self.assertEqual(brd_prs[4050], [])
+
+        # While #4115 is OPEN, resuming t_pm is allowed (for review feedback); once #4115 is MERGED, resuming is blocked
+        self.assertEqual(gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_pm["id"], is_resume=True), [])
+        conn.execute("UPDATE prs SET state = 'MERGED' WHERE number = 4115")
+        conn.commit()
+        self.assertEqual(
+            [g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_pm["id"], is_resume=True)],
+            [g_pm["id"]],
+        )
+
+        # 2. supervise_drone aborts atomically before Popen if a blocking ops gate opened concurrently
+        wt_abort = self.tmp / "wt-abort"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "hive/abort-test", str(wt_abort), "HEAD"],
+                       check=True, capture_output=True)
+        marker = self.tmp / "ran_marker.txt"
+        fake_bin = self._write_fake_bin("fake_ops_abort", f"""
+from pathlib import Path
+Path({str(marker)!r}).write_text("RAN")
+""")
+        prev_cx = os.environ.get("GJ_CODEX_BIN")
+        os.environ["GJ_CODEX_BIN"] = fake_bin
+        self.addCleanup(lambda: os.environ.pop("GJ_CODEX_BIN", None) if prev_cx is None else os.environ.__setitem__("GJ_CODEX_BIN", prev_cx))
+
+        t_race = gj.hive_task_create(conn, "ops-reg", "Race launch", status="queued", harness="codex",
+                                     assignee="drone-race", worktree=str(wt_abort), branch="hive/abort-test")
+        tok = "tok-race-1"
+        conn.execute(
+            "UPDATE hive_tasks SET status = 'in_progress', launch_token = ?, repo_root = ?, log_path = ? WHERE id = ?",
+            (tok, str(self.repo), str(self.tmp / "race.jsonl"), t_race["id"]),
+        )
+        conn.commit()
+        gj.supervise_drone(t_race["id"], token=tok)
+        self.assertFalse(marker.exists(), "supervisor must NOT exec harness when a blocking ops gate is active")
+        raced = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_race["id"],)).fetchone())
+        self.assertEqual(raced["status"], "blocked")
+        self.assertEqual(raced["launch_token"], "")
+        self.assertIsNone(raced["pid"])
+        self.assertIn("blocked by manual ops gate #%d" % g_pm["id"], raced["blocker"])
+
+        # Clear g_pm so we can test supervisor clean exit (rc == 0) with an open advisory/pre_merge ops gate
+        gj.hive_decision_reply(conn, g_pm["id"], "rejected", ops_action="skip", expected_revision=g_pm["revision"])
+
+        # 3. supervise_drone clean exit (rc == 0) keeps status='pr_open' even when task has an open ops gate
+        wt_ok = self.tmp / "wt-pr-open-ok"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "hive/pr-open-ok", str(wt_ok), "HEAD"],
+                       check=True, capture_output=True)
+        fake_ok = self._write_fake_bin("fake_ops_ok", """
+import json
+print(json.dumps({"type": "thread.started", "thread_id": "cx-ok"}), flush=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "PR ready"}}), flush=True)
+""")
+        os.environ["GJ_CODEX_BIN"] = fake_ok
+        t_ok = gj.hive_task_create(conn, "ops-reg", "PR with cleanup ops", status="queued", harness="codex",
+                                   assignee="drone-ok", worktree=str(wt_ok), branch="hive/pr-open-ok")
+        g_clean = gj.hive_ops_gate_open(
+            conn, "ops-reg", "Optional post-merge cleanup", summary="Drop old table later",
+            commands_md="DROP TABLE old;", ops_timing="cleanup", task_id=t_ok["id"],
+        )
+        self.assertEqual(g_clean["gate_scope"], "none")
+        tok2 = "tok-ok-2"
+        conn.execute(
+            "UPDATE hive_tasks SET status = 'pr_open', launch_token = ?, repo_root = ?, log_path = ? WHERE id = ?",
+            (tok2, str(self.repo), str(self.tmp / "ok.jsonl"), t_ok["id"]),
+        )
+        conn.commit()
+        gj.supervise_drone(t_ok["id"], token=tok2)
+        ok_row = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_ok["id"],)).fetchone())
+        self.assertEqual(ok_row["status"], "pr_open")
+        self.assertEqual(ok_row["blocker"], "")
+
+        # 4. drone_brief instructs Drones to open Manual Ops Gates and never mark open-PR tasks done
+        brief = gj.drone_brief(sw, ok_row, "Do the work")
+        self.assertIn("ops_gate_open", brief)
+        self.assertIn("pr_open", brief)
+
+        # 5. UI Node VM invariants: multi-block independent copy, opsAction focus preservation, boardAppliedSeq guard
+        if shutil.which("node"):
+            ui_dir = Path(gj.__file__).resolve().parent / "ui"
+            script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const uiDir = process.argv[1];
+const pageHtml = fs.readFileSync(process.argv[2], 'utf8');
+
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const sandbox = { window: {}, document: { activeElement: null, querySelectorAll: () => [] }, console, setTimeout, clearTimeout };
+sandbox.window.HiveUI = {};
+vm.createContext(sandbox);
+for (const f of ['hive_icons.js', 'hive_topology.js', 'hive_panels.js', 'hive_evolution.js']) {
+  vm.runInContext(fs.readFileSync(path.join(uiDir, f), 'utf8'), sandbox, { filename: f });
+}
+
+// 5a. Multi-block commands_md does NOT concatenate deploy + rollback into one Copy payload
+const multiMd = "Run cutover:\n```bash\nkubectl apply -f deploy.yaml\n```\nRollback if needed:\n```bash\nkubectl rollout undo deploy/api\n```";
+const fakeEl = { innerHTML: '', scrollTop: 0, contains: () => false, querySelectorAll: () => [] };
+const host = {
+  $: () => fakeEl, esc, ago: () => 'now', clip: s => s,
+  prChip: () => '', getRepFilter: () => 'all', isDecisionPending: () => false,
+  openDrawerHtml: html => { fakeEl.drawerHtml = html; },
+  getHiveData: () => null,
+};
+const gate = {
+  id: 77, kind: 'ops', title: 'Cutover', summary: 'Run deploy cutover.',
+  ops_timing: 'pre_merge', gate_scope: 'swarm', ops_state: 'pending', status: 'open',
+  revision: 1, proposal_rev: 1, created_at: 1000, commands_md: multiMd, verify_md: 'curl /healthz',
+  swarm_name: 'ops-reg', comments: [], lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] },
+};
+sandbox.window.HiveUI.panels.renderHive({
+  swarms: [], open_ops_gates: [gate], recent_ops_gates: [], open_decisions: [], recent_decisions: [],
+  open_signals: [], reports: [], ci_failures: [],
+  summary: { total_supply: 0, max_supply: 4, open_ops_gates: 1, open_decisions: 0, open_signals: 0, unread_reports: 0, merge_gate_prs: 0 },
+}, '', host);
+if (!fakeEl.innerHTML.includes('data-v="kubectl apply -f deploy.yaml"') || fakeEl.innerHTML.includes('data-v="Run cutover')) {
+  throw new Error('triage card Copy payload leaked prose or rollback block: ' + fakeEl.innerHTML);
+}
+if (!fakeEl.innerHTML.includes('+1 more command block')) {
+  throw new Error('triage card missing multi-block notice');
+}
+if (!fakeEl.innerHTML.includes('data-dec-rev="1"')) {
+  throw new Error('triage card ops actions missing data-dec-rev');
+}
+
+// 5b. Drawer renders independent copy buttons for block 1 and block 2
+let drawerDom = '';
+const drawerEls = {
+  '.z-evo-head': { innerHTML: '' },
+  '.z-evo-notice': { innerHTML: '' },
+  '.z-evo-body': { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] },
+  '.z-evo-foot-wrap': { innerHTML: '', querySelector: () => null },
+};
+const fakeDrawer = {
+  querySelector: sel => drawerEls[sel] || null,
+  addEventListener: () => {},
+};
+sandbox.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+sandbox.fetch = () => new Promise(() => {});
+sandbox.window.HiveUI.evolution.open(77, Object.assign({}, host, {
+  $: id => id === 'drawer' ? fakeDrawer : fakeEl,
+  getHiveData: () => ({ open_ops_gates: [gate] }),
+}));
+drawerDom = drawerEls['.z-evo-body'].innerHTML;
+if (!drawerDom.includes('data-v="kubectl apply -f deploy.yaml"') || !drawerDom.includes('data-v="kubectl rollout undo deploy/api"')) {
+  throw new Error('drawer did not render independent copy buttons per fenced block: ' + drawerDom);
+}
+if (drawerDom.includes('kubectl apply -f deploy.yaml\nkubectl rollout undo')) {
+  throw new Error('drawer concatenated separate command blocks');
+}
+
+// 5c. Focus capture/restore distinguishes Authorize vs Done via dataset.opsAction
+const btnAuth = { tagName: 'BUTTON', dataset: { decAct: 'approved', id: '77', opsAction: 'authorize' }, focused: false, focus() { this.focused = true; } };
+const btnDone = { tagName: 'BUTTON', dataset: { decAct: 'approved', id: '77', opsAction: 'complete' }, focused: false, focus() { this.focused = true; } };
+// Simulate refresh where Authorize disappears (gate transitioned to authorized) and only Done remains
+let phase = 0;
+const hFocus = {
+  scrollTop: 0, innerHTML: '',
+  contains: el => el === btnAuth,
+  querySelectorAll: sel => sel === '[data-dec-act]' ? (phase === 0 ? [btnAuth, btnDone] : [btnDone]) : [],
+};
+sandbox.document.activeElement = btnAuth;
+Object.defineProperty(hFocus, 'innerHTML', {
+  set() { phase = 1; },
+  get() { return ''; },
+});
+sandbox.window.HiveUI.panels.renderHive({
+  swarms: [], open_ops_gates: [Object.assign({}, gate, { ops_state: 'authorized' })], recent_ops_gates: [],
+  open_decisions: [], recent_decisions: [], open_signals: [], reports: [], ci_failures: [],
+  summary: { total_supply: 0, max_supply: 4, open_ops_gates: 1, open_decisions: 0, open_signals: 0, unread_reports: 0, merge_gate_prs: 0 },
+}, '', Object.assign({}, host, { $: () => hFocus }));
+if (btnDone.focused) {
+  throw new Error('focus transferred from Authorize Overlord to I ran it (Done) on refresh!');
+}
+
+// 5d. PAGE submitDecision advances boardAppliedSeq on ops mutation
+if (!pageHtml.includes('if (isOps) boardAppliedSeq = hiveAppliedSeq;')) {
+  throw new Error('PAGE submitDecision does not advance boardAppliedSeq on ops mutations');
+}
+console.log('OPS_UI_OK');
+"""
+            gj_src = Path(gj.__file__).resolve()
+            r = subprocess.run(["node", "-e", script, str(ui_dir), str(gj_src)],
+                               capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertIn("OPS_UI_OK", r.stdout)
 
 
 if __name__ == "__main__":

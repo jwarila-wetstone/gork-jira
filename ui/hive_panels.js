@@ -452,14 +452,40 @@
   };
   const OPS_STATE_CHIP = {pending: 'bad', authorized: 'ok', completed: 'ok', skipped: 'merged'};
 
-  function copyableCommands(md) {
-    const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
-    const out = lines.filter(l => !/^\s*(?:`{3,}|~{3,})/.test(l));
-    return out.join('\n').trim() || String(md || '').trim();
+  function parseCommandBlocks(md) {
+    const raw = String(md || '').replace(/\r\n?/g, '\n');
+    const lines = raw.split('\n');
+    const blocks = [];
+    let fence = null;
+    for (const line of lines) {
+      if (fence) {
+        const closeM = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closeM && closeM[1][0] === fence.ch && closeM[1].length >= fence.len) {
+          const code = fence.lines.join('\n').trim();
+          if (code) blocks.push({lang: fence.lang, code});
+          fence = null;
+        } else {
+          fence.lines.push(line);
+        }
+        continue;
+      }
+      const openM = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$/);
+      if (openM) {
+        fence = {ch: openM[1][0], len: openM[1].length, lang: openM[2] || '', lines: []};
+      }
+    }
+    if (fence) {
+      const code = fence.lines.join('\n').trim();
+      if (code) blocks.push({lang: fence.lang, code});
+    }
+    if (!blocks.length && raw.trim()) {
+      blocks.push({lang: '', code: raw.trim()});
+    }
+    return blocks;
   }
 
-  function commandPreviewLines(md, maxLines = 4) {
-    const clean = copyableCommands(md);
+  function commandPreviewLines(code, maxLines = 4) {
+    const clean = String(code || '').trim();
     if (!clean) return '';
     const lines = clean.split('\n');
     const shown = lines.slice(0, maxLines).join('\n');
@@ -489,19 +515,23 @@
     const isAuth = st === 'authorized';
     const timingLbl = OPS_TIMING_LABEL[g.ops_timing] || 'MANUAL OPS';
     const summary = decisionSummary(g);
-    const cmdRaw = copyableCommands(g.commands_md);
-    const cmdPreview = commandPreviewLines(g.commands_md, 4);
+    const blocks = parseCommandBlocks(g.commands_md);
+    const firstBlock = blocks[0] || null;
+    const extraBlocks = Math.max(0, blocks.length - 1);
+    const cmdRaw = firstBlock ? firstBlock.code : '';
+    const cmdPreview = firstBlock ? commandPreviewLines(firstBlock.code, 4) : '';
     const propRev = Number(g.proposal_rev || 1);
+    const decRev = Number(g.revision || 1);
     const acts = isAuth
       ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
-         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Revoke &amp; Discuss</button>
-         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`
+         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`
       : `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
-         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
-         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
+         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Discuss</button>
-         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`;
+         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`;
     return `<div class="dec z-dec-triage z-ops-card${isAuth ? ' authorized' : ' pending'}" data-dec-id="${esc(g.id)}">
       <div class="drow">${image('/static/hive/sc2_neural.png', 16)}
         <span class="dtitle z-evo-open-link" data-evo-open="${esc(g.id)}" role="button" tabindex="0">#${esc(g.id)} ${esc(g.title)}</span>
@@ -515,8 +545,9 @@
       ${isAuth ? '<div class="z-ops-auth-note">Authorized for Overlord execution. Gate remains blocking until Overlord runs verification and calls <code>ops_gate_complete</code> (or you mark it Done).</div>' : ''}
       ${cmdPreview ? `<div class="z-ops-cmd-box">
         <pre><code>${esc(cmdPreview)}</code></pre>
-        <button class="btn sm z-cmd-btn z-ops-copy-btn" data-hive-act="copy" data-v="${esc(cmdRaw)}" title="Copy commands">${icons.glyph('copy')} Copy</button>
+        <button class="btn sm z-cmd-btn z-ops-copy-btn" data-hive-act="copy" data-v="${esc(cmdRaw)}" title="Copy ${extraBlocks ? 'first command block' : 'commands'}">${icons.glyph('copy')} Copy${extraBlocks ? ' #1' : ''}</button>
       </div>` : ''}
+      ${extraBlocks ? `<div class="z-ops-more-blocks">+${extraBlocks} more command block${extraBlocks > 1 ? 's' : ''} — click <b>Inspect Runbook</b> to copy individually</div>` : ''}
       <div class="dacts">${acts}</div>
     </div>`;
   }
@@ -782,7 +813,8 @@
   // control is identified by its attributes plus its position among the controls that share them.
   function focusSiblings(h, f) {
     return Array.from(h.querySelectorAll(`[${f.attr}]`)).filter(x => (
-      x.dataset[f.prop] === f.val && x.tagName === f.tag && x.dataset.id === f.id && x.dataset.v === f.v));
+      x.dataset[f.prop] === f.val && x.tagName === f.tag && x.dataset.id === f.id
+      && x.dataset.v === f.v && x.dataset.opsAction === f.opsAction));
   }
 
   function captureState(h) {
@@ -797,7 +829,10 @@
     if (ae && ae.dataset && h.contains(ae)) {
       for (const [prop, attr] of FOCUS_KEYS) {
         if (ae.dataset[prop] === undefined) continue;
-        st.focus = {prop, attr, val: ae.dataset[prop], id: ae.dataset.id, v: ae.dataset.v, tag: ae.tagName};
+        st.focus = {
+          prop, attr, val: ae.dataset[prop], id: ae.dataset.id, v: ae.dataset.v,
+          opsAction: ae.dataset.opsAction, tag: ae.tagName,
+        };
         st.focus.nth = Math.max(0, focusSiblings(h, st.focus).indexOf(ae));
         if (prop === 'decInput') st.focus.sel = [ae.selectionStart, ae.selectionEnd, ae.selectionDirection];
         break;

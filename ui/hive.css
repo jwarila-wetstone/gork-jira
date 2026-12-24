@@ -443,18 +443,31 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
   white-space: pre;
 }
 .z-ops-copy-btn { flex: none; }
+.z-ops-more-blocks { margin-top: 4px; font-size: 11px; color: var(--z-mut); }
+.z-ops-more-blocks b { color: var(--z-amber-hi); }
 .z-ops-tldr {
   border-color: rgba(225, 29, 72, .55); border-left-color: var(--z-blood);
   background: linear-gradient(135deg, rgba(225, 29, 72, .13), rgba(20, 10, 12, .94) 68%);
 }
 .z-ops-tldr .z-evo-kicker { color: var(--z-blood-fg); }
 .z-evo-main .z-ops-commands .md { max-width: none; }
-.z-ops-commands .md pre {
-  margin: 4px 0 0; padding: 10px 12px; border-radius: 4px; overflow-x: auto;
-  background: var(--z-well); border: 1px solid var(--z-border); border-left: 2px solid var(--z-amber);
-  color: #f7e6cf; font: 12px/1.52 var(--mono);
+.z-ops-cmd-prose { margin: 6px 0; }
+.z-ops-code-block {
+  margin: 8px 0; border-radius: 4px; overflow: hidden;
+  border: 1px solid var(--z-border); border-left: 2px solid var(--z-amber);
+  background: var(--z-well);
 }
-.z-ops-commands .md pre code { background: none; border: 0; padding: 0; color: inherit; }
+.z-ops-code-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 8px 4px 10px; border-bottom: 1px solid rgba(124, 62, 32, .5);
+  background: rgba(53, 25, 15, .45);
+}
+.z-ops-code-lbl { font: 700 10px var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--z-amber); }
+.z-ops-code-block pre {
+  margin: 0; padding: 10px 12px; overflow-x: auto; max-height: 360px;
+  background: transparent; border: 0; color: #f7e6cf; font: 12px/1.52 var(--mono); white-space: pre;
+}
+.z-ops-code-block pre code { background: none; border: 0; padding: 0; color: inherit; }
 .z-ops-evidence {
   padding: 10px 14px; border-radius: 5px;
   border: 1px solid rgba(38, 245, 77, .38); border-left: 3px solid var(--z-acid);

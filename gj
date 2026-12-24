@@ -2737,6 +2737,7 @@ HIVE_SIGNAL_KINDS = ("BLOCKED", "DESIGN", "ESCALATE", "META_REDIRECT", "QUEEN_FI
 HIVE_DECISION_STATUSES = ("open", "discussing", "approved", "rejected", "revised")
 HIVE_DECISION_KINDS = ("design", "ops")
 HIVE_OPS_SCOPES = ("swarm", "task", "none")
+HIVE_OPS_SCOPE_RANK = {"none": 0, "task": 1, "swarm": 2}
 HIVE_OPS_TIMINGS = ("now", "before_next_wave", "pre_merge", "post_merge", "cleanup")
 HIVE_OPS_STATES = ("pending", "authorized", "completed", "skipped")
 HIVE_OPS_ACTIVE_STATES = ("pending", "authorized")
@@ -2859,6 +2860,9 @@ HIVE_SCHEMA_STMTS = (
         ops_evidence      TEXT NOT NULL DEFAULT '',
         pr_number         INTEGER,
         opened_seq        INTEGER NOT NULL DEFAULT 0,
+        authorized_seq    INTEGER NOT NULL DEFAULT 0,
+        completed_seq     INTEGER NOT NULL DEFAULT 0,
+        completed_at      REAL,
         created_at        REAL NOT NULL,
         decided_at        REAL,
         decided_seq       INTEGER NOT NULL DEFAULT 0,
@@ -3019,6 +3023,7 @@ HIVE_TRIGGERS = (
     ("trg_hive_decisions_upd_rev", "hive_decisions", """CREATE TRIGGER trg_hive_decisions_upd_rev
     AFTER UPDATE ON hive_decisions
     WHEN COALESCE(NEW.decided_seq, 0) = COALESCE(OLD.decided_seq, 0)
+     AND COALESCE(NEW.completed_seq, 0) = COALESCE(OLD.completed_seq, 0)
      AND NOT (
          NEW.decided_at IS NOT NULL
          AND (
@@ -3161,6 +3166,9 @@ def ensure_hive_schema(conn):
                 ("ops_evidence", "TEXT NOT NULL DEFAULT ''"),
                 ("pr_number", "INTEGER"),
                 ("opened_seq", "INTEGER NOT NULL DEFAULT 0"),
+                ("authorized_seq", "INTEGER NOT NULL DEFAULT 0"),
+                ("completed_seq", "INTEGER NOT NULL DEFAULT 0"),
+                ("completed_at", "REAL"),
             )),
             ("hive_reports", (
                 ("snapshot_at", "REAL"),
@@ -3207,6 +3215,15 @@ def ensure_hive_schema(conn):
                     "SELECT 1 FROM hive_decisions WHERE COALESCE(kind, 'design') = 'ops' "
                     "AND COALESCE(opened_seq, 0) = 0 LIMIT 1"
                 ).fetchone() is not None
+                or conn.execute(
+                    "SELECT 1 FROM hive_decisions WHERE COALESCE(kind, 'design') = 'ops' "
+                    "AND COALESCE(ops_state, '') = 'authorized' AND COALESCE(authorized_seq, 0) = 0 "
+                    "AND COALESCE(decided_seq, 0) > 0 LIMIT 1"
+                ).fetchone() is not None
+                or conn.execute(
+                    "SELECT 1 FROM hive_decisions WHERE COALESCE(kind, 'design') = 'ops' "
+                    "AND COALESCE(ops_state, '') = 'completed' AND COALESCE(completed_seq, 0) = 0 LIMIT 1"
+                ).fetchone() is not None
             )
         if missing or outdated_trgs or need_backfill:
             with _ImmediateTx(conn):
@@ -3240,6 +3257,19 @@ def ensure_hive_schema(conn):
                     "UPDATE hive_decisions SET opened_seq = "
                     "COALESCE((SELECT COALESCE(activity_rev, 1) FROM hive_swarms WHERE id = hive_decisions.swarm_id), 1) "
                     "WHERE COALESCE(kind, 'design') = 'ops' AND COALESCE(opened_seq, 0) = 0"
+                )
+                conn.execute(
+                    "UPDATE hive_decisions SET authorized_seq = decided_seq "
+                    "WHERE COALESCE(kind, 'design') = 'ops' AND COALESCE(ops_state, '') = 'authorized' "
+                    "AND COALESCE(authorized_seq, 0) = 0 AND COALESCE(decided_seq, 0) > 0"
+                )
+                conn.execute(
+                    "UPDATE hive_decisions SET "
+                    "completed_seq = COALESCE(NULLIF(decided_seq, 0), "
+                    "(SELECT COALESCE(activity_rev, 1) FROM hive_swarms WHERE id = hive_decisions.swarm_id), 1), "
+                    "completed_at = COALESCE(completed_at, updated_at, decided_at, created_at) "
+                    "WHERE COALESCE(kind, 'design') = 'ops' AND COALESCE(ops_state, '') = 'completed' "
+                    "AND COALESCE(completed_seq, 0) = 0"
                 )
                 _sync_triggers(conn, _wanted_hive_triggers())
         return
@@ -3742,9 +3772,39 @@ def hive_swarm_create(conn, name, goal=None, repo_root=None, overlord_session=No
     return dict(conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (sid,)).fetchone())
 
 
+def _ops_gate_pr_is_merged_tx(conn, gate_row, task_id):
+    trow = conn.execute("SELECT effort_id FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
+    eid = trow["effort_id"] if trow else None
+    pr_num = _parse_ascii_int(gate_row["pr_number"])
+    if eid is not None:
+        if pr_num is not None:
+            pr = conn.execute(
+                "SELECT state FROM prs WHERE effort_id = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
+                (eid, pr_num),
+            ).fetchone()
+            if pr is not None:
+                return (pr["state"] or "").upper() == "MERGED"
+        else:
+            prs = conn.execute("SELECT state FROM prs WHERE effort_id = ?", (eid,)).fetchall()
+            if prs:
+                states = [(p["state"] or "").upper() for p in prs]
+                return "MERGED" in states and not any(st in ("OPEN", "") for st in states)
+    if pr_num is not None:
+        sw = conn.execute("SELECT repo_root FROM hive_swarms WHERE id = ?", (gate_row["swarm_id"],)).fetchone()
+        slug = _swarm_github_repo((sw["repo_root"] if sw else "") or "")
+        if slug:
+            pr = conn.execute(
+                "SELECT state FROM prs WHERE LOWER(repo) = ? AND number = ? ORDER BY rowid DESC LIMIT 1",
+                (slug.lower(), pr_num),
+            ).fetchone()
+            if pr is not None:
+                return (pr["state"] or "").upper() == "MERGED"
+    return False
+
+
 def _blocking_ops_gates_tx(conn, swarm_id, task_id=None, is_resume=False):
     rows = conn.execute(
-        "SELECT id, title, gate_scope, ops_timing, ops_state, task_id, pr_number "
+        "SELECT id, swarm_id, title, gate_scope, ops_timing, ops_state, task_id, pr_number "
         "FROM hive_decisions "
         "WHERE swarm_id = ? AND COALESCE(kind, 'design') = 'ops' "
         "AND COALESCE(ops_state, '') IN ('pending', 'authorized') "
@@ -3755,8 +3815,11 @@ def _blocking_ops_gates_tx(conn, swarm_id, task_id=None, is_resume=False):
     for r in rows:
         scope = r["gate_scope"] or "none"
         if scope == "swarm":
-            if is_resume and task_id is not None and r["task_id"] == task_id and r["ops_timing"] == "pre_merge":
-                continue
+            if is_resume and task_id is not None and r["task_id"] == task_id:
+                if r["ops_timing"] == "pre_merge":
+                    continue
+                if r["ops_timing"] == "post_merge" and not _ops_gate_pr_is_merged_tx(conn, r, task_id):
+                    continue
             blockers.append(dict(r))
         elif scope == "task" and task_id is not None and r["task_id"] == task_id:
             blockers.append(dict(r))
@@ -4584,6 +4647,9 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     d["ops_state"] = raw_ops_state
     d["ops_evidence"] = d.get("ops_evidence") or ""
     d["pr_number"] = _parse_ascii_int(d.get("pr_number"))
+    d["authorized_seq"] = int(d.get("authorized_seq") or 0)
+    d["completed_seq"] = int(d.get("completed_seq") or 0)
+    d["completed_at"] = d.get("completed_at")
     d["revision"] = int(d.get("revision") or 1)
     d["proposal_rev"] = int(d.get("proposal_rev") or 1)
     d["options"] = _norm_decision_options(d.get("options_json"))
@@ -4874,9 +4940,10 @@ def hive_ops_gate_open(conn, swarm_ref, title, summary, commands_md, ops_timing=
     return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
 
 
-def hive_ops_gate_complete(conn, decision_id, evidence, author="overlord"):
+def hive_ops_gate_complete(conn, decision_id, evidence, expected_authorization_seq, author="overlord"):
     ensure_hive_schema(conn)
     did = _require_pos_int(decision_id, "decision_id")
+    exp_auth_seq = _require_pos_int(expected_authorization_seq, "expected_authorization_seq")
     clean_evidence = (evidence or "").strip()
     if not clean_evidence:
         raise ValueError("verification evidence is required to complete an ops gate")
@@ -4890,15 +4957,22 @@ def hive_ops_gate_complete(conn, decision_id, evidence, author="overlord"):
         if (row["kind"] or "design") != "ops":
             raise ValueError("decision #%s is a design decision, not a manual ops gate" % did)
         cur_ops_state = (row["ops_state"] or "pending").strip().lower()
-        if cur_ops_state == "pending":
-            raise ValueError(
-                "ops gate #%s is still pending Overmind authorization; wait for human authorization or completion"
-                % did
-            )
         if cur_ops_state in ("completed", "skipped"):
             raise DecisionConflictError(
                 "ops gate #%s is already %s" % (did, cur_ops_state),
                 code="already_resolved",
+            )
+        if cur_ops_state != "authorized":
+            raise ValueError(
+                "ops gate #%s is not authorized (ops_state=%r); wait for Overmind authorization or completion"
+                % (did, cur_ops_state)
+            )
+        cur_auth_seq = int(row["authorized_seq"] or row["decided_seq"] or 0)
+        if cur_auth_seq != exp_auth_seq:
+            raise DecisionConflictError(
+                "ops gate #%s authorization changed (authorized_seq %d != %d); re-check the latest authorized runbook before completing"
+                % (did, cur_auth_seq, exp_auth_seq),
+                code="revision_mismatch",
             )
         t = now()
         comments = _parse_json_list(row["comments_json"])
@@ -4912,16 +4986,17 @@ def hive_ops_gate_complete(conn, decision_id, evidence, author="overlord"):
             "at": t,
         })
         next_rev = int(row["revision"] or 1) + 1
+        comp_seq = _bump_swarm_activity(conn, row["swarm_id"])
         conn.execute(
             "UPDATE hive_decisions SET ops_state = 'completed', ops_evidence = ?, comments_json = ?, "
-            "revision = ?, updated_at = ? WHERE id = ?",
-            (clean_evidence, json.dumps(comments, ensure_ascii=False), next_rev, t, did))
-        _bump_swarm_activity(conn, row["swarm_id"])
+            "revision = ?, authorized_seq = 0, completed_seq = ?, completed_at = ?, updated_at = ? WHERE id = ?",
+            (clean_evidence, json.dumps(comments, ensure_ascii=False), next_rev, comp_seq, t, t, did))
         saved = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
     return saved
 
 
-def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_rev=None, ops_action=""):
+def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_rev=None, ops_action="",
+                        expected_revision=None):
     ensure_hive_schema(conn)
     did = _require_pos_int(decision_id, "decision_id")
     clean_ops_action = (ops_action or "").strip().lower()
@@ -4930,6 +5005,7 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
     if status not in HIVE_DECISION_STATUSES:
         raise ValueError("decision status must be one of: %s" % ", ".join(HIVE_DECISION_STATUSES))
     exp_prop = _require_pos_int(expected_proposal_rev, "expected_proposal_rev") if expected_proposal_rev is not None else None
+    exp_rev = _require_pos_int(expected_revision, "expected_revision") if expected_revision is not None else None
     clean_reply = (reply or "").strip()
     with _ImmediateTx(conn):
         row = conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone()
@@ -4950,6 +5026,7 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
         if t <= prev_floor:
             t = math.nextafter(prev_floor, math.inf)
         cur_prop_rev = int(row["proposal_rev"] or 1)
+        cur_rev = int(row["revision"] or 1)
         if row_kind == "ops":
             cur_ops_state = (row["ops_state"] or "pending").strip().lower()
             if cur_ops_state in ("completed", "skipped"):
@@ -4957,7 +5034,19 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                     "ops gate #%s is already %s; reload to see the latest status" % (did, cur_ops_state),
                     code="already_resolved",
                 )
-            if cur_prop_rev > 1 and exp_prop is None:
+            if exp_rev is not None and exp_rev != cur_rev:
+                raise DecisionConflictError(
+                    "ops gate #%s changed concurrently (revision %d != %d); reload and review before replying"
+                    % (did, cur_rev, exp_rev),
+                    code="revision_mismatch",
+                )
+            if cur_rev > 1 and exp_rev is None:
+                raise DecisionConflictError(
+                    "ops gate #%s is at revision %d; reload and pass expected_revision=%d before replying"
+                    % (did, cur_rev, cur_rev),
+                    code="revision_mismatch",
+                )
+            if cur_prop_rev > 1 and exp_prop is None and exp_rev is None:
                 raise DecisionConflictError(
                     "ops gate #%s was revised (rev %d); reload and pass expected_proposal_rev=%d before replying"
                     % (did, cur_prop_rev, cur_prop_rev),
@@ -4986,19 +5075,19 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                         "body": clean_reply,
                         "at": t,
                     })
-                next_rev = int(row["revision"] or 1) + 1
+                next_rev = cur_rev + 1
                 if clean_reply:
                     dec_seq = _bump_swarm_activity(conn, row["swarm_id"])
                     conn.execute(
-                        "UPDATE hive_decisions SET status = 'open', ops_state = 'pending', overmind_reply = '', "
-                        "comments_json = ?, revision = ?, proposal_rev = ?, decided_at = NULL, decided_seq = ?, "
-                        "updated_at = ? WHERE id = ?",
+                        "UPDATE hive_decisions SET status = 'open', ops_state = 'pending', authorized_seq = 0, "
+                        "overmind_reply = '', comments_json = ?, revision = ?, proposal_rev = ?, "
+                        "decided_at = NULL, decided_seq = ?, updated_at = ? WHERE id = ?",
                         (json.dumps(comments, ensure_ascii=False), next_rev, cur_prop_rev + 1, dec_seq, t, did))
                 else:
                     conn.execute(
-                        "UPDATE hive_decisions SET status = 'open', ops_state = 'pending', overmind_reply = '', "
-                        "comments_json = ?, revision = ?, proposal_rev = ?, decided_at = NULL, updated_at = ? "
-                        "WHERE id = ?",
+                        "UPDATE hive_decisions SET status = 'open', ops_state = 'pending', authorized_seq = 0, "
+                        "overmind_reply = '', comments_json = ?, revision = ?, proposal_rev = ?, "
+                        "decided_at = NULL, updated_at = ? WHERE id = ?",
                         (json.dumps(comments, ensure_ascii=False), next_rev, cur_prop_rev + 1, t, did))
                     _bump_swarm_activity(conn, row["swarm_id"])
                 return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
@@ -5045,16 +5134,22 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                 "body": clean_reply,
                 "at": t,
             })
-            next_rev = int(row["revision"] or 1) + 1
+            next_rev = cur_rev + 1
+            next_prop_rev = cur_prop_rev + (1 if next_ops_state != cur_ops_state else 0)
             dec_seq = _bump_swarm_activity(conn, row["swarm_id"])
+            next_auth_seq = dec_seq if next_ops_state == "authorized" else 0
+            next_comp_seq = dec_seq if next_ops_state == "completed" else int(row["completed_seq"] or 0)
+            next_comp_at = t if next_ops_state == "completed" else row["completed_at"]
             next_evidence = row["ops_evidence"] or ""
             if next_ops_state == "completed":
                 next_evidence = clean_reply or "Completed manually by Overmind"
             conn.execute(
                 "UPDATE hive_decisions SET status = ?, ops_state = ?, ops_evidence = ?, overmind_reply = ?, "
-                "comments_json = ?, revision = ?, decided_at = ?, decided_seq = ?, updated_at = ? WHERE id = ?",
+                "comments_json = ?, revision = ?, proposal_rev = ?, authorized_seq = ?, "
+                "completed_seq = ?, completed_at = ?, decided_at = ?, decided_seq = ?, updated_at = ? WHERE id = ?",
                 (next_status, next_ops_state, next_evidence, clean_reply,
-                 json.dumps(comments, ensure_ascii=False), next_rev, t, dec_seq, t, did))
+                 json.dumps(comments, ensure_ascii=False), next_rev, next_prop_rev, next_auth_seq,
+                 next_comp_seq, next_comp_at, t, dec_seq, t, did))
             return dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (did,)).fetchone())
 
         if status == "open":
@@ -5238,6 +5333,12 @@ def hive_decision_update(conn, decision_id, comment="", author="overlord", title
             clean_scope = str(gate_scope).strip().lower()
             if clean_scope not in HIVE_OPS_SCOPES:
                 raise ValueError("gate_scope must be one of: %s" % ", ".join(HIVE_OPS_SCOPES))
+            cur_scope = (row["gate_scope"] or "none").strip().lower()
+            if HIVE_OPS_SCOPE_RANK[clean_scope] < HIVE_OPS_SCOPE_RANK.get(cur_scope, 0):
+                raise ValueError(
+                    "cannot reduce ops gate #%s scope from %r to %r without Overmind approval"
+                    % (did, cur_scope, clean_scope)
+                )
             if clean_scope == "task" and row["task_id"] is None:
                 raise ValueError("gate_scope='task' requires task_id on the ops gate")
             updates.append("gate_scope = ?")
@@ -5548,14 +5649,17 @@ def drone_brief(swarm, task, spec):
         "- No acks, no receipt messages, no progress chatter. State changes in gj.db are your status.\n"
         "- Work strictly inside %s. Never edit the primary checkout.\n"
         "- Never run `gh pr merge`. Drive PRs through verify, review, ci, codex, final, and stop at `gj stage human`.\n"
-        "- Update your task via gj MCP `task_update` (`task_id=%d`) when opening a PR (`pr_open`) or finishing (`done`) "
-        "with a concise `result_summary`.\n"
+        "- Update your task via gj MCP `task_update` (`task_id=%d`): use `status='pr_open'` while your PR is open "
+        "(never mark an open-PR task `done` — gj reconciles it on merge); use `done` only for non-PR tasks.\n"
+        "- If your PR requires any pre-merge or post-merge manual cluster/DB/secret/cutover/cleanup ops, call gj MCP "
+        "`ops_gate_open` (passing `swarm`, `title`, `summary`, `commands_md`, `verify_md`, `ops_timing`, `pr_number`, "
+        "`task_id=%d`) BEFORE stopping at `gj stage human`.\n"
         "- Call gj MCP `signal_post` (always passing `task_id=%d`) ONLY if completely blocked after 2 genuine attempts "
         "(`kind='BLOCKED'`) or if you hit a design/schema/API change needing Overmind approval (`kind='DESIGN'`).\n\n"
         "Assignment:\n%s\n"
     ) % (
         task["id"], swarm["name"], task["assignee"] or "drone", task["harness"],
-        task["worktree"], task["branch"], task["worktree"], task["id"], task["id"], spec.strip(),
+        task["worktree"], task["branch"], task["worktree"], task["id"], task["id"], task["id"], spec.strip(),
     )
 
 
@@ -5709,6 +5813,7 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
         wt, br = ensure_worktree(primary, wt_slug, branch=eff_branch, worktree=wt_target, base_ref=base_ref)
         log_path = str(drones_dir() / ("task-%d.jsonl" % tid))
         with _ImmediateTx(conn):
+            _assert_not_ops_blocked_tx(conn, sw, task_id=tid)
             owner = _worktree_owner_tx(conn, wt, exclude_task_id=tid)
             if owner is not None:
                 raise ValueError("worktree %s is already occupied by active task #%d" % (wt, owner))
@@ -5784,6 +5889,7 @@ def hive_resume_drone(conn, task_id, prompt, model=""):
     try:
         wt_verified, _ = verify_worktree(eff_repo, wt_real, expected_branch=task["branch"])
         with _ImmediateTx(conn):
+            _assert_not_ops_blocked_tx(conn, sw, task_id=task["id"], is_resume=True)
             owner = _worktree_owner_tx(conn, wt_verified, exclude_task_id=task["id"])
             if owner is not None:
                 raise ValueError("worktree %s is already occupied by active task #%d" % (wt_verified, owner))
@@ -5892,6 +5998,31 @@ def supervise_drone(task_id, token=""):
                 return
             task = dict(row)
             sw = dict(conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (task["swarm_id"],)).fetchone())
+            blockers = _blocking_ops_gates_tx(
+                conn, sw["id"], task_id=task["id"], is_resume=bool(task["launch_resume"]),
+            )
+            if blockers:
+                g = blockers[0]
+                msg = (
+                    "blocked by manual ops gate #%d (%s; scope=%s, state=%s)"
+                    % (g["id"], g["title"], g["gate_scope"], g["ops_state"])
+                )
+                t = now()
+                rev = _bump_swarm_activity(conn, sw["id"])
+                conn.execute(
+                    "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
+                    "launch_prompt = '', launch_resume = 0, kill_reason = '', status = 'blocked', "
+                    "blocker = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
+                    "WHERE id = ? AND launch_token = ?",
+                    (msg, t, rev, t, int(task_id), token))
+                lp = Path(task["log_path"] or str(drones_dir() / ("task-%d.jsonl" % int(task_id))))
+                try:
+                    lp.parent.mkdir(parents=True, exist_ok=True)
+                    with open(lp, "a", encoding="utf-8", errors="replace") as lf:
+                        lf.write("\n--- launch aborted: %s ---\n" % msg)
+                except OSError:
+                    pass
+                return
             conn.execute(
                 "UPDATE hive_tasks SET pid = ?, launcher_pid = NULL, updated_at = ? "
                 "WHERE id = ? AND launch_token = ?",
@@ -6018,6 +6149,7 @@ def supervise_drone(task_id, token=""):
                         (row["id"], row["swarm_id"])).fetchone()
                     open_dec = conn.execute(
                         "SELECT title FROM hive_decisions WHERE task_id = ? AND swarm_id = ? "
+                        "AND COALESCE(kind, 'design') = 'design' "
                         "AND status IN ('open', 'discussing') ORDER BY id DESC LIMIT 1",
                         (row["id"], row["swarm_id"])).fetchone()
                     if open_blk or open_dec:
@@ -6173,7 +6305,18 @@ def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_
         for r in raw_rows:
             sid = r["swarm_id"]
             if sid not in sw_repos:
-                sw_repos[sid] = _swarm_github_repo(r.get("swarm_repo_root") or "")
+                slug = _swarm_github_repo(r.get("swarm_repo_root") or "")
+                if not slug:
+                    repos = {}
+                    for pr_r in conn.execute(
+                            "SELECT DISTINCT p.repo FROM prs p JOIN hive_tasks t ON t.effort_id = p.effort_id "
+                            "WHERE t.swarm_id = ? AND p.repo != ''", (sid,)):
+                        val = str(pr_r["repo"] or "").strip()
+                        if _valid_gh_slug(val):
+                            repos[val.lower()] = val
+                    if len(repos) == 1:
+                        slug = next(iter(repos.values()))
+                sw_repos[sid] = slug
         ops_items = raw_rows
     else:
         ops_items = preloaded_ops
@@ -6182,7 +6325,7 @@ def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_
     if not ops_items:
         return
 
-    by_url, by_repo_num, by_effort = {}, {}, {}
+    by_url, by_repo_num, by_effort_num, by_effort = {}, {}, {}, {}
     for g in sorted(ops_items, key=_ops_gate_sort_key):
         badge = {
             "id": g["id"],
@@ -6192,47 +6335,55 @@ def _attach_ops_gates_to_prs(conn, prs_list, preloaded_ops=None, task_effort_by_
             "gate_scope": g.get("gate_scope") or "none",
             "swarm_name": g.get("swarm_name") or "",
         }
-        matched_explicit_pr = False
-        lin_prs = ((g.get("lineage") or {}).get("prs") or [])
-        for lp in lin_prs:
-            u = _safe_http_url(lp.get("url"))
-            if u:
-                by_url.setdefault(u, []).append(badge)
-                matched_explicit_pr = True
-            elif lp.get("repo") and lp.get("number"):
-                by_repo_num.setdefault((str(lp["repo"]).lower(), int(lp["number"])), []).append(badge)
-                matched_explicit_pr = True
+        has_explicit_pr = False
+        slug = sw_repos.get(g.get("swarm_id")) or ""
+        eid = t_eff.get(g["task_id"]) if g.get("task_id") is not None else None
         for ref in _norm_decision_refs(g.get("source_refs") if "source_refs" in g else g.get("source_refs_json")):
             if ref["kind"] != "pr":
                 continue
             u = _safe_http_url(ref["ref"])
             if u:
                 by_url.setdefault(u, []).append(badge)
-                matched_explicit_pr = True
+                has_explicit_pr = True
             else:
                 m_num = re.match(r"^(?:PR\s*)?#?([0-9]{1,10})$", ref["ref"].strip(), re.I)
                 num = _parse_ascii_int(m_num.group(1)) if m_num else None
-                slug = sw_repos.get(g.get("swarm_id")) or ""
-                if num and slug:
-                    by_repo_num.setdefault((slug.lower(), num), []).append(badge)
-                    matched_explicit_pr = True
+                if num:
+                    has_explicit_pr = True
+                    if slug:
+                        by_repo_num.setdefault((slug.lower(), num), []).append(badge)
+                    elif eid is not None:
+                        by_effort_num.setdefault((eid, num), []).append(badge)
         pr_num = _parse_ascii_int(g.get("pr_number"))
         if pr_num:
-            slug = sw_repos.get(g.get("swarm_id")) or ""
+            has_explicit_pr = True
             if slug:
                 by_repo_num.setdefault((slug.lower(), pr_num), []).append(badge)
-                matched_explicit_pr = True
-        if not matched_explicit_pr and g.get("task_id") is not None and g.get("ops_timing") in ("pre_merge", "post_merge"):
-            eid = t_eff.get(g["task_id"])
-            if eid is not None:
-                by_effort.setdefault(eid, []).append(badge)
+            elif eid is not None:
+                by_effort_num.setdefault((eid, pr_num), []).append(badge)
+        if not has_explicit_pr and eid is not None and g.get("ops_timing") in ("pre_merge", "post_merge"):
+            by_effort.setdefault(eid, []).append(badge)
 
+    effort_has_open_pr = {
+        p.get("effort_id") for p in prs_list
+        if p.get("effort_id") is not None and (p.get("state") or "").upper() in ("OPEN", "")
+    }
     for p in prs_list:
         hits, seen = [], set()
+        peid = p.get("effort_id")
+        pnum = int(p["number"]) if p.get("number") else None
+        pstate = (p.get("state") or "").upper()
+        fallback = []
+        if peid is not None:
+            for b in by_effort.get(peid, ()):
+                if b["ops_timing"] == "pre_merge" and peid in effort_has_open_pr and pstate not in ("OPEN", ""):
+                    continue
+                fallback.append(b)
         for src in (
             by_url.get(p.get("url") or "", ()),
-            by_repo_num.get(((p.get("repo") or "").lower(), int(p["number"])), ()) if p.get("number") else (),
-            by_effort.get(p.get("effort_id"), ()) if p.get("effort_id") is not None else (),
+            by_repo_num.get(((p.get("repo") or "").lower(), pnum), ()) if pnum else (),
+            by_effort_num.get((peid, pnum), ()) if (peid is not None and pnum) else (),
+            fallback,
         ):
             for b in src:
                 if b["id"] not in seen:
@@ -6692,15 +6843,21 @@ def cmd_decision_wait(args):
         if not row:
             sys.exit("gj: decision #%d was deleted" % did)
         decided = row["decided_at"] or 0
+        comp_at = (row["completed_at"] or 0) if (row["kind"] or "design") == "ops" else 0
+        last_evt = max(float(decided), float(comp_at))
         if since is not None:
-            moved = decided > float(since) or row["status"] not in ("open", "discussing")
+            moved = last_evt > float(since) or row["status"] not in ("open", "discussing")
         else:
-            moved = (row["status"] != "open") if row["status"] != "discussing" else (decided > 0)
+            moved = (row["status"] != "open") if row["status"] != "discussing" else (last_evt > 0)
         if moved:
             if (row["kind"] or "design") == "ops":
-                print("Ops gate #%d (%s) -> %s [ops_state=%s] (revision=%d, decided_at=%.17g)" % (
-                    did, row["title"], row["status"], row["ops_state"] or "pending",
-                    int(row["revision"] or 1), decided))
+                auth_s = int(row["authorized_seq"] or 0)
+                auth_part = (", authorized_seq=%d" % auth_s) if (row["ops_state"] == "authorized" and auth_s > 0) else ""
+                print("Ops gate #%d (%s) -> %s [ops_state=%s%s] (revision=%d, decided_at=%.17g)" % (
+                    did, row["title"], row["status"], row["ops_state"] or "pending", auth_part,
+                    int(row["revision"] or 1), last_evt))
+                if row["ops_state"] == "completed" and row["ops_evidence"] and not row["overmind_reply"]:
+                    print("\nVerification evidence:\n%s" % row["ops_evidence"])
             else:
                 print("Decision #%d (%s) -> %s (revision=%d, decided_at=%.17g)" % (
                     did, row["title"], row["status"], int(row["revision"] or 1), decided))
@@ -6747,9 +6904,9 @@ def cmd_swarm_wait(args):
                     (sw["id"], since_rev))]
                 decs = [dict(r) for r in conn.execute(
                     "SELECT * FROM hive_decisions WHERE swarm_id = ? "
-                    "AND (decided_seq > ? OR (COALESCE(kind, 'design') = 'ops' AND opened_seq > ?)) "
-                    "ORDER BY MAX(COALESCE(decided_seq, 0), COALESCE(opened_seq, 0)) ASC, id ASC",
-                    (sw["id"], since_rev, since_rev))]
+                    "AND (decided_seq > ? OR (COALESCE(kind, 'design') = 'ops' AND (opened_seq > ? OR completed_seq > ?))) "
+                    "ORDER BY MAX(COALESCE(decided_seq, 0), COALESCE(opened_seq, 0), COALESCE(completed_seq, 0)) ASC, id ASC",
+                    (sw["id"], since_rev, since_rev, since_rev))]
             else:
                 tasks = [dict(r) for r in conn.execute(
                     "SELECT * FROM hive_tasks WHERE swarm_id = ? AND updated_at > ? "
@@ -6763,9 +6920,10 @@ def cmd_swarm_wait(args):
                 decs = [dict(r) for r in conn.execute(
                     "SELECT * FROM hive_decisions WHERE swarm_id = ? "
                     "AND ((decided_at IS NOT NULL AND decided_at > ?) "
-                    "OR (COALESCE(kind, 'design') = 'ops' AND created_at > ?)) "
-                    "ORDER BY COALESCE(decided_at, created_at) ASC, id ASC",
-                    (sw["id"], since, since))]
+                    "OR (COALESCE(kind, 'design') = 'ops' AND (created_at > ? "
+                    "OR (completed_at IS NOT NULL AND completed_at > ?)))) "
+                    "ORDER BY MAX(COALESCE(decided_at, 0), COALESCE(completed_at, 0), COALESCE(created_at, 0)) ASC, id ASC",
+                    (sw["id"], since, since, since))]
         if tasks or sigs or decs:
             cur = active_supply(conn, sw["id"])
             print("Swarm %s (%d/%d supply) — events since %s:" % (sw["name"], cur, sw["max_supply"], cursor_desc))
@@ -6793,12 +6951,26 @@ def cmd_swarm_wait(args):
                             reply_txt = c.get("body") or ""
                             break
                 if (d.get("kind") or "design") == "ops":
-                    if d.get("decided_at") is None and (d.get("ops_state") or "pending") == "pending":
-                        print("- ops gate #%d [opened · %s · scope=%s] %s" % (
-                            d["id"], d.get("ops_timing") or "ops", d.get("gate_scope") or "none", d["title"]))
+                    ost = d.get("ops_state") or "pending"
+                    if d.get("decided_at") is None and ost == "pending":
+                        evt_lbl = ("reopened · %s · scope=%s" if reply_txt else "opened · %s · scope=%s") % (
+                            d.get("ops_timing") or "ops", d.get("gate_scope") or "none")
+                        print("- ops gate #%d [%s] %s%s" % (
+                            d["id"], evt_lbl, d["title"],
+                            (": " + clip(reply_txt, 300)) if reply_txt else ""))
+                    elif ost == "completed" and (
+                        (int(d.get("completed_seq") or 0) > int(d.get("decided_seq") or 0))
+                        or (float(d.get("completed_at") or 0) > float(d.get("decided_at") or 0))
+                    ):
+                        ev_txt = d.get("ops_evidence") or reply_txt
+                        print("- ops gate #%d [completed · agent] %s%s" % (
+                            d["id"], d["title"],
+                            (": " + clip(ev_txt, 300)) if ev_txt else ""))
                     else:
-                        print("- ops gate #%d [%s · ops_state=%s] %s%s" % (
-                            d["id"], d["status"], d.get("ops_state") or "pending", d["title"],
+                        auth_s = int(d.get("authorized_seq") or 0)
+                        auth_part = (" · authorized_seq=%d" % auth_s) if (ost == "authorized" and auth_s > 0) else ""
+                        print("- ops gate #%d [%s · ops_state=%s%s] %s%s" % (
+                            d["id"], d["status"], ost, auth_part, d["title"],
                             (": " + clip(reply_txt, 300)) if reply_txt else ""))
                 else:
                     print("- decision #%d [%s] %s%s" % (
@@ -6885,11 +7057,15 @@ def cmd_decide(args):
     try:
         dec = hive_decision_reply(conn, args.decision_id, args.status, reply=args.reply or "",
                                   expected_proposal_rev=getattr(args, "proposal_rev", None),
-                                  ops_action=getattr(args, "ops_action", "") or "")
+                                  ops_action=getattr(args, "ops_action", "") or "",
+                                  expected_revision=getattr(args, "revision", None))
     except ValueError as ex:
         sys.exit("gj: %s" % ex)
     if (dec.get("kind") or "design") == "ops":
-        print("gj: ops gate #%d -> %s (ops_state=%s)" % (dec["id"], dec["status"], dec.get("ops_state") or ""))
+        auth_s = int(dec.get("authorized_seq") or 0)
+        extra = (" authorized_seq=%d" % auth_s) if (dec.get("ops_state") == "authorized" and auth_s > 0) else ""
+        print("gj: ops gate #%d -> %s (ops_state=%s rev=%d%s)" % (
+            dec["id"], dec["status"], dec.get("ops_state") or "", int(dec.get("revision") or 1), extra))
     else:
         print("gj: decision #%d -> %s" % (dec["id"], dec["status"]))
 
@@ -7382,7 +7558,7 @@ MCP_TOOLS = [
                 "commands_md": {"type": "string", "description": "Updated runbook/commands Markdown (ops gates only; disallowed once authorized)."},
                 "verify_md": {"type": "string", "description": "Updated post-op verification check (ops gates only; disallowed once authorized)."},
                 "ops_timing": {"type": "string", "enum": list(HIVE_OPS_TIMINGS), "description": "Updated timing (ops gates only)."},
-                "gate_scope": {"type": "string", "enum": list(HIVE_OPS_SCOPES), "description": "Updated blocking scope (ops gates only)."},
+                "gate_scope": {"type": "string", "enum": list(HIVE_OPS_SCOPES), "description": "Updated blocking scope (ops gates only; may tighten scope, never reduce it)."},
                 "pr_number": {"type": "integer", "description": "Updated linked PR number (ops gates only)."},
             },
             "required": ["decision_id"],
@@ -7465,9 +7641,10 @@ MCP_TOOLS = [
             "properties": {
                 "decision_id": {"type": "integer", "description": "Manual Ops Gate ID to complete."},
                 "evidence": {"type": "string", "description": "Concrete live verification output / spot-check proof that the op succeeded."},
+                "expected_authorization_seq": {"type": "integer", "description": "Current authorized_seq from the Overmind authorization event (prevents stale completion after revoke/re-authorize)."},
                 "author": {"type": "string", "description": "Agent label recording completion (default 'overlord')."},
             },
-            "required": ["decision_id", "evidence"],
+            "required": ["decision_id", "evidence", "expected_authorization_seq"],
             "additionalProperties": False,
         },
         "annotations": {
@@ -7614,8 +7791,11 @@ def _mcp_hive_call(name, args):
         elif name == "ops_gate_complete":
             if args.get("decision_id") is None:
                 raise ValueError("decision_id is required")
+            if args.get("expected_authorization_seq") is None:
+                raise ValueError("expected_authorization_seq is required")
             res = hive_ops_gate_complete(
                 conn, args["decision_id"], args.get("evidence", ""),
+                expected_authorization_seq=args["expected_authorization_seq"],
                 author=args.get("author", "overlord"),
             )
         elif name == "report_post":
@@ -8411,6 +8591,16 @@ async function submitDecision(id, status, btn) {
   } else if (existingBefore && existingBefore.proposal_rev != null) {
     expectedProposalRev = Number(existingBefore.proposal_rev);
   }
+  const activeBefore = HiveUI.evolution && HiveUI.evolution.activeDecision ? HiveUI.evolution.activeDecision(id) : null;
+  const isOpsBefore = Boolean(opsAction || (existingBefore && existingBefore.kind === 'ops') || (activeBefore && activeBefore.kind === 'ops'));
+  let expectedRevision = null;
+  if (btn && btn.dataset && btn.dataset.decRev && /^[0-9]+$/.test(btn.dataset.decRev)) {
+    expectedRevision = +btn.dataset.decRev;
+  } else if (activeBefore && activeBefore.revision != null) {
+    expectedRevision = Number(activeBefore.revision);
+  } else if (existingBefore && existingBefore.revision != null) {
+    expectedRevision = Number(existingBefore.revision);
+  }
   pendingDecisions.add(key);
   document.querySelectorAll(`[data-dec-act][data-id="${id}"]`).forEach(b => { b.disabled = true; });
   if (btn) btn.disabled = true;
@@ -8421,6 +8611,7 @@ async function submitDecision(id, status, btn) {
     const payload = {id, status, reply};
     if (opsAction) payload.ops_action = opsAction;
     if (expectedProposalRev != null) payload.expected_proposal_rev = expectedProposalRev;
+    if (isOpsBefore && expectedRevision != null) payload.expected_revision = expectedRevision;
     const saved = await post('/api/decision', payload);
     savedRow = saved;
     const isOps = Boolean((saved && saved.kind === 'ops') || (existingBefore && existingBefore.kind === 'ops') || opsAction);
@@ -8451,6 +8642,7 @@ async function submitDecision(id, status, btn) {
     }
     if (!stale) {
       hiveAppliedSeq = ++refreshSeq;
+      if (isOps) boardAppliedSeq = hiveAppliedSeq;
       if (hiveData && Array.isArray(hiveData[openKey])) {
         const nextStatus = (saved && saved.status) || status;
         const applyList = list => {
@@ -8470,6 +8662,8 @@ async function submitDecision(id, status, btn) {
               if (saved && Array.isArray(saved.comments)) next.comments = saved.comments;
               if (saved && saved.decided_at) next.decided_at = saved.decided_at;
               if (saved && saved.revision != null) next.revision = saved.revision;
+              if (saved && saved.proposal_rev != null) next.proposal_rev = saved.proposal_rev;
+              if (saved && saved.authorized_seq != null) next.authorized_seq = saved.authorized_seq;
               return next;
             });
           }
@@ -8768,6 +8962,9 @@ class Handler(BaseHTTPRequestHandler):
                 exp = body.get("expected_proposal_rev")
                 if exp is not None:
                     exp = _require_pos_int(exp, "expected_proposal_rev")
+                exp_rev = body.get("expected_revision")
+                if exp_rev is not None:
+                    exp_rev = _require_pos_int(exp_rev, "expected_revision")
                 status_val = body.get("status", "")
                 reply_val = body.get("reply", "")
                 ops_action_val = body.get("ops_action", "")
@@ -8777,6 +8974,7 @@ class Handler(BaseHTTPRequestHandler):
                     row = hive_decision_reply(
                         conn, did, status_val, reply=reply_val,
                         expected_proposal_rev=exp, ops_action=ops_action_val,
+                        expected_revision=exp_rev,
                     )
                 except DecisionConflictError as ex:
                     return self.send(409, json.dumps({
@@ -9431,6 +9629,7 @@ def main(argv=None):
     p.add_argument("status", choices=HIVE_DECISION_STATUSES)
     p.add_argument("--reply", default="")
     p.add_argument("--proposal-rev", type=int, default=None, help="expected proposal_rev (required when decision has been revised)")
+    p.add_argument("--revision", type=int, default=None, help="expected decision revision (required when ops gate has revision > 1)")
     p.add_argument("--ops-action", choices=HIVE_OPS_ACTIONS, default="", help="ops gate action: authorize|complete|skip|discuss")
     p.set_defaults(fn=cmd_decide)
 

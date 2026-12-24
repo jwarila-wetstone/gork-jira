@@ -187,10 +187,48 @@
     return d.status === 'open' || d.status === 'discussing';
   }
 
-  function copyableCommands(md) {
-    const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
-    const out = lines.filter(l => !/^\s*(?:`{3,}|~{3,})/.test(l));
-    return out.join('\n').trim() || String(md || '').trim();
+  function parseCommandSegments(md) {
+    const raw = String(md || '').replace(/\r\n?/g, '\n');
+    const lines = raw.split('\n');
+    const segs = [];
+    let prose = [];
+    let fence = null;
+    let sawFence = false;
+    const flushProse = () => {
+      const text = prose.join('\n').trim();
+      prose = [];
+      if (text) segs.push({ kind: 'prose', text });
+    };
+    for (const line of lines) {
+      if (fence) {
+        const closeM = line.match(/^\s*(`{3,}|~{3,})\s*$/);
+        if (closeM && closeM[1][0] === fence.ch && closeM[1].length >= fence.len) {
+          const code = fence.lines.join('\n').trim();
+          if (code) segs.push({ kind: 'code', lang: fence.lang, code });
+          fence = null;
+        } else {
+          fence.lines.push(line);
+        }
+        continue;
+      }
+      const openM = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$/);
+      if (openM) {
+        sawFence = true;
+        flushProse();
+        fence = { ch: openM[1][0], len: openM[1].length, lang: openM[2] || '', lines: [] };
+      } else {
+        prose.push(line);
+      }
+    }
+    if (fence) {
+      const code = fence.lines.join('\n').trim();
+      if (code) segs.push({ kind: 'code', lang: fence.lang, code });
+    }
+    flushProse();
+    if (!sawFence && raw.trim()) {
+      return [{ kind: 'code', lang: '', code: raw.trim() }];
+    }
+    return segs;
   }
 
   function close() {
@@ -254,7 +292,9 @@
     if (!active || active.id !== String(id) || !active.dec) return null;
     return {
       id: active.id,
+      kind: active.dec.kind || 'design',
       status: active.dec.status,
+      ops_state: active.dec.ops_state || '',
       revision: active.dec.revision != null ? Number(active.dec.revision) : null,
       decided_at: active.dec.decided_at != null ? Number(active.dec.decided_at) : null,
     };
@@ -427,11 +467,32 @@
     </section>`;
   }
 
+  function opsCommandsHtml(commandsMd, esc) {
+    const segs = parseCommandSegments(commandsMd);
+    const codeCount = segs.filter(s => s.kind === 'code').length;
+    let blockIdx = 0;
+    return segs.map(seg => {
+      if (seg.kind === 'prose') {
+        return `<div class="md z-ops-cmd-prose">${renderMd(seg.text)}</div>`;
+      }
+      blockIdx++;
+      const lbl = codeCount > 1
+        ? `Block ${blockIdx}${seg.lang ? ' · ' + seg.lang : ''}`
+        : (seg.lang || 'commands');
+      return `<div class="z-ops-code-block">
+        <div class="z-ops-code-head">
+          <span class="z-ops-code-lbl">${esc(lbl)}</span>
+          <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(seg.code)}">${icon('glyph', 'copy', { size: 13, title: '' })} Copy${codeCount > 1 ? ' #' + blockIdx : ''}</button>
+        </div>
+        <pre><code>${esc(seg.code)}</code></pre>
+      </div>`;
+    }).join('');
+  }
+
   function opsMainColumnHtml(d, host) {
     const { esc } = host;
     const tldr = d.summary || firstSentence(d.context_md, 240);
     const showFullContext = Boolean(d.context_md && (!tldr || d.context_md.trim() !== tldr.trim()));
-    const cmdRaw = copyableCommands(d.commands_md);
     const isAuth = d.ops_state === 'authorized';
     return `<div class="z-evo-main">
       ${tldr ? `<section class="z-evo-tldr z-ops-tldr">
@@ -442,11 +503,8 @@
         <b>Authorized for Overlord execution.</b> This gate stays blocking until the Overlord finishes executing, verifies live state, and calls <code>ops_gate_complete</code> (or you click <b>I ran it (Done)</b> below).
       </section>` : ''}
       ${d.commands_md ? `<section class="z-evo-sec z-ops-commands">
-        <div class="z-evo-sec-head">
-          <h4>Runbook &amp; Commands</h4>
-          <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(cmdRaw)}">${icon('glyph', 'copy', { size: 13, title: '' })} Copy commands</button>
-        </div>
-        <div class="md">${renderMd(d.commands_md)}</div>
+        <h4>Runbook &amp; Commands</h4>
+        ${opsCommandsHtml(d.commands_md, esc)}
       </section>` : ''}
       ${d.verify_md ? `<section class="z-evo-sec z-evo-rec">
         <h4>Post-Op Verification Check</h4>
@@ -639,15 +697,16 @@
     const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id) ? ' disabled' : '';
     const draft = drafts[String(d.id)] ?? '';
     const propRev = Number(d.proposal_rev || 1);
+    const decRev = Number(d.revision || 1);
     if (isOps) {
       const isAuth = d.ops_state === 'authorized';
       return `<div class="z-evo-foot z-ops-foot">
         <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to ops gate #${esc(d.id)}" placeholder="${isAuth ? 'Optional note if completing manually or revoking authorization… (⌘/Ctrl+Enter to Discuss)' : 'Verification output, conditions, or follow-up question… (⌘/Ctrl+Enter to Discuss)'}">\n${esc(draft)}</textarea>
         <div class="dacts">
-          ${!isAuth ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>` : ''}
-          <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
-          <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_neural.png')} ${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
-          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_explode.png')} Defer / Skip</button>
+          ${!isAuth ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>` : ''}
+          <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+          <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_neural.png')} ${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
+          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_explode.png')} Defer / Skip</button>
         </div>
       </div>`;
     }
