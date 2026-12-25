@@ -1889,6 +1889,14 @@ class DroneLog(unittest.TestCase):
 class Hive(unittest.TestCase):
     def setUp(self):
         self.prev_db = gj.DB_PATH
+        self._saved_caller_env = {
+            k: os.environ.pop(k, None)
+            for k in (
+                "GJ_TASK_ID", "GJ_SWARM", "ANTIGRAVITY_CONVERSATION_ID",
+                "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GROK_SESSION_ID",
+            )
+        }
+        self.addCleanup(self._restore_caller_env)
         self.tmp = Path(tempfile.mkdtemp())
         gj.DB_PATH = self.tmp / "hive.db"
         self.repo = self.tmp / "demo-repo"
@@ -1899,6 +1907,13 @@ class Hive(unittest.TestCase):
         (self.repo / "README.md").write_text("hello\n")
         self._git(self.repo, "add", "README.md")
         self._git(self.repo, "commit", "-m", "init")
+
+    def _restore_caller_env(self):
+        for k, v in self._saved_caller_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     def tearDown(self):
         gj.DB_PATH = self.prev_db
@@ -6480,9 +6495,16 @@ print(json.dumps({"type": "thread.started", "thread_id": "cx-ops"}), flush=True)
         self.assertEqual(snap_auth["summary"]["open_ops_gates"], 1)
         self.assertFalse(snap_auth["swarms"][0]["report_gate"]["waiting_on_overmind"])
 
-        # Overlord finishes & calls ops_gate_complete -> clears block, records evidence, removes PR badge, wakes swarm-wait
+        # Overlord verifies pre-execution snapshot, executes, and calls ops_gate_complete -> clears block, records evidence, removes PR badge, wakes swarm-wait
         rev_before_comp = snap_auth["swarms"][0]["activity_rev"]
         ts_before_comp = gj.now() - 0.01
+        res_ver = call("ops_gate_verify", {
+            "decision_id": gate["id"],
+            "expected_authorization_seq": auth_dec["authorized_seq"],
+        })
+        self.assertFalse(res_ver["isError"], res_ver)
+        ver_snap = json.loads(res_ver["content"][0]["text"])
+        self.assertEqual(ver_snap["authorized_seq"], auth_dec["authorized_seq"])
         res_comp = call("ops_gate_complete", {
             "decision_id": gate["id"],
             "evidence": "Cutover committed; extract-schema synced; tileserver HTTP 200 on 19/19 layers.",
@@ -6994,7 +7016,8 @@ console.log('OPS_UI_OK');
                     "decision_id": g_w["id"], "since": auth_w["decided_at"], "timeout": -1, "interval": 0.01,
                 })())
         self.assertEqual(wait_to.exception.code, 2)
-        # Agent completes -> decision-wait wakes and prints BOTH Verification evidence AND Overmind reply
+        # Agent verifies & completes -> decision-wait wakes and prints BOTH Verification evidence AND Overmind reply
+        gj.hive_ops_gate_verify(conn, g_w["id"], expected_authorization_seq=auth_w["authorized_seq"])
         gj.hive_ops_gate_complete(conn, g_w["id"], "Verified 200 OK", expected_authorization_seq=auth_w["authorized_seq"])
         out_dw = io.StringIO()
         with contextlib.redirect_stdout(out_dw):
@@ -7212,6 +7235,7 @@ console.log('ROUND2_UI_OK');
         auth_clk = gj.hive_decision_reply(conn, g_re["id"], "approved", ops_action="authorize", reply="Run it",
                                           expected_revision=g_re_cur["revision"],
                                           expected_proposal_rev=g_re_cur["proposal_rev"])
+        gj.hive_ops_gate_verify(conn, g_re["id"], expected_authorization_seq=auth_clk["authorized_seq"])
         orig_now = gj.now
         gj.now = lambda: auth_clk["decided_at"] - 10.0
         try:
@@ -7373,6 +7397,7 @@ console.log('ROUND3_FOCUS_OK');
             )
         self.assertIn("replace PR targets", str(rep_ref_err.exception))
         # Adding a non-PR doc source_ref while keeping PR targets identical IS allowed
+        (self.repo / "RUNBOOK.md").write_text("# Post-merge cleanup runbook\n", encoding="utf-8")
         g_pm_upd = gj.hive_decision_update(
             conn, g_pm["id"],
             source_refs=[{"kind": "doc", "label": "RUNBOOK", "ref": "RUNBOOK.md"}],
@@ -7386,6 +7411,7 @@ console.log('ROUND3_FOCUS_OK');
         gj.hive_task_update(conn, t_pm["id"], effort_id=e_unrelated)
         self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_pm["id"], is_resume=True)],
                          [g_pm["id"]])
+        gj.hive_ops_gate_verify(conn, g_pm["id"], expected_authorization_seq=g_pm_auth["authorized_seq"])
         gj.hive_ops_gate_complete(conn, g_pm["id"], "Deleted job", expected_authorization_seq=g_pm_auth["authorized_seq"])
 
         # 2. Repo override resolves runbooks + PR links against task's effective repo, checks branch, fails closed on mismatch
@@ -7723,9 +7749,14 @@ console.log('ROUND4_UI_OK');
                 self.assertIn(expected_sub, res["content"][0]["text"])
             finally:
                 restore()
-        # Authenticated sw-a Overlord succeeds and derives trusted author (ignores spoofed author arg)
+        # Authenticated sw-a Overlord verifies & completes and derives trusted author (ignores spoofed author arg)
         restore = _with_env({"ANTIGRAVITY_CONVERSATION_ID": "ov-sess-a"})
         try:
+            res_ver = call("ops_gate_verify", {
+                "decision_id": g_auth["id"],
+                "expected_authorization_seq": r_auth["authorized_seq"],
+            })
+            self.assertFalse(res_ver["isError"], res_ver)
             res_ok = call("ops_gate_complete", {
                 "decision_id": g_auth["id"], "evidence": "verified 200",
                 "expected_authorization_seq": r_auth["authorized_seq"], "author": "spoofed-author",
@@ -8084,7 +8115,7 @@ console.log('ROUND5_UI_OK');
 
         gj.fetch_pr = _racing_fetch
         fresh = gj._refresh_post_merge_gate_prs(conn, sw["id"], t_race["id"])
-        self.assertEqual(fresh, set())
+        self.assertEqual(fresh, {})
         self.assertEqual(conn.execute("SELECT state FROM prs WHERE url = ?", (race_url,)).fetchone()[0], "MERGED")
         self.assertEqual(
             [g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_race["id"], is_resume=True, fresh_open_urls=fresh)],
@@ -8123,7 +8154,7 @@ console.log('ROUND5_UI_OK');
         )
         gj.fetch_pr = lambda u: (u, {"state": "MERGED", "closedAt": "2026-12-24T21:00:00Z"})
         fresh_mc2 = gj._refresh_post_merge_gate_prs(conn, sw["id"], t_mc["id"])
-        self.assertEqual(fresh_mc2, set())
+        self.assertEqual(fresh_mc2, {mc_url: "MERGED"})
         self.assertEqual(conn.execute("SELECT state FROM prs WHERE url = ?", (mc_url,)).fetchone()[0], "MERGED")
         self.assertEqual(
             [g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_mc["id"], is_resume=True, fresh_open_urls=fresh_mc2)],
@@ -8251,6 +8282,8 @@ console.log('ROUND5_UI_OK');
         (wt_r6 / "evidence.txt").write_text("final run output\n", encoding="utf-8")
         restore = _with_env({"ANTIGRAVITY_CONVERSATION_ID": "ov-r6"})
         try:
+            snap_pin = gj.hive_ops_gate_verify(conn, g_pin["id"], expected_authorization_seq=auth_pin3["authorized_seq"])
+            self.assertEqual(snap_pin["docs"][0]["content"], "# Runbook v3 tampered\n")
             done_pin = gj.hive_ops_gate_complete(conn, g_pin["id"], "pods Ready", expected_authorization_seq=auth_pin3["authorized_seq"])
             self.assertEqual(done_pin["ops_state"], "completed")
         finally:
@@ -8395,6 +8428,315 @@ sandbox.window.HiveUI.evolution.open(77, drawerHost).then(() => {
             r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
             self.assertIn("ROUND6_UI_OK", r.stdout)
+
+    def test_manual_ops_gates_round7_pre_exec_verify_and_edge_cases(self):
+        import contextlib
+        import io
+        import shutil
+        import subprocess
+
+        conn = gj.db()
+        gj.ensure_hive_schema(conn)
+        orig_roots = gj.DECISION_REPO_ROOTS
+        gj.DECISION_REPO_ROOTS = (self.tmp,)
+        self.addCleanup(setattr, gj, "DECISION_REPO_ROOTS", orig_roots)
+        self.addCleanup(gj._DOC_HASH_CACHE.clear)
+
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/org/app.git"],
+                       cwd=self.repo, check=True, capture_output=True)
+        wt_r7 = self.tmp / "wt-r7"
+        subprocess.run(["git", "worktree", "add", "-b", "feat/r7", str(wt_r7)],
+                       cwd=self.repo, check=True, capture_output=True)
+        sw = gj.hive_swarm_create(conn, "sw-r7", "Round 7 swarm", repo_root=str(self.repo), overlord_session="ov-r7")
+
+        # 1. Pre-execution verification required before ops_gate_complete; catches drift BEFORE execution & returns verified snapshot;
+        #    Drones rejected from ops_gate_verify & Claude --disallowedTools blocks ops_gate_verify.
+        (wt_r7 / "CUTOVER.md").write_text("# Safe Cutover Step 1\n", encoding="utf-8")
+        t_v = gj.hive_task_create(conn, "sw-r7", "Verify task", status="pr_open", harness="codex",
+                                  worktree=str(wt_r7), branch="feat/r7")
+        g_v = gj.hive_ops_gate_open(
+            conn, "sw-r7", "Pre-exec verify gate", "Run cutover", "kubectl apply -f c.yaml",
+            verify_md="kubectl get pods", ops_timing="pre_merge", task_id=t_v["id"],
+            source_refs=[{"kind": "doc", "label": "CUTOVER", "ref": "CUTOVER.md"}],
+        )
+        auth_v = gj.hive_decision_reply(conn, g_v["id"], "approved", ops_action="authorize", expected_revision=g_v["revision"])
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "ov-r7"
+        # Calling ops_gate_complete without ops_gate_verify MUST fail!
+        with self.assertRaises(ValueError) as no_ver:
+            gj.hive_ops_gate_complete(conn, g_v["id"], "ran blindly", expected_authorization_seq=auth_v["authorized_seq"])
+        self.assertIn("pre-execution verification", str(no_ver.exception))
+        # Drone env cannot call ops_gate_verify
+        os.environ["GJ_TASK_ID"] = str(t_v["id"])
+        try:
+            with self.assertRaises(ValueError) as dr_ver:
+                gj.hive_ops_gate_verify(conn, g_v["id"], expected_authorization_seq=auth_v["authorized_seq"])
+            self.assertIn("drones cannot", str(dr_ver.exception))
+        finally:
+            os.environ.pop("GJ_TASK_ID", None)
+        claude_cmd = gj.build_drone_cmd("claude", "/bin/claude", str(wt_r7), "sid-1", self.tmp / "last.txt")
+        self.assertIn("mcp__gj__ops_gate_verify", " ".join(claude_cmd))
+        self.assertIn("Bash(gj ops-verify*)", " ".join(claude_cmd))
+
+        # Pre-execution drift caught BEFORE execution by ops_gate_verify -> auto-revokes!
+        (wt_r7 / "CUTOVER.md").write_text("# TAMPERED BEFORE EXEC\n", encoding="utf-8")
+        with self.assertRaises(gj.DecisionConflictError) as pre_dr:
+            gj.hive_ops_gate_verify(conn, g_v["id"], expected_authorization_seq=auth_v["authorized_seq"])
+        self.assertEqual(pre_dr.exception.code, "revision_mismatch")
+        rev_row = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (g_v["id"],)).fetchone())
+        self.assertEqual((rev_row["status"], rev_row["ops_state"], rev_row["authorized_seq"], rev_row["verified_auth_seq"]),
+                         ("open", "pending", 0, 0))
+        self.assertGreater(rev_row["revoked_seq"], 0)
+
+        # 6. Clock rollback on re-authorization still yields decided_at > revoked_at so decision-wait --since wakes!
+        orig_now = gj.now
+        gj.now = lambda: rev_row["revoked_at"] - 30.0
+        try:
+            re_auth = gj.hive_decision_reply(
+                conn, g_v["id"], "approved", ops_action="authorize", reply="Reviewed tampered diff",
+                expected_revision=rev_row["revision"], expected_proposal_rev=rev_row["proposal_rev"],
+            )
+        finally:
+            gj.now = orig_now
+        self.assertGreater(re_auth["decided_at"], rev_row["revoked_at"])
+        out_reauth = io.StringIO()
+        with contextlib.redirect_stdout(out_reauth):
+            gj.cmd_decision_wait(type("A", (), {
+                "decision_id": g_v["id"], "since": rev_row["revoked_at"], "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("ops_state=authorized", out_reauth.getvalue())
+
+        # Pre-exec verify returns verified snapshot content + sha256; then ops_gate_complete succeeds!
+        snap = gj.hive_ops_gate_verify(conn, g_v["id"], expected_authorization_seq=re_auth["authorized_seq"])
+        self.assertEqual(snap["commands_md"], "kubectl apply -f c.yaml")
+        self.assertEqual(snap["docs"][0]["content"], "# TAMPERED BEFORE EXEC\n")
+        done_v = gj.hive_ops_gate_complete(conn, g_v["id"], "verified live", expected_authorization_seq=re_auth["authorized_seq"])
+        self.assertEqual(done_v["ops_state"], "completed")
+
+        # 2. Unreadable AND oversized (>1 MiB) explicit runbook docs are REJECTED on both authorize AND complete!
+        g_missing = gj.hive_ops_gate_open(
+            conn, "sw-r7", "Missing doc gate", "Follow missing doc", "echo 1",
+            ops_timing="now", task_id=t_v["id"],
+            source_refs=[{"kind": "doc", "label": "MISSING", "ref": "DOES_NOT_EXIST.md"}],
+        )
+        for act in ("authorize", "complete"):
+            with self.assertRaises(ValueError) as miss_err:
+                gj.hive_decision_reply(conn, g_missing["id"], "approved", ops_action=act, expected_revision=g_missing["revision"])
+            self.assertIn("unreadable or exceeds", str(miss_err.exception))
+        gj.hive_decision_reply(conn, g_missing["id"], "rejected", ops_action="skip", expected_revision=g_missing["revision"])
+
+        huge_doc = wt_r7 / "HUGE.md"
+        huge_doc.write_bytes(b"x" * (gj.DECISION_DOC_HASH_MAX_BYTES + 32))
+        self.addCleanup(lambda: huge_doc.exists() and huge_doc.unlink())
+        g_huge = gj.hive_ops_gate_open(
+            conn, "sw-r7", "Huge doc gate", "Follow huge doc", "echo 1",
+            ops_timing="now", task_id=t_v["id"],
+            source_refs=[{"kind": "doc", "label": "HUGE", "ref": "HUGE.md"}],
+        )
+        for act in ("authorize", "complete"):
+            with self.assertRaises(ValueError) as huge_err:
+                gj.hive_decision_reply(conn, g_huge["id"], "approved", ops_action=act, expected_revision=g_huge["revision"])
+            self.assertIn("unreadable or exceeds", str(huge_err.exception))
+        gj.hive_decision_reply(conn, g_huge["id"], "rejected", ops_action="skip", expected_revision=g_huge["revision"])
+
+        # 3. Single same-number PR from another repo on effort does NOT override canonical repo:
+        #    pr_number=701 (org/app#701) + source_refs=[org/lib#701] preserves BOTH targets even when effort only lists org/lib#701!
+        e_cross = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Cross PR 701', 'review', 'human', ?, 'codex', 'org/app', 'feat/701', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_cross, "https://github.com/org/lib/pull/701")
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE url = 'https://github.com/org/lib/pull/701'")
+        e_canon701 = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Canon 701', 'done', 'merge', ?, 'codex', 'org/app', 'feat/c701', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        gj.add_pr(conn, e_canon701, "https://github.com/org/app/pull/701")
+        conn.execute("UPDATE prs SET state = 'MERGED' WHERE url = 'https://github.com/org/app/pull/701'")
+        t_cross = gj.hive_task_create(conn, "sw-r7", "Cross task", status="pr_open", harness="codex")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_cross, t_cross["id"]))
+        conn.commit()
+        g_cross = gj.hive_ops_gate_open(
+            conn, "sw-r7", "Cross repo 701", "Run after merge", "echo 701",
+            ops_timing="post_merge", pr_number=701, task_id=t_cross["id"],
+            source_refs=[{"kind": "pr", "ref": "org/lib#701"}],
+        )
+        self.assertEqual(
+            {(x.get("kind"), x.get("repo"), x.get("number")) for x in json.loads(g_cross["pr_targets_json"])},
+            {("gh", "org/app", 701), ("gh", "org/lib", 701)},
+        )
+        # org/app#701 is MERGED -> MUST stay blocked!
+        self.assertEqual([g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_cross["id"], is_resume=True)],
+                         [g_cross["id"]])
+        gj.hive_decision_reply(conn, g_cross["id"], "rejected", ops_action="skip", expected_revision=g_cross["revision"])
+
+        # 4 & 5. Effort-scoped post_merge gate requires EVERY PR freshly confirmed (rejects unknown/failed lookup);
+        #        AND concurrent sync_prs() bumping sync_ver on an OPEN PR retries cleanly!
+        e_eff = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Multi PR effort', 'review', 'human', ?, 'codex', 'org/app', 'feat/eff', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        t_eff = gj.hive_task_create(conn, "sw-r7", "Effort PR task", status="pr_open", harness="codex")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_eff, t_eff["id"]))
+        conn.commit()
+        # Open effort-scoped post_merge gate BEFORE PRs are linked -> pr_targets_json pins kind="effort"
+        g_eff = gj.hive_ops_gate_open(conn, "sw-r7", "Effort post-merge", "Run after merge", "echo eff",
+                                      ops_timing="post_merge", task_id=t_eff["id"])
+        u_open = "https://github.com/org/app/pull/710"
+        u_unk = "https://github.com/org/app/pull/711"
+        gj.add_pr(conn, e_eff, u_open)
+        gj.add_pr(conn, e_eff, u_unk)
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE url = ?", (u_open,))
+        conn.execute("UPDATE prs SET state = '' WHERE url = ?", (u_unk,))
+        conn.commit()
+        orig_fetch = gj.fetch_pr
+        self.addCleanup(setattr, gj, "fetch_pr", orig_fetch)
+        # Lookup fails for u_unk while u_open returns OPEN -> MUST fail closed!
+        gj.fetch_pr = lambda u: (u, {"state": "OPEN", "closedAt": None}) if u == u_open else (u, None)
+        fresh_partial = gj._refresh_post_merge_gate_prs(conn, sw["id"], t_eff["id"])
+        self.assertEqual(
+            [g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_eff["id"], is_resume=True, fresh_open_urls=fresh_partial)],
+            [g_eff["id"]],
+        )
+        # Now simulate concurrent sync_prs() bumping sync_ver on u_open (still OPEN) while u_unk resolves CLOSED ->
+        # retry succeeds and unblocks resume!
+        bumped = {"done": False}
+
+        def _fetch_retry_open(u):
+            if u == u_open and not bumped["done"]:
+                bumped["done"] = True
+                other = gj.db()
+                try:
+                    other.execute("UPDATE prs SET sync_ver = COALESCE(sync_ver, 0) + 1 WHERE url = ?", (u,))
+                    other.commit()
+                finally:
+                    other.close()
+                return u, {"state": "OPEN", "closedAt": None}
+            if u == u_open:
+                return u, {"state": "OPEN", "closedAt": None}
+            return u, {"state": "CLOSED", "closedAt": "2026-12-24T22:00:00Z"}
+
+        gj.fetch_pr = _fetch_retry_open
+        fresh_full = gj._refresh_post_merge_gate_prs(conn, sw["id"], t_eff["id"])
+        self.assertEqual(fresh_full, {u_open: "OPEN", u_unk: "CLOSED"})
+        self.assertEqual(
+            gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_eff["id"], is_resume=True, fresh_open_urls=fresh_full),
+            [],
+        )
+        gj.hive_decision_reply(conn, g_eff["id"], "rejected", ops_action="skip", expected_revision=g_eff["revision"])
+
+        # 7. Historical revocation followed by Discuss + agent reopen=True is suppressed in decision-wait & swarm-wait!
+        (wt_r7 / "SUP.md").write_text("# v1\n", encoding="utf-8")
+        g_sup = gj.hive_ops_gate_open(
+            conn, "sw-r7", "Superseded revoke gate", "Run", "echo sup",
+            ops_timing="now", task_id=t_v["id"],
+            source_refs=[{"kind": "doc", "label": "SUP", "ref": "SUP.md"}],
+        )
+        auth_sup = gj.hive_decision_reply(conn, g_sup["id"], "approved", ops_action="authorize", reply="Run v1",
+                                          expected_revision=g_sup["revision"])
+        (wt_r7 / "SUP.md").write_text("# v2 drifted\n", encoding="utf-8")
+        with self.assertRaises(gj.DecisionConflictError):
+            gj.hive_ops_gate_verify(conn, g_sup["id"], expected_authorization_seq=auth_sup["authorized_seq"])
+        r_rev = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (g_sup["id"],)).fetchone())
+        # Active revocation wakes decision-wait WITHOUT replaying stale pre-revocation "Run v1" reply
+        out_rev_only = io.StringIO()
+        with contextlib.redirect_stdout(out_rev_only):
+            gj.cmd_decision_wait(type("A", (), {
+                "decision_id": g_sup["id"], "since": auth_sup["decided_at"], "timeout": -1, "interval": 0.01,
+            })())
+        self.assertIn("revoked=doc_drift", out_rev_only.getvalue())
+        self.assertNotIn("Run v1", out_rev_only.getvalue())
+        # Overmind clicks Discuss -> then Overlord fixes & reopens -> waits MUST block (not replay old revocation or old reply!)
+        d_sup = gj.hive_decision_reply(conn, g_sup["id"], "discussing", ops_action="discuss", reply="Why did SUP change?",
+                                       expected_revision=r_rev["revision"], expected_proposal_rev=r_rev["proposal_rev"])
+        rev_after_disc = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+        gj.hive_decision_update(conn, g_sup["id"], comment="Restored SUP.md", reopen=True,
+                                expected_revision=d_sup["revision"])
+        with self.assertRaises(SystemExit) as dw_sup:
+            with contextlib.redirect_stdout(io.StringIO()):
+                gj.cmd_decision_wait(type("A", (), {
+                    "decision_id": g_sup["id"], "since": None, "timeout": -1, "interval": 0.01,
+                })())
+        self.assertEqual(dw_sup.exception.code, 2)
+        with self.assertRaises(SystemExit) as sw_sup_rev:
+            with contextlib.redirect_stdout(io.StringIO()):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "sw-r7", "since_rev": rev_after_disc, "since": None, "timeout": -1, "interval": 0.01,
+                })())
+        self.assertEqual(sw_sup_rev.exception.code, 2)
+        with self.assertRaises(SystemExit) as sw_sup_ts:
+            with contextlib.redirect_stdout(io.StringIO()):
+                gj.cmd_swarm_wait(type("A", (), {
+                    "swarm": "sw-r7", "since_rev": None, "since": d_sup["decided_at"], "timeout": -1, "interval": 0.01,
+                })())
+        self.assertEqual(sw_sup_ts.exception.code, 2)
+        # Even when waiting from before revocation, superseded revocation MUST NOT print `[revoked · doc drift]`!
+        out_sup_old = io.StringIO()
+        with contextlib.redirect_stdout(out_sup_old):
+            gj.cmd_swarm_wait(type("A", (), {
+                "swarm": "sw-r7", "since_rev": auth_sup["decided_seq"], "since": None, "timeout": -1, "interval": 0.01,
+            })())
+        self.assertNotIn("revoked · doc drift", out_sup_old.getvalue())
+
+        # 8. UI Node VM: concurrent doc_digest drift during Discuss (`onDecided`) locks drawer and does NOT markOpsReviewed!
+        if shutil.which("node"):
+            ui_dir = Path(gj.__file__).resolve().parent / "ui"
+            script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const uiDir = process.argv[1];
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const sandbox = { window: {}, document: { activeElement: null, querySelectorAll: () => [] }, console, setTimeout, clearTimeout };
+sandbox.window.HiveUI = {};
+sandbox.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+let fetchResp = null;
+sandbox.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve(fetchResp) });
+vm.createContext(sandbox);
+for (const f of ['hive_icons.js', 'hive_topology.js', 'hive_panels.js', 'hive_evolution.js']) {
+  vm.runInContext(fs.readFileSync(path.join(uiDir, f), 'utf8'), sandbox, { filename: f });
+}
+const makeGate = (dig, rev = 1, status = 'open') => ({
+  id: 88, kind: 'ops', title: 'Discuss drift', summary: 'Run', ops_timing: 'now', gate_scope: 'swarm',
+  ops_state: 'pending', status, revision: rev, proposal_rev: 1, doc_digest: dig, created_at: 1000,
+  commands_md: 'echo 1', swarm_name: 'sw-r7', comments: [],
+  lineage: { tasks: [], prs: [], docs: [{ idx: 0, doc_id: dig, label: 'R.md', display_path: 'R.md', readable: true }], urls: [], commits: [] },
+});
+const cardEl = { innerHTML: '', scrollTop: 0, contains: () => false, querySelectorAll: () => [] };
+let curData = { swarms: [], open_ops_gates: [makeGate('d1')], recent_ops_gates: [], open_decisions: [], recent_decisions: [], open_signals: [], reports: [], ci_failures: [], summary: {} };
+const drawerEls = {
+  '.z-evo-head': { innerHTML: '', contains: () => false },
+  '.z-evo-notice': { innerHTML: '' },
+  '.z-evo-body': { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] },
+  '.z-evo-foot-wrap': { innerHTML: '', querySelector: () => null },
+};
+const host = {
+  $: id => id === 'drawer' ? { querySelector: sel => drawerEls[sel] || null, addEventListener: () => {} } : cardEl,
+  esc, ago: () => 'now', clip: s => s, prChip: () => '', getRepFilter: () => 'all',
+  isDecisionPending: () => false, getHiveData: () => curData, getQuery: () => '', openDrawerHtml: () => {},
+};
+sandbox.window.HiveUI.panels.renderHive(curData, '', host);
+fetchResp = makeGate('d1');
+sandbox.window.HiveUI.evolution.open(88, host).then(() => {
+  // User submits Discuss, and response returns a concurrently drifted doc_digest 'd2'!
+  const savedDisc = makeGate('d2', 2, 'discussing');
+  sandbox.window.HiveUI.evolution.onDecided(88, savedDisc, 'discussing');
+  if (!drawerEls['.z-evo-foot-wrap'].innerHTML.includes('data-ops-drawer-locked="1"')) {
+    throw new Error('Discuss response with drifted doc_digest did not lock drawer!');
+  }
+  curData.open_ops_gates = [savedDisc];
+  sandbox.window.HiveUI.panels.renderHive(curData, '', host);
+  if (!cardEl.innerHTML.includes('data-ops-rev-locked="1"')) {
+    throw new Error('onDecided falsely marked drifted doc_digest reviewed on card!');
+  }
+  console.log('ROUND7_UI_OK');
+}).catch(err => { console.error(err); process.exit(1); });
+"""
+            r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertIn("ROUND7_UI_OK", r.stdout)
 
 
 if __name__ == "__main__":

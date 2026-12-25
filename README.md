@@ -110,7 +110,8 @@ CLI calls auto-approve. `gj install --uninstall` removes everything cleanly.
     for `pre_merge`/`post_merge` PR ops). Active ops gates pin above Evolution Chamber, badge linked
     PRs (`PRE-MERGE OPS` / `POST-MERGE OPS`), trigger macOS notifications, and hard-block `spawn_drone`
     / active task launches per `gate_scope` (`swarm` | `task` | `none`) until the Overmind marks them
-    Done, Skips them, or Authorizes the Overlord to execute and verify via `ops_gate_complete`.
+    Done, Skips them, or Authorizes the Overlord to verify (`ops_gate_verify`), execute the verified
+    snapshot, and record evidence (`ops_gate_complete`).
     Park on `gj decision-wait <id>` or `gj swarm-wait <swarm> --since-rev <rev>` to wake immediately
     when the human replies in the **Hive** tab (`http://gj.localhost:7777/#hive`) or via `gj decide`.
   - **Skills:** `gj install` symlinks `skills/{overlord,drone,queen,defiler}` into Claude, Codex,
@@ -134,6 +135,8 @@ gj spawn --swarm S --title T --spec .. --harness codex|claude [--assignee ..] [-
 gj resume-drone TASK_ID PROMPT [--model ..]    # continue a finished codex/claude Drone session
 gj kill-drone TASK_ID [--reason ..]            # stop a running codex/claude Drone process group
 gj decide DECISION_ID STATUS [--reply ..] [--ops-action authorize|complete|skip|discuss]  # Overmind reply
+gj ops-verify DECISION_ID --auth-seq SEQ [--json]           # pre-execution hash check & verified snapshot
+gj ops-complete DECISION_ID --auth-seq SEQ --evidence TEXT  # complete verified authorized ops gate
 gj decision-wait DECISION_ID [--timeout 1440]  # zero-token wait for Overmind decision reply
 gj swarm-wait SWARM [--since-rev REV] [--timeout 120]  # zero-token wait for Drone/signal/decision event
 gj summary daily|weekly [--digest]   # --digest prints Claude's input without calling it

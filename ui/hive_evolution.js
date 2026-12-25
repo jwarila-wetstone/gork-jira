@@ -1061,7 +1061,7 @@
       const revised = Boolean(session.dec && nextProp > prevProp && !o.fromOwnAction);
       const prevDocDig = session.dec ? String(session.dec.doc_digest || '') : String(incoming.doc_digest || '');
       const nextDocDig = String(incoming.doc_digest || '');
-      const docChanged = Boolean(session.dec && incoming.kind === 'ops' && nextDocDig !== prevDocDig && !o.fromOwnAction);
+      const docChanged = Boolean(session.dec && incoming.kind === 'ops' && nextDocDig !== prevDocDig);
       let docInvalidated = false;
       if (session.docState) {
         const nextDocs = ((incoming.lineage || {}).docs || []);
@@ -1128,7 +1128,7 @@
           && (Number(fresh.proposal_rev || 1) > prevProp || String(fresh.doc_digest || '') !== prevDig)
         );
         applyDecision(fresh, true);
-        if (!changedWhileOpening && fresh && fresh.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
+        if (!changedWhileOpening && !session.opsReviewRequired && fresh && fresh.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
           HiveUI.panels.markOpsReviewed(fresh.id, fresh.proposal_rev, fresh.doc_digest || '');
           const hd = typeof host.getHiveData === 'function' ? host.getHiveData() : null;
           if (hd && typeof HiveUI.panels.renderHive === 'function') {
@@ -1171,7 +1171,7 @@
     const staysOpen = merged.status === 'discussing' || isGateOpen(merged);
     if (staysOpen) {
       if (saved && saved.id) active.applyDecision(merged, true, '', { fromOwnAction: true });
-      if (merged.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
+      if (!active.opsReviewRequired && merged.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
         HiveUI.panels.markOpsReviewed(merged.id, merged.proposal_rev, merged.doc_digest || '');
       }
       const drawer = active.host.$('drawer');
