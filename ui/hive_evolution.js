@@ -171,7 +171,7 @@
     return lead.length > max ? lead.slice(0, max - 1).trimEnd() + '…' : lead;
   }
 
-  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', skipped: 'merged', pending: 'bad', revoked: 'bad' };
+  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', executing: 'ok', skipped: 'merged', pending: 'bad', revoked: 'bad' };
   const OPS_TIMING_LABEL = {
     now: 'NOW',
     pre_merge: 'PRE-MERGE',
@@ -1093,6 +1093,8 @@
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || defMsg)}</div>`;
       } else if (conflictMsg) {
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
+      } else if (!resolved && incoming.kind === 'ops' && incoming.doc_drifted) {
+        noticeEl.innerHTML = '<div class="z-evo-trunc">Linked runbook document changed on disk since this gate was stored — review updated document before authorizing or marking Done.</div>';
       }
       session.dec = incoming;
       render(Boolean(force || revised || docChanged || selOutdated || docInvalidated));

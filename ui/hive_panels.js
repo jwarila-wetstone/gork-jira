@@ -585,7 +585,8 @@
     }
     const revSt = reviewedOpsState[gateKey];
     const reviewedCurrent = Boolean(revSt && revSt.propRev === propRev && revSt.digest === docDig);
-    const docDrifted = Boolean(!reviewedCurrent && opsBaselineDigest[gateKey] !== docDig);
+    const serverDrifted = Boolean(g.doc_drifted);
+    const docDrifted = Boolean(serverDrifted || (!reviewedCurrent && opsBaselineDigest[gateKey] !== docDig));
     const revChanged = Boolean(!reviewedCurrent && propRev > 1);
     const needsReview = !isAuth && (revChanged || docDrifted);
     const authDocLocked = isAuth && docDrifted;

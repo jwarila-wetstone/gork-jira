@@ -828,6 +828,62 @@ def fetch_pr(url):
     return url, (json.loads(out) if out else None)
 
 
+def _apply_pr_sync_row_tx(conn, url, prev, d, ts, always_bump_sync_ver=True):
+    """Apply a fetched GitHub PR payload to an existing `prs` row.
+    Returns (accepted, changed). Rejects impossible MERGED -> non-MERGED transitions."""
+    prev_state = (prev["state"] or "").upper()
+    raw_state = d.get("state")
+    state = (raw_state if raw_state is not None else prev["state"] or "").upper()
+    if prev_state == "MERGED" and state != "MERGED":
+        return False, False
+    title = d["title"] if "title" in d and d["title"] is not None else prev["title"]
+    draft = int(d["isDraft"]) if "isDraft" in d and d["isDraft"] is not None else int(prev["draft"] or 0)
+    if any(k in d for k in ("reviewDecision", "reviews", "latestReviews")):
+        review = pr_review_decision(d)
+    else:
+        review = prev["review"]
+    if "statusCheckRollup" in d:
+        rollup_checks = d.get("statusCheckRollup")
+        checks = rollup(rollup_checks)
+        review_gate_ar = int(any(is_review_gate_action_required(c) for c in latest_checks(rollup_checks)))
+    else:
+        checks = prev["checks"]
+        review_gate_ar = int(prev["review_gate_action_required"] or 0)
+    mergeable = (d.get("mergeable") or "") if "mergeable" in d else prev["mergeable"]
+    auto_merge = ((d.get("autoMergeRequest") or {}).get("mergeMethod") or "") if "autoMergeRequest" in d else prev["auto_merge"]
+    pr_updated = parse_ts(d.get("updatedAt")) if "updatedAt" in d else float(prev["pr_updated_at"] or 0)
+    if "closedAt" in d:
+        closed_at = parse_ts(d.get("closedAt")) if d.get("closedAt") else 0.0
+    elif state == "OPEN":
+        closed_at = 0.0
+    else:
+        closed_at = float(prev["closed_at"] or 0)
+    changed = (
+        prev["title"], prev["state"], prev["draft"], prev["review"], prev["checks"],
+        prev["mergeable"], prev["auto_merge"], float(prev["pr_updated_at"] or 0),
+        float(prev["closed_at"] or 0), int(prev["review_gate_action_required"] or 0),
+    ) != (
+        title, state, draft, review, checks, mergeable, auto_merge,
+        float(pr_updated or 0), float(closed_at or 0), review_gate_ar,
+    )
+    if changed or always_bump_sync_ver:
+        conn.execute(
+            "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
+            "auto_merge=?, review_gate_action_required=?, pr_updated_at=?, closed_at=?, "
+            "synced_at=?, sync_ver=COALESCE(sync_ver, 0) + 1 WHERE url=?",
+            (title, state, draft, review, checks, mergeable, auto_merge, review_gate_ar,
+             pr_updated, closed_at, ts, url))
+    else:
+        conn.execute("UPDATE prs SET synced_at=? WHERE url=?", (ts, url))
+    if changed:
+        log_event(conn, prev["effort_id"], "pr_sync", state, url, {
+            "draft": draft, "review": review, "checks": checks,
+            "mergeable": mergeable, "auto_merge": auto_merge,
+            "review_gate_action_required": review_gate_ar,
+        })
+    return True, changed
+
+
 def sync_prs(conn, urls):
     pending = list(dict.fromkeys(urls or ()))
     if not pending:
@@ -866,38 +922,9 @@ def sync_prs(conn, urls):
                 if base_state.get(url) != (prev["row_gen"] or "", int(prev["sync_ver"] or 0)):
                     stale.append(url)
                     continue
-                ok_urls.add(url)
-                title = d["title"]
-                state = d["state"]
-                draft = int(d["isDraft"])
-                review = pr_review_decision(d)
-                rollup_checks = d.get("statusCheckRollup")
-                checks = rollup(rollup_checks)
-                review_gate_ar = int(any(is_review_gate_action_required(c) for c in latest_checks(rollup_checks)))
-                mergeable = d.get("mergeable") or ""
-                auto_merge = (d.get("autoMergeRequest") or {}).get("mergeMethod") or ""
-                pr_updated = parse_ts(d.get("updatedAt"))
-                closed_at = parse_ts(d.get("closedAt"))
-                t = now()
-                conn.execute(
-                    "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
-                    "auto_merge=?, review_gate_action_required=?, pr_updated_at=?, closed_at=?, "
-                    "synced_at=?, sync_ver=COALESCE(sync_ver, 0) + 1 WHERE url=?",
-                    (title, state, draft, review, checks, mergeable, auto_merge, review_gate_ar,
-                     pr_updated, closed_at, t, url))
-                if prev and (
-                    prev["title"], prev["state"], prev["draft"], prev["review"], prev["checks"],
-                    prev["mergeable"], prev["auto_merge"], float(prev["pr_updated_at"] or 0),
-                    float(prev["closed_at"] or 0), int(prev["review_gate_action_required"] or 0),
-                ) != (
-                    title, state, draft, review, checks, mergeable, auto_merge,
-                    float(pr_updated or 0), float(closed_at or 0), review_gate_ar,
-                ):
-                    log_event(conn, prev["effort_id"], "pr_sync", state, url, {
-                        "draft": draft, "review": review, "checks": checks,
-                        "mergeable": mergeable, "auto_merge": auto_merge,
-                        "review_gate_action_required": review_gate_ar,
-                    })
+                accepted, _ = _apply_pr_sync_row_tx(conn, url, prev, d, now(), always_bump_sync_ver=True)
+                if accepted:
+                    ok_urls.add(url)
             if started_tx and conn.in_transaction:
                 conn.execute("COMMIT")
         except Exception:
@@ -4158,18 +4185,17 @@ def _refresh_post_merge_gate_prs(conn, swarm_id, task_id):
                 data = None
             if not isinstance(data, dict):
                 continue
-            st = (data.get("state") or "").upper()
-            closed_at = parse_ts(data.get("closedAt")) if data.get("closedAt") else 0.0
-            updates.append((u, st, closed_at))
+            updates.append((u, data))
         if not updates:
             break
         retry = []
         ts = now()
         with _ImmediateTx(conn):
             changed_any = False
-            for u, st, closed_at in updates:
+            for u, data in updates:
                 prev = conn.execute(
-                    "SELECT state, closed_at, row_gen, sync_ver FROM prs WHERE url = ?",
+                    "SELECT effort_id, title, state, draft, review, checks, mergeable, auto_merge, "
+                    "pr_updated_at, closed_at, review_gate_action_required, sync_ver, row_gen FROM prs WHERE url = ?",
                     (u,),
                 ).fetchone()
                 if prev is None:
@@ -4182,15 +4208,12 @@ def _refresh_post_merge_gate_prs(conn, swarm_id, task_id):
                     if base is not None and base[0] == cur_row_gen and cur_st != "MERGED":
                         retry.append(u)
                     continue
-                if cur_st != st or (closed_at and float(prev["closed_at"] or 0) != closed_at):
-                    conn.execute(
-                        "UPDATE prs SET state = ?, closed_at = ?, synced_at = ?, "
-                        "sync_ver = COALESCE(sync_ver, 0) + 1 WHERE url = ?",
-                        (st, closed_at or prev["closed_at"], ts, u),
-                    )
+                st = (data.get("state") or "").upper()
+                accepted, changed = _apply_pr_sync_row_tx(conn, u, prev, data, ts, always_bump_sync_ver=False)
+                if not accepted:
+                    continue
+                if changed:
                     changed_any = True
-                else:
-                    conn.execute("UPDATE prs SET synced_at = ? WHERE url = ?", (ts, u))
                 fresh_states[u] = st
             if changed_any:
                 _bump_swarm_activity(conn, swarm_id)
@@ -5362,6 +5385,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     d["ops_evidence"] = d.get("ops_evidence") or ""
     d["pr_number"] = _parse_ascii_int(d.get("pr_number"))
     d["authorized_seq"] = int(d.get("authorized_seq") or 0)
+    d["verified_auth_seq"] = int(d.get("verified_auth_seq") or 0)
     d["completed_seq"] = int(d.get("completed_seq") or 0)
     d["completed_at"] = d.get("completed_at")
     d["revoked_seq"] = int(d.get("revoked_seq") or 0)
@@ -5413,7 +5437,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
 
     tasks_out, seen_tasks = [], set()
     prs_out, seen_prs = [], set()
-    docs_out, seen_docs = [], set()
+    docs_out, seen_docs = [], {}
     urls_out, seen_urls = [], set()
     commits_out, seen_commits = [], set()
 
@@ -5487,7 +5511,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     primary_doc_roots = []
     doc_fallback_to_repo = True
     doc_repo_for_load = eff_repo_root
-    if task_wt:
+    if task_wt and d["kind"] == "ops":
         wt_entry = _validated_task_worktree_entry(eff_repo_root, task_wt, expected_branch=task_branch)
         if wt_entry:
             primary_doc_roots = [wt_entry[2]]
@@ -5541,9 +5565,15 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         if not real and inferred and not keep_unreadable:
             return
         dedupe = real or raw_ref
-        if dedupe in seen_docs:
+        existing = seen_docs.get(dedupe)
+        if existing is not None:
+            if not inferred and existing["inferred"]:
+                existing["inferred"] = False
+                if label:
+                    existing["label"] = label
+                if d["kind"] == "ops":
+                    existing["_raw_ref"] = raw_ref
             return
-        seen_docs.add(dedupe)
         doc_root_base = primary_doc_roots[0] if primary_doc_roots else (eff_valid_repo or eff_repo_root)
         entry = {
             "idx": len(docs_out),
@@ -5559,6 +5589,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         if include_real_paths:
             entry["_real_path"] = real
             entry["_doc_root"] = doc_root_base
+        seen_docs[dedupe] = entry
         docs_out.append(entry)
 
     persisted_pt = _parse_json_list(d.get("pr_targets_json")) if (d["kind"] == "ops" and d.get("pr_targets_json")) else None
@@ -5608,14 +5639,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
             if ref_val:
                 add_doc(ref_val, label=item.get("label") or "", inferred=bool(item.get("inferred")), keep_unreadable=True)
 
-    if d.get("task_id"):
-        tid0 = _parse_ascii_int(d["task_id"])
-        add_task(tid0, primary=True, include_prs=include_task_prs)
-        primary_t = tasks_by_id.get(tid0) if tid0 is not None else None
-        if primary_t and pinned_ops_docs is None:
-            for sp in _DOC_ABS_RE.findall(primary_t.get("spec") or ""):
-                add_doc(sp.rstrip(".,;:"), inferred=True)
-
+    # Process explicit source_refs before inferred spec/corpus scans so explicit docs are never shadowed.
     for ref in explicit_refs:
         k, val, lbl = ref["kind"], ref["ref"], ref["label"]
         if k == "task":
@@ -5653,6 +5677,14 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
                 seen_commits.add(val)
                 commits_out.append({"label": lbl or val, "ref": val})
 
+    if d.get("task_id"):
+        tid0 = _parse_ascii_int(d["task_id"])
+        add_task(tid0, primary=True, include_prs=include_task_prs)
+        primary_t = tasks_by_id.get(tid0) if tid0 is not None else None
+        if primary_t and pinned_ops_docs is None:
+            for sp in _DOC_ABS_RE.findall(primary_t.get("spec") or ""):
+                add_doc(sp.rstrip(".,;:"), inferred=True)
+
     if persisted_pt is None and d.get("pr_number"):
         add_pr_number(d["pr_number"], explicit=True)
 
@@ -5667,7 +5699,15 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
         if persisted_pt is None:
             add_pr_number(_parse_ascii_int(m))
     if pinned_ops_docs is None:
-        for m in _DOC_REF_RE.findall(corpus):
+        if d["kind"] == "ops":
+            cmd_no_redir = re.sub(r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[^\s;&|`'\"]+", " ", d.get("commands_md") or "")
+            doc_corpus = "\n".join(filter(None, (
+                d.get("title"), d.get("summary"), d.get("context_md"), d.get("current_md"),
+                cmd_no_redir, d.get("options_md"), d.get("recommendation"),
+            )))
+        else:
+            doc_corpus = corpus
+        for m in _DOC_REF_RE.findall(doc_corpus):
             add_doc(m, inferred=True)
 
     if d["kind"] == "ops":
@@ -5683,6 +5723,14 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
             for x in docs_out
         ]
         d["doc_digest"] = _doc_snapshot_digest(doc_snap)
+        raw_stored_dh = d.get("doc_hashes_json") or ""
+        if raw_stored_dh.lstrip().startswith("["):
+            stored_snap = _parse_json_list(raw_stored_dh)
+            d["stored_doc_digest"] = _doc_snapshot_digest(stored_snap)
+            d["doc_drifted"] = bool(doc_snap != stored_snap)
+        else:
+            d["stored_doc_digest"] = d["doc_digest"]
+            d["doc_drifted"] = False
         if include_real_paths:
             d["_doc_snapshot"] = doc_snap
         else:
@@ -6011,6 +6059,13 @@ def hive_ops_gate_verify(conn, decision_id, expected_authorization_seq):
                 % (did, cur_auth_seq, exp_auth_seq),
                 code="revision_mismatch",
             )
+        if int(row["verified_auth_seq"] or 0) == exp_auth_seq:
+            raise DecisionConflictError(
+                "ops gate #%s execution was already verified and claimed for authorized_seq=%d; "
+                "do not execute twice — complete it via ops_gate_complete or wait for Overmind revoke/re-authorization"
+                % (did, exp_auth_seq),
+                code="already_resolved",
+            )
         stored_docs = _parse_json_list(row["doc_hashes_json"]) if row["doc_hashes_json"] else []
         cur_docs, verified_docs = _ops_verified_docs_tx(conn, row)
         bad_doc = _unhashable_explicit_doc(cur_docs)
@@ -6028,12 +6083,36 @@ def hive_ops_gate_verify(conn, decision_id, expected_authorization_seq):
                 code="revision_mismatch",
             )
         else:
-            conn.execute("UPDATE hive_decisions SET verified_auth_seq = ? WHERE id = ?", (exp_auth_seq, did))
+            t_ver = max(
+                now(),
+                float(row["updated_at"] or 0),
+                float(row["decided_at"] or 0),
+                float(row["revoked_at"] or 0),
+                float(row["completed_at"] or 0),
+            )
+            next_rev = int(row["revision"] or 1) + 1
+            cur_digest = _doc_snapshot_digest(cur_docs)
+            comments = _parse_json_list(row["comments_json"])
+            _preserve_legacy_human_event(comments, row)
+            comments.append({
+                "author": trusted_author,
+                "role": "agent",
+                "status": "executing",
+                "ops_state": "authorized",
+                "body": "Verified runbook snapshot (doc_digest=%s); execution started." % cur_digest,
+                "at": t_ver,
+            })
+            conn.execute(
+                "UPDATE hive_decisions SET verified_auth_seq = ?, revision = ?, comments_json = ?, updated_at = ? WHERE id = ?",
+                (exp_auth_seq, next_rev, json.dumps(comments, ensure_ascii=False), t_ver, did),
+            )
+            _bump_swarm_activity(conn, row["swarm_id"])
             snapshot = {
                 "id": did,
                 "title": row["title"],
+                "revision": next_rev,
                 "authorized_seq": exp_auth_seq,
-                "doc_digest": _doc_snapshot_digest(cur_docs),
+                "doc_digest": cur_digest,
                 "commands_md": row["commands_md"] or "",
                 "verify_md": row["verify_md"] or "",
                 "current_md": row["current_md"] or "",
@@ -6282,12 +6361,9 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                 stored_docs = _parse_json_list(row["doc_hashes_json"]) if has_stored else []
                 cur_docs = _ops_doc_snapshot_tx(conn, row)
                 cur_digest = _doc_snapshot_digest(cur_docs)
-                if expected_doc_digest is not None:
-                    doc_drifted = str(expected_doc_digest) != cur_digest
-                elif has_stored:
-                    doc_drifted = cur_docs != stored_docs
-                else:
-                    doc_drifted = False
+                stored_drifted = bool(has_stored and cur_docs != stored_docs)
+                client_drifted = bool(expected_doc_digest is not None and str(expected_doc_digest) != cur_digest)
+                doc_drifted = stored_drifted or client_drifted
                 bad_doc = _unhashable_explicit_doc(cur_docs)
                 if doc_drifted:
                     if cur_ops_state == "authorized":
@@ -7357,15 +7433,16 @@ def supervise_drone(task_id, token=""):
             # Hold BEGIN IMMEDIATE across the final blocker re-check and Popen so no concurrent
             # ops_gate_open can commit between checking gates and spawning the child process.
             conn_go = db()
-            aborted_pre_exec = False
+            aborted_for_blocker = False
+            aborted_for_term = False
             try:
                 fresh_open_2 = _refresh_post_merge_gate_prs(conn_go, sw["id"], task["id"]) if is_resume else None
                 with _ImmediateTx(conn_go):
                     cur_row = conn_go.execute(
                         "SELECT * FROM hive_tasks WHERE id = ? AND launch_token = ?",
                         (int(task_id), token)).fetchone()
-                    if not cur_row or cur_row["kill_reason"]:
-                        aborted_pre_exec = True
+                    if terminated or not cur_row or cur_row["kill_reason"]:
+                        aborted_for_term = True
                     else:
                         blockers = _blocking_ops_gates_tx(
                             conn_go, sw["id"], task_id=task["id"], is_resume=is_resume,
@@ -7387,7 +7464,9 @@ def supervise_drone(task_id, token=""):
                                 (msg, g["id"], t_ab, rev_ab, t_ab, int(task_id), token))
                             lf.write("\n--- launch aborted: %s ---\n" % msg)
                             lf.flush()
-                            aborted_pre_exec = True
+                            aborted_for_blocker = True
+                        elif terminated:
+                            aborted_for_term = True
                         else:
                             child = subprocess.Popen(
                                 cmd, cwd=wt, stdin=subprocess.PIPE,
@@ -7395,31 +7474,35 @@ def supervise_drone(task_id, token=""):
                             )
             finally:
                 conn_go.close()
-            if aborted_pre_exec or child is None:
+            if aborted_for_blocker:
                 return
-            try:
-                child.stdin.write(task["launch_prompt"] or task["spec"])
-                child.stdin.close()
-            except OSError:
-                pass
-            for line in child.stdout:
-                lf.write(line)
-                lf.flush()
-                sid, _, final = _parse_drone_stream_line(line)
-                if sid and sid != captured_sid:
-                    captured_sid = sid
-                    c = db()
+            if not aborted_for_term and child is not None:
+                if terminated:
+                    _terminate_child(child)
+                else:
                     try:
-                        c.execute(
-                            "UPDATE hive_tasks SET session_id = ?, updated_at = ? "
-                            "WHERE id = ? AND launch_token = ?",
-                            (captured_sid, now(), int(task_id), token))
-                        c.commit()
-                    finally:
-                        c.close()
-                if final:
-                    final_text = final
-            rc = child.wait()
+                        child.stdin.write(task["launch_prompt"] or task["spec"])
+                        child.stdin.close()
+                    except OSError:
+                        pass
+                    for line in child.stdout:
+                        lf.write(line)
+                        lf.flush()
+                        sid, _, final = _parse_drone_stream_line(line)
+                        if sid and sid != captured_sid:
+                            captured_sid = sid
+                            c = db()
+                            try:
+                                c.execute(
+                                    "UPDATE hive_tasks SET session_id = ?, updated_at = ? "
+                                    "WHERE id = ? AND launch_token = ?",
+                                    (captured_sid, now(), int(task_id), token))
+                                c.commit()
+                            finally:
+                                c.close()
+                        if final:
+                            final_text = final
+                    rc = child.wait()
     except Exception as ex:
         with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
             lf.write("\n--- supervisor error: %s ---\n" % ex)
@@ -9217,7 +9300,7 @@ MCP_TOOLS = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "idempotentHint": True,
+            "idempotentHint": False,
             "openWorldHint": False,
         },
     },
