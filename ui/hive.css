@@ -136,6 +136,7 @@ body.view-hive .tabs { background: var(--z-well); border-radius: 4px; box-shadow
 body.view-hive .tab { color: var(--z-mut); border-radius: 3px; }
 body.view-hive .tab:hover { color: var(--z-fg); background: var(--z-surface-3); }
 body.view-hive .tab .bdg { background: var(--z-amber); color: #1a0b05; border-radius: 3px; box-shadow: 0 0 8px rgba(255, 156, 42, .55); }
+body.view-hive .tab .bdg.ops { background: var(--z-blood); color: #fff; box-shadow: 0 0 8px rgba(225, 29, 72, .65); }
 
 /* the Hive tab: a molten amber selection bevel (static glow; no per-frame repaint) */
 #hivetab:hover .z-ico { filter: drop-shadow(0 0 3px var(--z-amber, #ff9c2a)); }
@@ -197,6 +198,7 @@ body.view-hive .btn:hover .z-sc2-ico, .btn.z-cmd-btn:hover .z-sc2-ico { border-c
 .z-count.review b { color: var(--z-violet); text-shadow: 0 0 8px rgba(199, 146, 255, .4); }
 .z-count.idle b { color: var(--z-mut); text-shadow: none; }
 .z-count.zero b { color: var(--z-faint-hi); text-shadow: none; }
+.z-count.bad b { color: var(--z-blood-fg); text-shadow: 0 0 8px rgba(225, 29, 72, .5); }
 
 /* toast + drawer shade */
 body.view-hive .toast {
@@ -387,6 +389,104 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
   color: var(--z-amber); text-shadow: 0 0 8px rgba(255, 156, 42, .28), 0 1px 0 #000;
 }
 .hive .panel.evo .phead h3 { color: var(--z-amber-hi); }
+.hive .panel.z-ops {
+  --z-vein: var(--z-blood);
+  border-color: rgba(225, 29, 72, .58);
+  border-left: 3px solid var(--z-blood);
+  background:
+    linear-gradient(180deg, rgba(225, 29, 72, .12), transparent 140px),
+    linear-gradient(180deg, var(--z-surface-2), var(--z-surface) 150px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 92, 124, .22),
+    inset 0 0 0 1px rgba(7, 4, 5, .7),
+    0 0 0 1px var(--z-carapace-deep),
+    0 0 26px -10px rgba(225, 29, 72, .65);
+}
+.hive .panel.z-ops::before {
+  background: linear-gradient(90deg, transparent, var(--z-blood) 24%, var(--z-amber) 56%, var(--z-blood) 84%, transparent);
+}
+.hive .panel.z-ops .phead h3 { color: var(--z-blood-fg); text-shadow: 0 0 10px rgba(225, 29, 72, .45), 0 1px 0 #000; }
+.hive .panel.z-swarm-ops-blocked { border-color: rgba(225, 29, 72, .62); }
+.z-swarm-ops-banner {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 8px; padding: 7px 10px; border-radius: 4px;
+  border: 1px solid rgba(225, 29, 72, .6); border-left: 3px solid var(--z-blood);
+  background: linear-gradient(90deg, rgba(225, 29, 72, .16), rgba(30, 10, 14, .92) 70%);
+}
+.z-swarm-ops-banner-txt { flex: 1; min-width: 180px; display: flex; flex-direction: column; gap: 1px; font-size: 12px; color: var(--z-fg); }
+.z-swarm-ops-banner-txt b { color: var(--z-blood-fg); font-size: 11px; letter-spacing: .05em; text-transform: uppercase; }
+.z-swarm-ops-banner-txt span { color: var(--z-fg); overflow-wrap: anywhere; }
+.z-ops-card.pending {
+  border-color: rgba(225, 29, 72, .52);
+  border-left: 3px solid var(--z-blood);
+  background: linear-gradient(180deg, rgba(225, 29, 72, .1), transparent 80px), var(--z-surface);
+}
+.z-ops-card.authorized {
+  border-color: rgba(38, 245, 77, .45);
+  border-left: 3px solid var(--z-acid);
+  background: linear-gradient(180deg, rgba(38, 245, 77, .08), transparent 80px), var(--z-surface);
+}
+.z-ops-auth-note, .z-ops-auth-banner {
+  margin-top: 6px; padding: 6px 9px; border-radius: 4px; font-size: 12px; line-height: 1.48;
+  color: var(--z-fg); background: rgba(38, 245, 77, .09);
+  border: 1px solid rgba(38, 245, 77, .35); border-left: 3px solid var(--z-acid);
+}
+.z-ops-auth-banner { margin-top: 0; margin-bottom: 12px; }
+.z-ops-rev-note {
+  margin-top: 6px; padding: 6px 9px; border-radius: 4px; font-size: 12px; line-height: 1.48;
+  color: var(--z-fg); background: var(--z-larva-soft);
+  border: 1px solid rgba(255, 156, 42, .45); border-left: 3px solid var(--z-amber);
+}
+.z-ops-rev-note b { color: var(--z-amber-hi); }
+.z-ops-cmd-lead {
+  margin-top: 6px; padding: 5px 8px; max-height: 110px; overflow-y: auto;
+  border-radius: 3px; font-size: 12px; line-height: 1.45; color: var(--z-fg);
+  background: rgba(53, 25, 15, .42); border-left: 2px solid var(--z-amber-dim);
+}
+.z-ops-cmd-lead p { margin: 0 0 4px; }
+.z-ops-cmd-lead p:last-child { margin-bottom: 0; }
+.z-ops-cmd-box {
+  display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; padding: 6px 6px 6px 10px;
+  border: 1px solid var(--z-border); border-left: 2px solid var(--z-amber);
+  border-radius: 4px; background: var(--z-well);
+}
+.z-ops-cmd-box pre {
+  flex: 1; min-width: 0; margin: 0; padding: 1px 0; max-height: 108px; overflow: auto;
+  background: transparent; border: 0; color: #f7e6cf; font: 11.5px/1.45 var(--mono);
+  white-space: pre;
+}
+.z-ops-copy-btn { flex: none; }
+.z-ops-more-blocks { margin-top: 4px; font-size: 11px; color: var(--z-mut); }
+.z-ops-more-blocks b { color: var(--z-amber-hi); }
+.z-ops-tldr {
+  border-color: rgba(225, 29, 72, .55); border-left-color: var(--z-blood);
+  background: linear-gradient(135deg, rgba(225, 29, 72, .13), rgba(20, 10, 12, .94) 68%);
+}
+.z-ops-tldr .z-evo-kicker { color: var(--z-blood-fg); }
+.z-evo-main .z-ops-commands .md { max-width: none; }
+.z-ops-cmd-prose { margin: 6px 0; }
+.z-ops-code-block {
+  margin: 8px 0; border-radius: 4px; overflow: hidden;
+  border: 1px solid var(--z-border); border-left: 2px solid var(--z-amber);
+  background: var(--z-well);
+}
+.z-ops-code-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 8px 4px 10px; border-bottom: 1px solid rgba(124, 62, 32, .5);
+  background: rgba(53, 25, 15, .45);
+}
+.z-ops-code-lbl { font: 700 10px var(--mono); letter-spacing: .07em; text-transform: uppercase; color: var(--z-amber); }
+.z-ops-code-block pre {
+  margin: 0; padding: 10px 12px; overflow-x: auto; max-height: 360px;
+  background: transparent; border: 0; color: #f7e6cf; font: 12px/1.52 var(--mono); white-space: pre;
+}
+.z-ops-code-block pre code { background: none; border: 0; padding: 0; color: inherit; }
+.z-ops-evidence {
+  padding: 10px 14px; border-radius: 5px;
+  border: 1px solid rgba(38, 245, 77, .38); border-left: 3px solid var(--z-acid);
+  background: rgba(38, 245, 77, .06);
+}
+.z-ops-evidence h4 { color: var(--z-acid); }
 .hive .panel.z-telemetry .phead h3 { color: var(--z-blood-fg); text-shadow: 0 0 8px rgba(225, 29, 72, .3), 0 1px 0 #000; }
 
 /* ---------------------------------------------------------------- swarm console header */
@@ -418,12 +518,12 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
 .hive .where { color: var(--z-faint-hi); }
 
 /* chips: tactical 3px slabs with an inset rim (keeps the host's 17px line height) */
-body.view-hive .chip { border-radius: 3px; background: rgba(53, 25, 15, .75); color: var(--z-mut); box-shadow: inset 0 0 0 1px rgba(124, 62, 32, .6); }
-body.view-hive .chip.ok { background: var(--z-acid-soft); color: var(--z-acid); box-shadow: inset 0 0 0 1px rgba(38, 245, 77, .32); }
-body.view-hive .chip.bad { background: var(--z-blood-soft); color: var(--z-blood-fg); box-shadow: inset 0 0 0 1px rgba(225, 29, 72, .45); }
-body.view-hive .chip.merged { background: var(--z-violet-soft); color: var(--z-violet); box-shadow: inset 0 0 0 1px rgba(199, 146, 255, .38); }
-body.view-hive .chip.warn { background: var(--z-larva-soft); color: var(--z-amber); box-shadow: inset 0 0 0 1px rgba(255, 156, 42, .4); }
-body.view-hive .chip.zero { opacity: 1; color: var(--z-faint-hi); }
+body.view-hive .chip, aside.wide .chip { border-radius: 3px; background: rgba(53, 25, 15, .75); color: var(--z-mut); box-shadow: inset 0 0 0 1px rgba(124, 62, 32, .6); }
+body.view-hive .chip.ok, aside.wide .chip.ok { background: var(--z-acid-soft); color: var(--z-acid); box-shadow: inset 0 0 0 1px rgba(38, 245, 77, .32); }
+body.view-hive .chip.bad, aside.wide .chip.bad { background: var(--z-blood-soft); color: var(--z-blood-fg); box-shadow: inset 0 0 0 1px rgba(225, 29, 72, .45); }
+body.view-hive .chip.merged, aside.wide .chip.merged { background: var(--z-violet-soft); color: var(--z-violet); box-shadow: inset 0 0 0 1px rgba(199, 146, 255, .38); }
+body.view-hive .chip.warn, aside.wide .chip.warn { background: var(--z-larva-soft); color: var(--z-amber); box-shadow: inset 0 0 0 1px rgba(255, 156, 42, .4); }
+body.view-hive .chip.zero, aside.wide .chip.zero { opacity: 1; color: var(--z-faint-hi); }
 body.view-hive .chip.z-model { font-family: var(--mono); font-size: 10px; }
 body.view-hive .chip.z-caste-label.z-caste-claude { color: var(--z-claude); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--z-claude) 42%, transparent); }
 body.view-hive .chip.z-caste-label.z-caste-codex { color: var(--z-codex); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--z-codex) 42%, transparent); }
@@ -1034,22 +1134,22 @@ body.view-hive .z-rep-filters .btn.ok, body.view-hive .z-rep-filters .btn.ok:hov
 .z-ci-bar-count { flex: none; font: 600 11px var(--mono); color: var(--z-blood-fg); white-space: nowrap; }
 
 /* ---------------------------------------------------------------- markdown inside the hive */
-body.view-hive .md a { color: #ffb45e; }
-body.view-hive .md code { background: var(--z-surface-3); color: #ffd9a8; border-radius: 3px; }
-body.view-hive .md h1, body.view-hive .md h2 { margin: 8px 0 3px; font-size: 13px; font-weight: 700; color: var(--z-fg); }
-body.view-hive .md h3, body.view-hive .md h4 { margin: 6px 0 2px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--z-amber); }
-body.view-hive .md ol { margin: 2px 0; padding-left: 20px; }
-body.view-hive .md ol li::marker, body.view-hive .md ul li::marker { color: var(--z-amber-rim); }
-body.view-hive .md blockquote {
+body.view-hive .md a, aside.wide .md a { color: #ffb45e; }
+body.view-hive .md code, aside.wide .md code { background: var(--z-surface-3); color: #ffd9a8; border-radius: 3px; }
+body.view-hive .md h1, body.view-hive .md h2, aside.wide .md h1, aside.wide .md h2 { margin: 8px 0 3px; font-size: 13px; font-weight: 700; color: var(--z-fg); }
+body.view-hive .md h3, body.view-hive .md h4, aside.wide .md h3, aside.wide .md h4 { margin: 6px 0 2px; font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--z-amber); }
+body.view-hive .md ol, aside.wide .md ol { margin: 2px 0; padding-left: 20px; }
+body.view-hive .md ol li::marker, body.view-hive .md ul li::marker, aside.wide .md ol li::marker, aside.wide .md ul li::marker { color: var(--z-amber-rim); }
+body.view-hive .md blockquote, aside.wide .md blockquote {
   margin: 6px 0; padding: 4px 10px; border-left: 2px solid var(--z-amber-dim); border-radius: 0 4px 4px 0;
   background: rgba(53, 25, 15, .55); color: var(--z-mut);
 }
-body.view-hive .md pre {
+body.view-hive .md pre, aside.wide .md pre {
   margin: 6px 0; padding: 8px 10px; max-height: 320px; overflow: auto;
   background: var(--z-well); color: #eadcc8; border: 1px solid var(--z-border); border-left: 2px solid var(--z-amber-dim); border-radius: 4px;
   white-space: pre; font: 11px/1.5 var(--mono);
 }
-body.view-hive .md pre code { background: none; padding: 0; color: inherit; font: inherit; }
+body.view-hive .md pre code, aside.wide .md pre code { background: none; padding: 0; color: inherit; font: inherit; }
 
 /* ---------------------------------------------------------------- drawer + drone inspector (Overseer) */
 body.view-hive aside, aside.wide {

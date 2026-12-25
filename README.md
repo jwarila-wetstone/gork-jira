@@ -105,9 +105,15 @@ CLI calls auto-approve. `gj install --uninstall` removes everything cleanly.
     Antigravity's native subagents and track them via `task_create`/`task_update`).
   - **No-acks Creep bus:** `hive_signals` enforces `BLOCKED | DESIGN | ESCALATE | META_REDIRECT | QUEEN_FIX`
     at the SQLite schema level — task row updates replace chatter.
-  - **Evolution Chamber & zero-token waits:** Overlords open design RFCs with `decision_open` and
-    park on `gj decision-wait <id>` (or `gj swarm-wait <swarm>`), waking immediately when the human
-    replies in the **Hive** tab (`http://gj.localhost:7777/#hive`) or via `gj decide`.
+  - **Evolution Chamber, Manual Ops Gates & zero-token waits:** Overlords open design RFCs with
+    `decision_open` and manual cluster/DB/cutover gates with `ops_gate_open` (also callable by Drones
+    for `pre_merge`/`post_merge` PR ops). Active ops gates pin above Evolution Chamber, badge linked
+    PRs (`PRE-MERGE OPS` / `POST-MERGE OPS`), trigger macOS notifications, and hard-block `spawn_drone`
+    / active task launches per `gate_scope` (`swarm` | `task` | `none`) until the Overmind marks them
+    Done, Skips them, or Authorizes the Overlord to verify (`ops_gate_verify`), execute the verified
+    snapshot, and record evidence (`ops_gate_complete`).
+    Park on `gj decision-wait <id>` or `gj swarm-wait <swarm> --since-rev <rev>` to wake immediately
+    when the human replies in the **Hive** tab (`http://gj.localhost:7777/#hive`) or via `gj decide`.
   - **Skills:** `gj install` symlinks `skills/{overlord,drone,queen,defiler}` into Claude, Codex,
     and Gemini's global `skills/` directories.
 
@@ -128,7 +134,9 @@ gj hive [SWARM] [--json]                       # show Swarms, supply, Drones, si
 gj spawn --swarm S --title T --spec .. --harness codex|claude [--assignee ..] [--model ..]
 gj resume-drone TASK_ID PROMPT [--model ..]    # continue a finished codex/claude Drone session
 gj kill-drone TASK_ID [--reason ..]            # stop a running codex/claude Drone process group
-gj decide DECISION_ID STATUS [--reply ..]      # Overmind reply to an Evolution Chamber decision
+gj decide DECISION_ID STATUS [--reply ..] [--ops-action authorize|complete|skip|discuss]  # Overmind reply
+gj ops-verify DECISION_ID --auth-seq SEQ [--json]           # pre-execution hash check & verified snapshot
+gj ops-complete DECISION_ID --auth-seq SEQ --evidence TEXT  # complete verified authorized ops gate
 gj decision-wait DECISION_ID [--timeout 1440]  # zero-token wait for Overmind decision reply
 gj swarm-wait SWARM [--since-rev REV] [--timeout 120]  # zero-token wait for Drone/signal/decision event
 gj summary daily|weekly [--digest]   # --digest prints Claude's input without calling it
