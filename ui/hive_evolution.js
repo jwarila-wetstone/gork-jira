@@ -226,13 +226,15 @@
         }
         continue;
       }
-      const openM = line.match(/^([ \t]*)(`{3,})([^`]*)$/) || line.match(/^([ \t]*)(~{3,})(.*)$/);
+      const openM = line.match(/^([ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?)(`{3,})([^`]*)$/)
+        || line.match(/^([ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?)(~{3,})(.*)$/);
       if (openM) {
         sawFence = true;
         flushProse();
         const info = (openM[3] || '').trim();
         const lang = info ? info.split(/\s+/)[0] : '';
-        fence = { indent: openM[1] || '', ch: openM[2][0], len: openM[2].length, lang, lines: [] };
+        const indent = (openM[1] || '').replace(/[^ \t]/g, ' ');
+        fence = { indent, ch: openM[2][0], len: openM[2].length, lang, lines: [] };
       } else {
         prose.push(line);
       }
@@ -715,15 +717,16 @@
     const draft = drafts[String(d.id)] ?? '';
     const propRev = Number(d.proposal_rev || 1);
     const decRev = Number(d.revision || 1);
+    const docDig = String(d.doc_digest || '');
     if (isOps) {
       const isAuth = d.ops_state === 'authorized';
       return `<div class="z-evo-foot z-ops-foot">
         <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to ops gate #${esc(d.id)}" placeholder="${isAuth ? 'Optional note if completing manually or revoking authorization… (⌘/Ctrl+Enter to Discuss)' : 'Verification output, conditions, or follow-up question… (⌘/Ctrl+Enter to Discuss)'}">\n${esc(draft)}</textarea>
         <div class="dacts">
-          ${!isAuth ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>` : ''}
-          <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
-          <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_neural.png')} ${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
-          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${img('/static/hive/sc2_explode.png')} Defer / Skip</button>
+          ${!isAuth ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>` : ''}
+          <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+          <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_neural.png')} ${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
+          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_explode.png')} Defer / Skip</button>
         </div>
       </div>`;
     }
@@ -847,7 +850,7 @@
       const selRange = hadFocus ? [taPrev.selectionStart, taPrev.selectionEnd, taPrev.selectionDirection] : null;
       if (taPrev) drafts[session.id] = taPrev.value;
 
-      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.revision, d.proposal_rev, selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
+      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.revision, d.proposal_rev, d.doc_digest || '', selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
       if (force || footSig !== session.lastFootSig) {
         footEl.innerHTML = footerHtml(d, host, sel);
         session.lastFootSig = footSig;

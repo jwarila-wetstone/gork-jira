@@ -495,13 +495,15 @@
         }
         continue;
       }
-      const openM = line.match(/^([ \t]*)(`{3,})([^`]*)$/) || line.match(/^([ \t]*)(~{3,})(.*)$/);
+      const openM = line.match(/^([ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?)(`{3,})([^`]*)$/)
+        || line.match(/^([ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?)(~{3,})(.*)$/);
       if (openM) {
         sawFence = true;
         flushProse();
         const info = (openM[3] || '').trim();
         const lang = info ? info.split(/\s+/)[0] : '';
-        fence = {indent: openM[1] || '', ch: openM[2][0], len: openM[2].length, lang, lines: []};
+        const indent = (openM[1] || '').replace(/[^ \t]/g, ' ');
+        fence = {indent, ch: openM[2][0], len: openM[2].length, lang, lines: []};
       } else {
         prose.push(line);
       }
@@ -554,28 +556,38 @@
     const isAuth = st === 'authorized';
     const timingLbl = OPS_TIMING_LABEL[g.ops_timing] || 'MANUAL OPS';
     const summary = decisionSummary(g);
-    const blocks = parseCommandBlocks(g.commands_md);
+    const segs = parseCommandSegments(g.commands_md);
+    const blocks = segs.filter(s => s.kind === 'code');
+    const firstCodeIdx = segs.findIndex(s => s.kind === 'code');
+    const leadingProse = firstCodeIdx > 0
+      ? segs.slice(0, firstCodeIdx).filter(s => s.kind === 'prose').map(s => s.text).join('\n\n')
+      : (firstCodeIdx < 0 ? segs.filter(s => s.kind === 'prose').map(s => s.text).join('\n\n') : '');
     const firstBlock = blocks[0] || null;
     const extraBlocks = Math.max(0, blocks.length - 1);
+    const allowCardCopy = Boolean(firstBlock) && (
+      !leadingProse
+      || (!leadingProse.includes('\n') && leadingProse.length <= 120 && !/\b(rollback|revert|undo|fallback)\b/i.test(leadingProse))
+    );
     const cmdRaw = firstBlock ? firstBlock.code : '';
-    const cmdPreview = firstBlock ? commandPreviewLines(firstBlock.code, 4) : '';
+    const cmdPreview = allowCardCopy ? commandPreviewLines(firstBlock.code, 4) : '';
     const propRev = Number(g.proposal_rev || 1);
     const decRev = Number(g.revision || 1);
+    const docDig = String(g.doc_digest || '');
     const needsReview = !isAuth && propRev > 1 && reviewedOpsRev[String(g.id)] !== propRev;
     const revLockTip = `Runbook revised (rev ${propRev}) — click Inspect Runbook to review before acting`;
     const acts = isAuth
       ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
-         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Revoke &amp; Discuss</button>
-         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`
+         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`
       : `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} ${needsReview ? 'Inspect Updated Runbook' : 'Inspect Runbook'}</button>
          ${needsReview
            ? `<button class="btn sm z-cmd-btn ok" data-ops-rev-locked="1" data-ops-action="authorize" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
               <button class="btn sm z-cmd-btn ok" data-ops-rev-locked="1" data-ops-action="complete" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`
-           : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
-              <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`}
+           : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_boost.png')} Authorize Overlord</button>
+              <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`}
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Discuss</button>
-         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`;
+         <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`;
     return `<div class="dec z-dec-triage z-ops-card${isAuth ? ' authorized' : ' pending'}" data-dec-id="${esc(g.id)}">
       <div class="drow">${image('/static/hive/sc2_neural.png', 16)}
         <span class="dtitle z-evo-open-link" data-evo-open="${esc(g.id)}" role="button" tabindex="0">#${esc(g.id)} ${esc(g.title)}</span>
@@ -589,11 +601,13 @@
       ${summary ? `<div class="z-evo-triage-sum md">${renderMarkdown(summary)}</div>` : ''}
       ${isAuth ? '<div class="z-ops-auth-note">Authorized for Overlord execution. Gate remains blocking until Overlord runs verification and calls <code>ops_gate_complete</code> (or you mark it Done).</div>' : ''}
       ${needsReview ? `<div class="z-ops-rev-note">Runbook revised (rev ${esc(propRev)}). Click <b>Inspect Updated Runbook</b> to review the full commands before authorizing or marking Done.</div>` : ''}
+      ${leadingProse ? `<div class="z-ops-cmd-lead md">${renderMarkdown(leadingProse)}</div>` : ''}
       ${cmdPreview ? `<div class="z-ops-cmd-box">
         <pre><code>${esc(cmdPreview)}</code></pre>
         <button class="btn sm z-cmd-btn z-ops-copy-btn" data-hive-act="copy" data-v="${esc(cmdRaw)}" title="Copy ${extraBlocks ? 'first command block' : 'commands'}">${icons.glyph('copy')} Copy${extraBlocks ? ' #1' : ''}</button>
       </div>` : ''}
-      ${extraBlocks ? `<div class="z-ops-more-blocks">+${extraBlocks} more command block${extraBlocks > 1 ? 's' : ''} — click <b>Inspect Runbook</b> to copy individually</div>` : ''}
+      ${!allowCardCopy && blocks.length ? `<div class="z-ops-more-blocks">Runbook combines instructions with ${blocks.length} command block${blocks.length > 1 ? 's' : ''} — click <b>Inspect Runbook</b> to review steps and copy in order</div>` : ''}
+      ${allowCardCopy && extraBlocks ? `<div class="z-ops-more-blocks">+${extraBlocks} more command block${extraBlocks > 1 ? 's' : ''} — click <b>Inspect Runbook</b> to copy individually</div>` : ''}
       <div class="dacts">${acts}</div>
     </div>`;
   }
@@ -861,7 +875,8 @@
     return Array.from(h.querySelectorAll(`[${f.attr}]`)).filter(x => (
       x.dataset[f.prop] === f.val && x.tagName === f.tag && x.dataset.id === f.id
       && x.dataset.v === f.v && x.dataset.opsAction === f.opsAction
-      && x.dataset.propRev === f.propRev && x.dataset.decRev === f.decRev));
+      && x.dataset.propRev === f.propRev && x.dataset.decRev === f.decRev
+      && x.dataset.docDigest === f.docDigest));
   }
 
   function captureState(h) {
@@ -879,6 +894,7 @@
         st.focus = {
           prop, attr, val: ae.dataset[prop], id: ae.dataset.id, v: ae.dataset.v,
           opsAction: ae.dataset.opsAction, propRev: ae.dataset.propRev, decRev: ae.dataset.decRev,
+          docDigest: ae.dataset.docDigest,
           tag: ae.tagName,
         };
         st.focus.nth = Math.max(0, focusSiblings(h, st.focus).indexOf(ae));

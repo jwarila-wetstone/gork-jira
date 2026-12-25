@@ -438,6 +438,13 @@ body.view-hive .shade.on { backdrop-filter: blur(2px); }
   border: 1px solid rgba(255, 156, 42, .45); border-left: 3px solid var(--z-amber);
 }
 .z-ops-rev-note b { color: var(--z-amber-hi); }
+.z-ops-cmd-lead {
+  margin-top: 6px; padding: 5px 8px; max-height: 110px; overflow-y: auto;
+  border-radius: 3px; font-size: 12px; line-height: 1.45; color: var(--z-fg);
+  background: rgba(53, 25, 15, .42); border-left: 2px solid var(--z-amber-dim);
+}
+.z-ops-cmd-lead p { margin: 0 0 4px; }
+.z-ops-cmd-lead p:last-child { margin-bottom: 0; }
 .z-ops-cmd-box {
   display: flex; align-items: flex-start; gap: 8px; margin-top: 6px; padding: 6px 6px 6px 10px;
   border: 1px solid var(--z-border); border-left: 2px solid var(--z-amber);
