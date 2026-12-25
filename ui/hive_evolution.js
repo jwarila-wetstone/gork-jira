@@ -171,7 +171,7 @@
     return lead.length > max ? lead.slice(0, max - 1).trimEnd() + '…' : lead;
   }
 
-  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', skipped: 'merged', pending: 'bad' };
+  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', skipped: 'merged', pending: 'bad', revoked: 'bad' };
   const OPS_TIMING_LABEL = {
     now: 'NOW',
     pre_merge: 'PRE-MERGE',
@@ -701,7 +701,7 @@
     </section>`;
   }
 
-  function footerHtml(d, host, selectedOpt) {
+  function footerHtml(d, host, selectedOpt, opsReviewRequired) {
     const { esc, ago } = host;
     const isOps = d.kind === 'ops';
     const isOpen = isGateOpen(d);
@@ -720,11 +720,23 @@
     const docDig = String(d.doc_digest || '');
     if (isOps) {
       const isAuth = d.ops_state === 'authorized';
+      const locked = Boolean(opsReviewRequired);
+      const lockTip = opsReviewRequired && opsReviewRequired.reason === 'doc'
+        ? 'Linked runbook document changed on disk — review updated runbook before authorizing or marking Done'
+        : `Runbook revised (rev ${propRev}) — review updated commands before authorizing or marking Done`;
       return `<div class="z-evo-foot z-ops-foot">
+        ${locked ? `<div class="z-evo-sel-bar">
+          <span>${esc(lockTip)}</span>
+          <button class="btn sm z-cmd-btn warn" data-evo-ack-ops="1">I've reviewed the updated runbook</button>
+        </div>` : ''}
         <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to ops gate #${esc(d.id)}" placeholder="${isAuth ? 'Optional note if completing manually or revoking authorization… (⌘/Ctrl+Enter to Discuss)' : 'Verification output, conditions, or follow-up question… (⌘/Ctrl+Enter to Discuss)'}">\n${esc(draft)}</textarea>
         <div class="dacts">
-          ${!isAuth ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>` : ''}
-          <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+          ${!isAuth ? (locked
+            ? `<button class="btn sm z-cmd-btn ok" data-ops-drawer-locked="1" data-ops-action="authorize" data-id="${esc(d.id)}" disabled title="${esc(lockTip)}">${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>`
+            : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>`) : ''}
+          ${locked
+            ? `<button class="btn sm z-cmd-btn ok" data-ops-drawer-locked="1" data-ops-action="complete" data-id="${esc(d.id)}" disabled title="${esc(lockTip)}">${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`
+            : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`}
           <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_neural.png')} ${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
           <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_explode.png')} Defer / Skip</button>
         </div>
@@ -785,6 +797,7 @@
       controller: new AbortController(),
       docController: null,
       docState: null,
+      opsReviewRequired: null,
       lastMainSig: '',
       lastFootSig: '',
       lastHeadSig: '',
@@ -850,9 +863,9 @@
       const selRange = hadFocus ? [taPrev.selectionStart, taPrev.selectionEnd, taPrev.selectionDirection] : null;
       if (taPrev) drafts[session.id] = taPrev.value;
 
-      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.revision, d.proposal_rev, d.doc_digest || '', selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
+      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.revision, d.proposal_rev, d.doc_digest || '', session.opsReviewRequired ? session.opsReviewRequired.reason : '', selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
       if (force || footSig !== session.lastFootSig) {
-        footEl.innerHTML = footerHtml(d, host, sel);
+        footEl.innerHTML = footerHtml(d, host, sel, session.opsReviewRequired);
         session.lastFootSig = footSig;
         if (hadFocus) {
           const taNext = footEl.querySelector('[data-dec-input]');
@@ -964,6 +977,20 @@
         render(true);
         return;
       }
+      if (ev.target.closest('[data-evo-ack-ops]')) {
+        ev.preventDefault();
+        session.opsReviewRequired = null;
+        noticeEl.innerHTML = '';
+        if (session.dec && session.dec.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
+          HiveUI.panels.markOpsReviewed(session.dec.id, session.dec.proposal_rev, session.dec.doc_digest || '');
+          const hd = typeof host.getHiveData === 'function' ? host.getHiveData() : null;
+          if (hd && typeof HiveUI.panels.renderHive === 'function') {
+            HiveUI.panels.renderHive(hd, typeof host.getQuery === 'function' ? host.getQuery() : '', host);
+          }
+        }
+        render(true);
+        return;
+      }
       if (ev.target.closest('[data-evo-opt-clear]')) {
         ev.preventDefault();
         delete selectedOpts[session.id];
@@ -1022,38 +1049,53 @@
       }
     }
 
-    function applyDecision(incoming, force, conflictMsg) {
+    function applyDecision(incoming, force, conflictMsg, opts) {
       if (active !== session || !incoming) return false;
       if (!isNewerOrEqual(incoming, session.dec)) return false;
       if (isOlderThanLocal(session.id, incoming)) return false;
+      const o = opts || {};
       const hadDec = Boolean(session.dec);
       if (!hadDec) noticeEl.innerHTML = '';
       const prevProp = session.dec ? Number(session.dec.proposal_rev || 1) : Number(incoming.proposal_rev || 1);
       const nextProp = Number(incoming.proposal_rev || 1);
-      const revised = Boolean(session.dec && nextProp > prevProp);
+      const revised = Boolean(session.dec && nextProp > prevProp && !o.fromOwnAction);
+      const prevDocDig = session.dec ? String(session.dec.doc_digest || '') : String(incoming.doc_digest || '');
+      const nextDocDig = String(incoming.doc_digest || '');
+      const docChanged = Boolean(session.dec && incoming.kind === 'ops' && nextDocDig !== prevDocDig && !o.fromOwnAction);
       let docInvalidated = false;
       if (session.docState) {
         const nextDocs = ((incoming.lineage || {}).docs || []);
         const nextMeta = nextDocs.find(x => Number(x.idx) === Number(session.docState.idx));
-        if (revised || !nextMeta || !nextMeta.readable || docIdentity(nextMeta) !== session.docState.docIdentity) {
+        if (revised || docChanged || !nextMeta || !nextMeta.readable || docIdentity(nextMeta) !== session.docState.docIdentity) {
           clearDocView();
           docInvalidated = true;
         }
       }
       const resolved = !isGateOpen(incoming);
+      if (resolved) {
+        session.opsReviewRequired = null;
+      } else if (incoming.kind === 'ops' && (revised || docChanged || o.fromConflict)) {
+        session.opsReviewRequired = {
+          propRev: nextProp,
+          docDigest: nextDocDig,
+          reason: docChanged && !revised ? 'doc' : 'rev',
+        };
+      }
       const curSel = selectedOpts[session.id];
       const selOutdated = Boolean(curSel && curSel.proposalRev != null && nextProp > Number(curSel.proposalRev));
       if (resolved || selOutdated) delete selectedOpts[session.id];
-      if ((revised && (!curSel || selOutdated)) || (!resolved && selOutdated)) {
+      if ((revised && (!curSel || selOutdated)) || docChanged || (!resolved && selOutdated)) {
         const defMsg = incoming.kind === 'ops'
-          ? `Runbook revised (rev ${nextProp}) — re-review commands before authorizing or marking Done.`
+          ? (docChanged && !revised
+            ? 'Linked runbook document changed on disk — review updated runbook before authorizing or marking Done.'
+            : `Runbook revised (rev ${nextProp}) — re-review commands before authorizing or marking Done.`)
           : `Proposal revised (rev ${nextProp}) — re-review options before approving.`;
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg || defMsg)}</div>`;
       } else if (conflictMsg) {
         noticeEl.innerHTML = `<div class="z-evo-trunc">${esc(conflictMsg)}</div>`;
       }
       session.dec = incoming;
-      render(Boolean(force || revised || selOutdated || docInvalidated));
+      render(Boolean(force || revised || docChanged || selOutdated || docInvalidated));
       consumePendingActions(detailSettled);
       return true;
     }
@@ -1078,9 +1120,16 @@
         const fresh = await resp.json();
         if (active !== session) return;
         if (!isNewerOrEqual(fresh, session.dec)) return;
+        const prevHad = Boolean(session.dec);
+        const prevProp = prevHad ? Number(session.dec.proposal_rev || 1) : null;
+        const prevDig = prevHad ? String(session.dec.doc_digest || '') : null;
+        const changedWhileOpening = Boolean(
+          prevHad && fresh.kind === 'ops'
+          && (Number(fresh.proposal_rev || 1) > prevProp || String(fresh.doc_digest || '') !== prevDig)
+        );
         applyDecision(fresh, true);
-        if (fresh && fresh.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
-          HiveUI.panels.markOpsReviewed(fresh.id, fresh.proposal_rev);
+        if (!changedWhileOpening && fresh && fresh.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
+          HiveUI.panels.markOpsReviewed(fresh.id, fresh.proposal_rev, fresh.doc_digest || '');
           const hd = typeof host.getHiveData === 'function' ? host.getHiveData() : null;
           if (hd && typeof HiveUI.panels.renderHive === 'function') {
             HiveUI.panels.renderHive(hd, typeof host.getQuery === 'function' ? host.getQuery() : '', host);
@@ -1102,7 +1151,7 @@
     if (!active) return;
     const found = findCached(active.id, hiveData);
     if (!found) return;
-    active.applyDecision(found, false);
+    active.applyDecision(found, false, '', { fromSync: true });
   }
 
   function onConflict(id, freshDec, code) {
@@ -1112,7 +1161,7 @@
     const msg = code === 'already_resolved'
       ? `${isOps ? 'Ops gate' : 'Decision'} already ${curState || 'resolved'} in another tab — showing the latest state.`
       : `${isOps ? 'Runbook' : 'Proposal'} changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated details before replying.`;
-    active.applyDecision(freshDec, true, msg);
+    active.applyDecision(freshDec, true, msg, { fromConflict: code !== 'already_resolved' });
   }
 
   function onDecided(id, saved, status) {
@@ -1121,7 +1170,10 @@
     if (!merged.status && status) merged.status = status;
     const staysOpen = merged.status === 'discussing' || isGateOpen(merged);
     if (staysOpen) {
-      if (saved && saved.id) active.applyDecision(merged, true);
+      if (saved && saved.id) active.applyDecision(merged, true, '', { fromOwnAction: true });
+      if (merged.kind === 'ops' && HiveUI.panels && typeof HiveUI.panels.markOpsReviewed === 'function') {
+        HiveUI.panels.markOpsReviewed(merged.id, merged.proposal_rev, merged.doc_digest || '');
+      }
       const drawer = active.host.$('drawer');
       const main = drawer && drawer.querySelector('.z-evo-main');
       if (main) main.scrollTop = merged.kind === 'ops' && merged.ops_state === 'authorized' ? 0 : main.scrollHeight;

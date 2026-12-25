@@ -452,11 +452,17 @@
   };
   const OPS_STATE_CHIP = {pending: 'bad', authorized: 'ok', completed: 'ok', skipped: 'merged'};
 
-  const reviewedOpsRev = Object.create(null);
+  const reviewedOpsState = Object.create(null);
+  const opsBaselineDigest = Object.create(null);
 
-  function markOpsReviewed(id, propRev) {
+  function markOpsReviewed(id, propRev, docDigest) {
     const rev = Number(propRev || 0);
-    if (id != null && rev > 0) reviewedOpsRev[String(id)] = rev;
+    if (id != null && rev > 0) {
+      const key = String(id);
+      const digest = docDigest !== undefined ? String(docDigest || '') : (opsBaselineDigest[key] ?? '');
+      reviewedOpsState[key] = {propRev: rev, digest};
+      opsBaselineDigest[key] = digest;
+    }
   }
 
   function stripFenceIndent(line, indent) {
@@ -573,11 +579,24 @@
     const propRev = Number(g.proposal_rev || 1);
     const decRev = Number(g.revision || 1);
     const docDig = String(g.doc_digest || '');
-    const needsReview = !isAuth && propRev > 1 && reviewedOpsRev[String(g.id)] !== propRev;
-    const revLockTip = `Runbook revised (rev ${propRev}) — click Inspect Runbook to review before acting`;
+    const gateKey = String(g.id);
+    if (opsBaselineDigest[gateKey] === undefined) {
+      opsBaselineDigest[gateKey] = docDig;
+    }
+    const revSt = reviewedOpsState[gateKey];
+    const reviewedCurrent = Boolean(revSt && revSt.propRev === propRev && revSt.digest === docDig);
+    const docDrifted = Boolean(!reviewedCurrent && opsBaselineDigest[gateKey] !== docDig);
+    const revChanged = Boolean(!reviewedCurrent && propRev > 1);
+    const needsReview = !isAuth && (revChanged || docDrifted);
+    const authDocLocked = isAuth && docDrifted;
+    const revLockTip = docDrifted && !revChanged
+      ? 'Linked runbook document changed on disk — click Inspect Updated Runbook to review before acting'
+      : `Runbook revised (rev ${propRev}) — click Inspect Updated Runbook to review before acting`;
     const acts = isAuth
-      ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} Inspect Runbook</button>
-         <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+      ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} ${authDocLocked ? 'Inspect Updated Runbook' : 'Inspect Runbook'}</button>
+         ${authDocLocked
+           ? `<button class="btn sm z-cmd-btn ok" data-ops-rev-locked="1" data-ops-action="complete" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`
+           : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`}
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Revoke &amp; Discuss</button>
          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`
       : `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} ${needsReview ? 'Inspect Updated Runbook' : 'Inspect Runbook'}</button>
@@ -588,19 +607,27 @@
               <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`}
          <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">${image('/static/hive/sc2_neural.png')} Discuss</button>
          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${image('/static/hive/sc2_explode.png')} Skip</button>`;
+    const changeChip = (needsReview || authDocLocked)
+      ? `<span class="chip warn">${docDrifted && !revChanged ? 'DOC CHANGED' : `REVISED · REV ${esc(propRev)}`}</span>`
+      : '';
+    const changeNote = (needsReview || authDocLocked)
+      ? `<div class="z-ops-rev-note">${docDrifted && !revChanged
+        ? 'Linked runbook document changed on disk. Click <b>Inspect Updated Runbook</b> to review before authorizing or marking Done.'
+        : `Runbook revised (rev ${esc(propRev)}). Click <b>Inspect Updated Runbook</b> to review the full commands before authorizing or marking Done.`}</div>`
+      : '';
     return `<div class="dec z-dec-triage z-ops-card${isAuth ? ' authorized' : ' pending'}" data-dec-id="${esc(g.id)}">
       <div class="drow">${image('/static/hive/sc2_neural.png', 16)}
         <span class="dtitle z-evo-open-link" data-evo-open="${esc(g.id)}" role="button" tabindex="0">#${esc(g.id)} ${esc(g.title)}</span>
         <span class="chip ${g.ops_timing === 'cleanup' ? 'warn' : 'bad'}">${esc(timingLbl)}</span>
         ${opsScopeBadge(g, esc)}
         ${opsStateBadge(g, esc)}
-        ${needsReview ? `<span class="chip warn">REVISED · REV ${esc(propRev)}</span>` : ''}
+        ${changeChip}
         <span class="age">${ago(g.created_at)}</span>
       </div>
       ${decisionProvenanceHtml(g, host)}
       ${summary ? `<div class="z-evo-triage-sum md">${renderMarkdown(summary)}</div>` : ''}
       ${isAuth ? '<div class="z-ops-auth-note">Authorized for Overlord execution. Gate remains blocking until Overlord runs verification and calls <code>ops_gate_complete</code> (or you mark it Done).</div>' : ''}
-      ${needsReview ? `<div class="z-ops-rev-note">Runbook revised (rev ${esc(propRev)}). Click <b>Inspect Updated Runbook</b> to review the full commands before authorizing or marking Done.</div>` : ''}
+      ${changeNote}
       ${leadingProse ? `<div class="z-ops-cmd-lead md">${renderMarkdown(leadingProse)}</div>` : ''}
       ${cmdPreview ? `<div class="z-ops-cmd-box">
         <pre><code>${esc(cmdPreview)}</code></pre>
@@ -934,7 +961,8 @@
     );
     Object.keys(decDrafts).forEach(id => { if (!keep(id)) clearDraft(id); });
     Object.keys(decView).forEach(id => { if (!keep(id)) delete decView[id]; });
-    Object.keys(reviewedOpsRev).forEach(id => { if (!keep(id)) delete reviewedOpsRev[id]; });
+    Object.keys(reviewedOpsState).forEach(id => { if (!keep(id)) delete reviewedOpsState[id]; });
+    Object.keys(opsBaselineDigest).forEach(id => { if (!keep(id)) delete opsBaselineDigest[id]; });
     if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
       document.querySelectorAll('[data-dec-input]').forEach(el => {
         if (!keep(String(el.dataset.decInput))) el.value = '';
