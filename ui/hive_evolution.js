@@ -171,7 +171,7 @@
     return lead.length > max ? lead.slice(0, max - 1).trimEnd() + '…' : lead;
   }
 
-  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', executing: 'ok', skipped: 'merged', pending: 'bad', revoked: 'bad' };
+  const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', executing: 'ok', reconcile: 'warn', skipped: 'merged', pending: 'bad', revoked: 'bad' };
   const OPS_TIMING_LABEL = {
     now: 'NOW',
     pre_merge: 'PRE-MERGE',
@@ -513,14 +513,20 @@
     const tldr = d.summary || firstSentence(d.context_md, 240);
     const showFullContext = Boolean(d.context_md && (!tldr || d.context_md.trim() !== tldr.trim()));
     const isAuth = d.ops_state === 'authorized';
+    const isExec = isOpsExecuting(d);
+    const authBanner = isExec
+      ? (d.status === 'discussing'
+        ? `<section class="z-ops-auth-banner"><b>Post-execution reconciliation required.</b> Linked runbook docs changed after verified execution started. Completion evidence is preserved below — verify live state before unlocking recovery.</section>`
+        : `<section class="z-ops-auth-banner"><b>Overlord execution in progress (claim locked).</b> The Overlord verified the runbook snapshot and claimed execution. Wait for <code>ops_gate_complete</code>, or unlock explicit execution recovery below after confirming live state.</section>`)
+      : isAuth
+        ? `<section class="z-ops-auth-banner"><b>Authorized for Overlord execution.</b> This gate stays blocking until the Overlord finishes executing, verifies live state, and calls <code>ops_gate_complete</code> (or you click <b>I ran it (Done)</b> below).</section>`
+        : '';
     return `<div class="z-evo-main">
       ${tldr ? `<section class="z-evo-tldr z-ops-tldr">
         <span class="z-evo-kicker">Manual Cluster / DB Operation</span>
         <div class="md">${renderMd(tldr)}</div>
       </section>` : ''}
-      ${isAuth ? `<section class="z-ops-auth-banner">
-        <b>Authorized for Overlord execution.</b> This gate stays blocking until the Overlord finishes executing, verifies live state, and calls <code>ops_gate_complete</code> (or you click <b>I ran it (Done)</b> below).
-      </section>` : ''}
+      ${authBanner}
       ${d.commands_md ? `<section class="z-evo-sec z-ops-commands">
         <h4>Runbook &amp; Commands</h4>
         ${opsCommandsHtml(d.commands_md, esc)}
@@ -701,7 +707,12 @@
     </section>`;
   }
 
-  function footerHtml(d, host, selectedOpt, opsReviewRequired) {
+  function isOpsExecuting(d) {
+    return Boolean(d && d.kind === 'ops' && d.ops_state === 'authorized'
+      && Number(d.authorized_seq || 0) > 0 && Number(d.verified_auth_seq || 0) === Number(d.authorized_seq || 0));
+  }
+
+  function footerHtml(d, host, selectedOpt, opsReviewRequired, recoveryUnlocked) {
     const { esc, ago } = host;
     const isOps = d.kind === 'ops';
     const isOpen = isGateOpen(d);
@@ -720,10 +731,33 @@
     const docDig = String(d.doc_digest || '');
     if (isOps) {
       const isAuth = d.ops_state === 'authorized';
+      const isExec = isOpsExecuting(d);
       const locked = Boolean(opsReviewRequired);
       const lockTip = opsReviewRequired && opsReviewRequired.reason === 'doc'
         ? 'Linked runbook document changed on disk — review updated runbook before authorizing or marking Done'
         : `Runbook revised (rev ${propRev}) — review updated commands before authorizing or marking Done`;
+      if (isExec) {
+        const recAttr = recoveryUnlocked ? ' data-recover-execution="1"' : '';
+        const execMsg = d.status === 'discussing'
+          ? 'Post-execution document drift detected after verified execution. Completion evidence is preserved above — unlock reconciliation after confirming live state.'
+          : 'Overlord verified the runbook snapshot and claimed execution. Normal Skip/Done/Discuss are locked while running to prevent duplicate execution.';
+        return `<div class="z-evo-foot z-ops-foot">
+          <div class="z-evo-sel-bar">
+            <span>${esc(execMsg)}</span>
+            ${!recoveryUnlocked ? '<button class="btn sm z-cmd-btn warn" data-evo-unlock-recovery="1">Unlock Execution Recovery</button>' : '<span class="chip warn">RECOVERY UNLOCKED</span>'}
+          </div>
+          <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reconciliation note for ops gate #${esc(d.id)}" placeholder="Live verification / reconciliation note…">\n${esc(draft)}</textarea>
+          <div class="dacts">
+            ${recoveryUnlocked
+              ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_transfusion.png')} Reconcile &amp; Mark Done</button>
+                 <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_neural.png')} Release Claim &amp; Discuss</button>
+                 <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_explode.png')} Release Claim &amp; Skip</button>`
+              : `<button class="btn sm z-cmd-btn ok" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
+                 <button class="btn sm z-cmd-btn" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">${img('/static/hive/sc2_neural.png')} Revoke &amp; Discuss</button>
+                 <button class="btn sm z-cmd-btn bad" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">${img('/static/hive/sc2_explode.png')} Defer / Skip</button>`}
+          </div>
+        </div>`;
+      }
       return `<div class="z-evo-foot z-ops-foot">
         ${locked ? `<div class="z-evo-sel-bar">
           <span>${esc(lockTip)}</span>
@@ -798,6 +832,7 @@
       docController: null,
       docState: null,
       opsReviewRequired: null,
+      recoveryUnlocked: false,
       lastMainSig: '',
       lastFootSig: '',
       lastHeadSig: '',
@@ -863,9 +898,9 @@
       const selRange = hadFocus ? [taPrev.selectionStart, taPrev.selectionEnd, taPrev.selectionDirection] : null;
       if (taPrev) drafts[session.id] = taPrev.value;
 
-      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.decided_at, d.revision, d.proposal_rev, d.doc_digest || '', session.opsReviewRequired ? session.opsReviewRequired.reason : '', selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
+      const footSig = JSON.stringify([d.kind, d.status, d.ops_state, d.authorized_seq || 0, d.verified_auth_seq || 0, d.decided_at, d.revision, d.proposal_rev, d.doc_digest || '', session.opsReviewRequired ? session.opsReviewRequired.reason : '', Boolean(session.recoveryUnlocked), selId, typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id)]);
       if (force || footSig !== session.lastFootSig) {
-        footEl.innerHTML = footerHtml(d, host, sel, session.opsReviewRequired);
+        footEl.innerHTML = footerHtml(d, host, sel, session.opsReviewRequired, session.recoveryUnlocked);
         session.lastFootSig = footSig;
         if (hadFocus) {
           const taNext = footEl.querySelector('[data-dec-input]');
@@ -977,6 +1012,12 @@
         render(true);
         return;
       }
+      if (ev.target.closest('[data-evo-unlock-recovery]')) {
+        ev.preventDefault();
+        session.recoveryUnlocked = true;
+        render(true);
+        return;
+      }
       if (ev.target.closest('[data-evo-ack-ops]')) {
         ev.preventDefault();
         session.opsReviewRequired = null;
@@ -1072,6 +1113,9 @@
         }
       }
       const resolved = !isGateOpen(incoming);
+      if (resolved || !isOpsExecuting(incoming) || revised || docChanged) {
+        session.recoveryUnlocked = false;
+      }
       if (resolved) {
         session.opsReviewRequired = null;
       } else if (incoming.kind === 'ops' && (revised || docChanged || o.fromConflict)) {
@@ -1162,8 +1206,10 @@
     const curState = isOps ? (freshDec.ops_state || freshDec.status) : freshDec.status;
     const msg = code === 'already_resolved'
       ? `${isOps ? 'Ops gate' : 'Decision'} already ${curState || 'resolved'} in another tab — showing the latest state.`
-      : `${isOps ? 'Runbook' : 'Proposal'} changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated details before replying.`;
-    active.applyDecision(freshDec, true, msg, { fromConflict: code !== 'already_resolved' });
+      : code === 'execution_in_progress'
+        ? 'Overlord has claimed execution of this gate — wait for ops_gate_complete or unlock explicit execution recovery below.'
+        : `${isOps ? 'Runbook' : 'Proposal'} changed (rev ${freshDec.proposal_rev || '?'}) while open — review the updated details before replying.`;
+    active.applyDecision(freshDec, true, msg, { fromConflict: code === 'revision_mismatch' });
   }
 
   function onDecided(id, saved, status) {

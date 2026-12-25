@@ -547,8 +547,18 @@
     return '<span class="chip">ADVISORY</span>';
   }
 
+  function isOpsExecuting(g) {
+    return g && g.ops_state === 'authorized' && Number(g.authorized_seq || 0) > 0
+      && Number(g.verified_auth_seq || 0) === Number(g.authorized_seq || 0);
+  }
+
   function opsStateBadge(g, esc) {
     const st = g.ops_state || 'pending';
+    if (isOpsExecuting(g)) {
+      return g.status === 'discussing'
+        ? '<span class="chip warn">RECONCILE NEEDED · CLAIM LOCKED</span>'
+        : '<span class="chip ok"><i class="pulse z-live-pulse" style="margin-top:0"></i> EXECUTING · CLAIMED</span>';
+    }
     if (st === 'authorized') return '<span class="chip ok"><i class="pulse z-live-pulse" style="margin-top:0"></i> AUTHORIZED · OVERLORD RUNNING</span>';
     if (g.status === 'discussing') return '<span class="chip warn">DISCUSSING</span>';
     if (st === 'pending') return '<span class="chip bad">NEEDS OVERMIND</span>';
@@ -560,6 +570,7 @@
     const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(g.id) ? ' disabled' : '';
     const st = g.ops_state || 'pending';
     const isAuth = st === 'authorized';
+    const isExec = isOpsExecuting(g);
     const timingLbl = OPS_TIMING_LABEL[g.ops_timing] || 'MANUAL OPS';
     const summary = decisionSummary(g);
     const segs = parseCommandSegments(g.commands_md);
@@ -593,7 +604,9 @@
     const revLockTip = docDrifted && !revChanged
       ? 'Linked runbook document changed on disk — click Inspect Updated Runbook to review before acting'
       : `Runbook revised (rev ${propRev}) — click Inspect Updated Runbook to review before acting`;
-    const acts = isAuth
+    const acts = isExec
+      ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} ${g.status === 'discussing' ? 'Inspect &amp; Reconcile' : 'Inspect Execution'}</button>`
+      : isAuth
       ? `<button class="btn sm z-cmd-btn z-evo-review-btn" data-evo-open="${esc(g.id)}">${icons.caste('overseer')} ${authDocLocked ? 'Inspect Updated Runbook' : 'Inspect Runbook'}</button>
          ${authDocLocked
            ? `<button class="btn sm z-cmd-btn ok" data-ops-rev-locked="1" data-ops-action="complete" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">${image('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`
@@ -627,7 +640,13 @@
       </div>
       ${decisionProvenanceHtml(g, host)}
       ${summary ? `<div class="z-evo-triage-sum md">${renderMarkdown(summary)}</div>` : ''}
-      ${isAuth ? '<div class="z-ops-auth-note">Authorized for Overlord execution. Gate remains blocking until Overlord runs verification and calls <code>ops_gate_complete</code> (or you mark it Done).</div>' : ''}
+      ${isExec
+        ? (g.status === 'discussing'
+          ? '<div class="z-ops-auth-note">Post-execution doc drift detected after verified execution. Click <b>Inspect &amp; Reconcile</b> to review preserved evidence and reconcile.</div>'
+          : '<div class="z-ops-auth-note">Overlord verified the runbook and claimed execution. Quick actions are locked while running — click <b>Inspect Execution</b> for details or recovery.</div>')
+        : isAuth
+          ? '<div class="z-ops-auth-note">Authorized for Overlord execution. Gate remains blocking until Overlord runs verification and calls <code>ops_gate_complete</code> (or you mark it Done).</div>'
+          : ''}
       ${changeNote}
       ${leadingProse ? `<div class="z-ops-cmd-lead md">${renderMarkdown(leadingProse)}</div>` : ''}
       ${cmdPreview ? `<div class="z-ops-cmd-box">

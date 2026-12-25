@@ -8985,6 +8985,293 @@ console.log('ROUND8_UI_OK');
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
             self.assertIn("ROUND8_UI_OK", r.stdout)
 
+    def test_manual_ops_gates_round9_sync_ver_exec_claim_reconcile_and_board_flags(self):
+        import argparse
+        import contextlib
+        import io
+        import shutil
+        import subprocess
+
+        conn = gj.db()
+        gj.ensure_hive_schema(conn)
+        orig_roots = gj.DECISION_REPO_ROOTS
+        gj.DECISION_REPO_ROOTS = (self.tmp,)
+        self.addCleanup(setattr, gj, "DECISION_REPO_ROOTS", orig_roots)
+        self.addCleanup(gj._DOC_HASH_CACHE.clear)
+
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/org/app.git"],
+                       cwd=self.repo, check=True, capture_output=True)
+        wt_r9 = self.tmp / "wt-r9"
+        subprocess.run(["git", "worktree", "add", "-b", "feat/r9", str(wt_r9)],
+                       cwd=self.repo, check=True, capture_output=True)
+        sw = gj.hive_swarm_create(conn, "sw-r9", "Round 9 swarm", repo_root=str(self.repo), overlord_session="ov-r9")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "ov-r9"
+
+        # 1. Unchanged OPEN refresh bumps sync_ver so a concurrent stale CLOSED sync_prs retries and never triggers auto_close.
+        e_sv = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('SyncVer race', 'review', 'human', ?, 'codex', 'org/app', 'feat/sv', ?, ?, ?)",
+            (gj.now() - 100, str(self.repo), gj.now() - 100, gj.now() - 100),
+        ).lastrowid
+        u_sv = "https://github.com/org/app/pull/901"
+        gj.add_pr(conn, e_sv, u_sv)
+        conn.execute("UPDATE prs SET state = 'OPEN', sync_ver = 1, pr_updated_at = ? WHERE url = ?", (gj.now(), u_sv))
+        t_sv = gj.hive_task_create(conn, "sw-r9", "SyncVer task", status="pr_open", harness="codex",
+                                   worktree=str(wt_r9), branch="feat/r9")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_sv, t_sv["id"]))
+        conn.commit()
+        g_sv = gj.hive_ops_gate_open(conn, "sw-r9", "Post merge 901", "Run", "echo 1",
+                                     ops_timing="post_merge", pr_number=901, task_id=t_sv["id"])
+
+        orig_fetch = gj.fetch_pr
+        self.addCleanup(setattr, gj, "fetch_pr", orig_fetch)
+        sync_calls = {"n": 0}
+
+        def _raced_fetch(url):
+            sync_calls["n"] += 1
+            if sync_calls["n"] == 1:
+                conn2 = gj.db()
+                try:
+                    gj.fetch_pr = lambda u: (u, {"state": "OPEN", "closedAt": None, "updatedAt": "2026-12-24T23:00:00Z"})
+                    fresh = gj._refresh_post_merge_gate_prs(conn2, sw["id"], t_sv["id"])
+                    self.assertEqual(fresh, {u_sv: "OPEN"})
+                finally:
+                    gj.fetch_pr = _raced_fetch
+                    conn2.close()
+                return url, {"state": "CLOSED", "closedAt": "2026-12-24T22:59:00Z", "updatedAt": "2026-12-24T22:59:00Z"}
+            return url, {"state": "OPEN", "closedAt": None, "updatedAt": "2026-12-24T23:01:00Z"}
+
+        gj.fetch_pr = _raced_fetch
+        ok_n, tot_n = gj.sync_prs(conn, [u_sv])
+        self.assertEqual((ok_n, tot_n), (1, 1))
+        self.assertEqual(sync_calls["n"], 2)
+        pr_sv = dict(conn.execute("SELECT state, sync_ver FROM prs WHERE url = ?", (u_sv,)).fetchone())
+        self.assertEqual(pr_sv["state"], "OPEN")
+        self.assertGreaterEqual(int(pr_sv["sync_ver"]), 3)
+        self.assertEqual(gj.auto_close(conn), [])
+        self.assertEqual(conn.execute("SELECT status FROM efforts WHERE id = ?", (e_sv,)).fetchone()[0], "review")
+        gj.hive_decision_reply(conn, g_sv["id"], "rejected", ops_action="skip", expected_revision=g_sv["revision"])
+
+        # 2 & 3. Active execution claim blocks normal Skip/Done/Discuss; post-execution doc drift preserves evidence & keeps claim locked until explicit recovery.
+        rb = wt_r9 / "RUNBOOK_R9.md"
+        rb.write_text("# Runbook R9 v1\nStep 1: migrate\n", encoding="utf-8")
+        g_ex = gj.hive_ops_gate_open(
+            conn, "sw-r9", "Claimed gate", "Apply migration",
+            commands_md="kubectl apply -f m.yaml", verify_md="kubectl get pods", current_md="v0",
+            ops_timing="now", task_id=t_sv["id"],
+            source_refs=[{"kind": "doc", "label": "RUNBOOK_R9", "ref": "RUNBOOK_R9.md"}],
+        )
+        auth_ex = gj.hive_decision_reply(conn, g_ex["id"], "approved", ops_action="authorize", expected_revision=g_ex["revision"])
+        auth_seq = auth_ex["authorized_seq"]
+
+        # 6. Stale client expected_doc_digest alone (stored_drifted=False) returns 409 WITHOUT mutating DB or revoking authorization.
+        with self.assertRaises(gj.DecisionConflictError) as cd_err:
+            gj.hive_decision_reply(
+                conn, g_ex["id"], "approved", ops_action="complete",
+                expected_revision=auth_ex["revision"], expected_doc_digest="stale-client-digest",
+            )
+        self.assertEqual(cd_err.exception.code, "revision_mismatch")
+        row_after_cd = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (g_ex["id"],)).fetchone())
+        self.assertEqual(row_after_cd["ops_state"], "authorized")
+        self.assertEqual(row_after_cd["authorized_seq"], auth_seq)
+        self.assertEqual(row_after_cd["revision"], auth_ex["revision"])
+        self.assertEqual(row_after_cd["proposal_rev"], auth_ex["proposal_rev"])
+
+        # 4. Plain `gj ops-verify` (without --json) prints the complete verified snapshot (commands, verify, current, docs).
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gj.cmd_ops_verify(argparse.Namespace(decision_id=g_ex["id"], auth_seq=auth_seq, json=False))
+        ver_out = buf.getvalue()
+        self.assertIn("=== COMMANDS ===", ver_out)
+        self.assertIn("kubectl apply -f m.yaml", ver_out)
+        self.assertIn("=== VERIFY ===", ver_out)
+        self.assertIn("kubectl get pods", ver_out)
+        self.assertIn("=== CURRENT / ROLLBACK ===", ver_out)
+        self.assertIn("=== DOC:", ver_out)
+        self.assertIn("Step 1: migrate", ver_out)
+
+        enr_claimed = gj.hive_decision_get(conn, g_ex["id"])
+        self.assertEqual(enr_claimed["verified_auth_seq"], auth_seq)
+
+        # Normal Skip, Done, and Discuss all fail with execution_in_progress while claim is active.
+        for st_try, act_try in (("rejected", "skip"), ("approved", "complete"), ("discussing", "discuss")):
+            with self.assertRaises(gj.DecisionConflictError) as ex_lock:
+                gj.hive_decision_reply(
+                    conn, g_ex["id"], st_try, ops_action=act_try,
+                    expected_revision=enr_claimed["revision"], expected_doc_digest=enr_claimed["doc_digest"],
+                )
+            self.assertEqual(ex_lock.exception.code, "execution_in_progress")
+
+        # Post-execution doc drift: ops_gate_complete preserves ops_evidence, keeps claim locked, raises post_execution_drift.
+        rb.write_text("# Runbook R9 v2 drifted after verify\n", encoding="utf-8")
+        with self.assertRaises(gj.DecisionConflictError) as pe_err:
+            gj.hive_ops_gate_complete(conn, g_ex["id"], "applied migration 42, pods Ready", expected_authorization_seq=auth_seq)
+        self.assertEqual(pe_err.exception.code, "post_execution_drift")
+        enr_pe = gj.hive_decision_get(conn, g_ex["id"])
+        self.assertEqual(enr_pe["ops_state"], "authorized")
+        self.assertEqual(enr_pe["status"], "discussing")
+        self.assertEqual(enr_pe["authorized_seq"], auth_seq)
+        self.assertEqual(enr_pe["verified_auth_seq"], auth_seq)
+        self.assertEqual(enr_pe["ops_evidence"], "applied migration 42, pods Ready")
+        self.assertEqual(enr_pe["comments"][-1]["status"], "reconcile")
+
+        # Duplicate verify remains rejected while locked.
+        with self.assertRaises(gj.DecisionConflictError) as dup_pe:
+            gj.hive_ops_gate_verify(conn, g_ex["id"], expected_authorization_seq=auth_seq)
+        self.assertEqual(dup_pe.exception.code, "already_resolved")
+
+        # Recovery with stale client digest fails 409 without mutating DB.
+        with self.assertRaises(gj.DecisionConflictError) as stale_rec:
+            gj.hive_decision_reply(
+                conn, g_ex["id"], "approved", reply="checked live", ops_action="complete",
+                expected_revision=enr_pe["revision"], expected_doc_digest="stale-digest",
+                recover_execution=True,
+            )
+        self.assertEqual(stale_rec.exception.code, "revision_mismatch")
+        self.assertEqual(conn.execute("SELECT revision FROM hive_decisions WHERE id = ?", (g_ex["id"],)).fetchone()[0], enr_pe["revision"])
+
+        # Explicit recovery with current digest reconciles cleanly and preserves both Overlord evidence and Overmind note.
+        reconciled = gj.hive_decision_reply(
+            conn, g_ex["id"], "approved", reply="verified cluster healthy", ops_action="complete",
+            expected_revision=enr_pe["revision"], expected_doc_digest=enr_pe["doc_digest"],
+            recover_execution=True,
+        )
+        self.assertEqual(reconciled["ops_state"], "completed")
+        self.assertEqual(reconciled["authorized_seq"], 0)
+        self.assertEqual(reconciled["verified_auth_seq"], 0)
+        self.assertIn("applied migration 42, pods Ready", reconciled["ops_evidence"])
+        self.assertIn("Overmind reconciliation: verified cluster healthy", reconciled["ops_evidence"])
+
+        # Also verify `--recover-execution` CLI flag releases a claimed gate into discuss.
+        g_relc = gj.hive_ops_gate_open(conn, "sw-r9", "Release claim via CLI", "Run", "echo 2", ops_timing="now")
+        a_relc = gj.hive_decision_reply(conn, g_relc["id"], "approved", ops_action="authorize", expected_revision=g_relc["revision"])
+        s_relc = gj.hive_ops_gate_verify(conn, g_relc["id"], expected_authorization_seq=a_relc["authorized_seq"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            gj.cmd_decide(argparse.Namespace(
+                decision_id=g_relc["id"], status="discussing", reply="pausing to inspect", ops_action="discuss",
+                proposal_rev=None, revision=s_relc["revision"], recover_execution=True,
+            ))
+        relc_row = dict(conn.execute("SELECT * FROM hive_decisions WHERE id = ?", (g_relc["id"],)).fetchone())
+        self.assertEqual(relc_row["ops_state"], "pending")
+        self.assertEqual(relc_row["verified_auth_seq"], 0)
+        gj.hive_decision_reply(conn, g_relc["id"], "rejected", ops_action="skip", expected_revision=relc_row["revision"])
+
+        # 5. load(), flags(), and board() emit "pre-merge ops required" instead of "approved - merge it" when pre_merge gate is active.
+        e_pm = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('PreMerge flag', 'review', 'human', ?, 'codex', 'org/app', 'feat/pm', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        u_pm = "https://github.com/org/app/pull/905"
+        gj.add_pr(conn, e_pm, u_pm)
+        conn.execute(
+            "UPDATE prs SET state = 'OPEN', review = 'APPROVED', checks = 'pass', draft = 0, auto_merge = '' WHERE url = ?",
+            (u_pm,),
+        )
+        conn.commit()
+        eff_before = next(e for e in gj.load(conn) if e["id"] == e_pm)
+        self.assertIn("#905 approved - merge it", eff_before["flags"])
+
+        g_pm = gj.hive_ops_gate_open(conn, "sw-r9", "Pre-merge migration", "Run before merge", "echo migrate",
+                                     ops_timing="pre_merge", pr_number=905)
+        eff_blocked = next(e for e in gj.load(conn) if e["id"] == e_pm)
+        self.assertIn(f"#905 pre-merge ops required (#{g_pm['id']})", eff_blocked["flags"])
+        self.assertNotIn("#905 approved - merge it", eff_blocked["flags"])
+        b_eff = next(e for e in gj.board(conn)["efforts"] if e["id"] == e_pm)
+        self.assertIn(f"#905 pre-merge ops required (#{g_pm['id']})", b_eff["flags"])
+        self.assertNotIn("#905 approved - merge it", b_eff["flags"])
+
+        gj.hive_decision_reply(conn, g_pm["id"], "rejected", ops_action="skip", expected_revision=g_pm["revision"])
+        eff_after = next(e for e in gj.load(conn) if e["id"] == e_pm)
+        self.assertIn("#905 approved - merge it", eff_after["flags"])
+
+        # 7. Quoted redirect and tee output targets are NOT pinned as inferred runbooks, while explicit source_refs ARE.
+        for fname in ("out.txt", "err.txt", "t1.txt", "t2.txt", "explicit.txt"):
+            (wt_r9 / fname).write_text(f"initial {fname}\n", encoding="utf-8")
+        g_qt = gj.hive_ops_gate_open(
+            conn, "sw-r9", "Quoted redir gate", "Run",
+            commands_md='kubectl get pods > "out.txt" 2>> \'err.txt\' | tee -a "t1.txt" \'t2.txt\'',
+            ops_timing="now", task_id=t_sv["id"],
+            source_refs=[{"kind": "doc", "label": "Explicit", "ref": "explicit.txt"}],
+        )
+        pinned_qt = json.loads(g_qt["doc_hashes_json"])
+        self.assertEqual([x["display_path"] for x in pinned_qt], ["explicit.txt"])
+        self.assertEqual([x["inferred"] for x in pinned_qt], [False])
+        gj.hive_decision_reply(conn, g_qt["id"], "rejected", ops_action="skip", expected_revision=g_qt["revision"])
+
+        # 8. UI check: executing gate hides quick card Done/Skip and locks drawer actions until Unlock Execution Recovery is clicked.
+        if shutil.which("node"):
+            ui_dir = Path(gj.__file__).resolve().parent / "ui"
+            script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const uiDir = process.argv[1];
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+const listeners = {};
+let fetchResp = null;
+const sandbox = {
+  window: { HiveUI: {} },
+  document: { activeElement: null, querySelectorAll: () => [] },
+  AbortController,
+  fetch: async () => ({ ok: true, json: async () => fetchResp }),
+  console, setTimeout, clearTimeout,
+};
+vm.createContext(sandbox);
+for (const f of ['hive_icons.js', 'hive_topology.js', 'hive_panels.js', 'hive_evolution.js']) {
+  vm.runInContext(fs.readFileSync(path.join(uiDir, f), 'utf8'), sandbox, { filename: f });
+}
+const execGate = {
+  id: 109, kind: 'ops', title: 'Claimed cluster op', summary: 'Run op', ops_timing: 'now', gate_scope: 'swarm',
+  ops_state: 'authorized', status: 'approved', authorized_seq: 7, verified_auth_seq: 7,
+  revision: 3, proposal_rev: 2, doc_digest: 'd1', created_at: 1000, commands_md: 'echo 1', swarm_name: 'sw-r9',
+  comments: [], lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] },
+};
+const reconcileGate = Object.assign({}, execGate, { id: 110, status: 'discussing', doc_drifted: true });
+const cardEl = { innerHTML: '', scrollTop: 0, contains: () => false, querySelectorAll: () => [] };
+const curData = { swarms: [], open_ops_gates: [execGate, reconcileGate], recent_ops_gates: [], open_decisions: [], recent_decisions: [], open_signals: [], reports: [], ci_failures: [], summary: {} };
+const drawerEls = {
+  '.z-evo-head': { innerHTML: '', contains: () => false },
+  '.z-evo-notice': { innerHTML: '' },
+  '.z-evo-body': { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] },
+  '.z-evo-foot-wrap': { innerHTML: '', querySelector: () => null },
+};
+const host = {
+  $: id => id === 'drawer' ? {
+    querySelector: sel => drawerEls[sel] || null,
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+  } : cardEl,
+  esc, ago: () => 'now', clip: s => s, prChip: () => '', getRepFilter: () => 'all',
+  isDecisionPending: () => false, getHiveData: () => curData, getQuery: () => '', openDrawerHtml: () => {},
+};
+sandbox.window.HiveUI.panels.renderHive(curData, '', host);
+if (!cardEl.innerHTML.includes('EXECUTING · CLAIMED') || !cardEl.innerHTML.includes('RECONCILE NEEDED · CLAIM LOCKED')) {
+  throw new Error('Missing executing/reconcile card badges: ' + cardEl.innerHTML);
+}
+if (cardEl.innerHTML.includes('data-dec-quick="1"')) {
+  throw new Error('Executing gates must not expose quick Done/Skip buttons on cards!');
+}
+fetchResp = reconcileGate;
+sandbox.window.HiveUI.evolution.open(110, host).then(() => {
+  if (!drawerEls['.z-evo-foot-wrap'].innerHTML.includes('data-ops-exec-locked="1"')
+      || !drawerEls['.z-evo-foot-wrap'].innerHTML.includes('data-evo-unlock-recovery="1"')) {
+    throw new Error('Drawer did not lock actions while execution claim active!');
+  }
+  const clickEv = {
+    preventDefault: () => {},
+    target: { closest: sel => sel === '[data-evo-unlock-recovery]' ? {} : null },
+  };
+  for (const fn of (listeners.click || [])) fn(clickEv);
+  if (!drawerEls['.z-evo-foot-wrap'].innerHTML.includes('data-recover-execution="1"')) {
+    throw new Error('Unlock Execution Recovery did not reveal recovery buttons!');
+  }
+  console.log('ROUND9_UI_OK');
+}).catch(err => { console.error(err); process.exit(1); });
+"""
+            r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
+            self.assertIn("ROUND9_UI_OK", r.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

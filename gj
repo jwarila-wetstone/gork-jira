@@ -828,7 +828,7 @@ def fetch_pr(url):
     return url, (json.loads(out) if out else None)
 
 
-def _apply_pr_sync_row_tx(conn, url, prev, d, ts, always_bump_sync_ver=True):
+def _apply_pr_sync_row_tx(conn, url, prev, d, ts):
     """Apply a fetched GitHub PR payload to an existing `prs` row.
     Returns (accepted, changed). Rejects impossible MERGED -> non-MERGED transitions."""
     prev_state = (prev["state"] or "").upper()
@@ -866,15 +866,12 @@ def _apply_pr_sync_row_tx(conn, url, prev, d, ts, always_bump_sync_ver=True):
         title, state, draft, review, checks, mergeable, auto_merge,
         float(pr_updated or 0), float(closed_at or 0), review_gate_ar,
     )
-    if changed or always_bump_sync_ver:
-        conn.execute(
-            "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
-            "auto_merge=?, review_gate_action_required=?, pr_updated_at=?, closed_at=?, "
-            "synced_at=?, sync_ver=COALESCE(sync_ver, 0) + 1 WHERE url=?",
-            (title, state, draft, review, checks, mergeable, auto_merge, review_gate_ar,
-             pr_updated, closed_at, ts, url))
-    else:
-        conn.execute("UPDATE prs SET synced_at=? WHERE url=?", (ts, url))
+    conn.execute(
+        "UPDATE prs SET title=?, state=?, draft=?, review=?, checks=?, mergeable=?, "
+        "auto_merge=?, review_gate_action_required=?, pr_updated_at=?, closed_at=?, "
+        "synced_at=?, sync_ver=COALESCE(sync_ver, 0) + 1 WHERE url=?",
+        (title, state, draft, review, checks, mergeable, auto_merge, review_gate_ar,
+         pr_updated, closed_at, ts, url))
     if changed:
         log_event(conn, prev["effort_id"], "pr_sync", state, url, {
             "draft": draft, "review": review, "checks": checks,
@@ -922,7 +919,7 @@ def sync_prs(conn, urls):
                 if base_state.get(url) != (prev["row_gen"] or "", int(prev["sync_ver"] or 0)):
                     stale.append(url)
                     continue
-                accepted, _ = _apply_pr_sync_row_tx(conn, url, prev, d, now(), always_bump_sync_ver=True)
+                accepted, _ = _apply_pr_sync_row_tx(conn, url, prev, d, now())
                 if accepted:
                     ok_urls.add(url)
             if started_tx and conn.in_transaction:
@@ -1020,8 +1017,12 @@ def load(conn, include_closed=False):
         q += " WHERE status IN ('active','review','blocked')"
     efforts = [dict(r) for r in conn.execute(q)]
     prs = {}
+    all_prs = []
     for p in conn.execute("SELECT * FROM prs ORDER BY number"):
-        prs.setdefault(p["effort_id"], []).append(dict(p))
+        pd = dict(p)
+        prs.setdefault(pd["effort_id"], []).append(pd)
+        all_prs.append(pd)
+    _attach_ops_gates_to_prs(conn, all_prs)
     for e in efforts:
         e["prs"] = prs.get(e["id"], [])
         e["resume"] = resume_cmd(e)
@@ -1048,7 +1049,10 @@ def flags(e):
             out.append(tag + "merge conflict")
         if p["review"] == "CHANGES_REQUESTED":
             out.append(tag + "changes requested")
-        if (p["review"] == "APPROVED" and p["checks"] != "fail" and not p["draft"]
+        pre_ops = [g for g in (p.get("ops_gates") or ()) if g.get("ops_timing") == "pre_merge"]
+        if pre_ops:
+            out.append(tag + "pre-merge ops required (#%d)" % pre_ops[0]["id"])
+        elif (p["review"] == "APPROVED" and p["checks"] != "fail" and not p["draft"]
                 and not p.get("auto_merge")):
             out.append(tag + "approved - merge it")
         if p["pr_updated_at"] and now() - p["pr_updated_at"] > STALE_DAYS * 86400:
@@ -1419,7 +1423,6 @@ def board(conn):
         e["last_activity"] = max(e["last_activity"], e["live"]["seen"])
         out.append(e)
     last = conn.execute("SELECT MAX(synced_at) FROM prs").fetchone()[0]
-    _attach_ops_gates_to_prs(conn, [p for e in out for p in e.get("prs") or ()])
     return {"now": now(), "synced": last or 0, "efforts": out}
 
 
@@ -4209,7 +4212,7 @@ def _refresh_post_merge_gate_prs(conn, swarm_id, task_id):
                         retry.append(u)
                     continue
                 st = (data.get("state") or "").upper()
-                accepted, changed = _apply_pr_sync_row_tx(conn, u, prev, data, ts, always_bump_sync_ver=False)
+                accepted, changed = _apply_pr_sync_row_tx(conn, u, prev, data, ts)
                 if not accepted:
                     continue
                 if changed:
@@ -5351,6 +5354,15 @@ def _build_swarm_decision_ctx(swarm, swarm_tasks):
     }
 
 
+_REDIR_OP_RE = re.compile(r"""(?:\d|&)?>>?\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|`'"()]+)""")
+_TEE_CMD_RE = re.compile(r"""\btee\b[^|;&`\n()]*""")
+
+
+def _strip_cmd_output_targets(md):
+    text = _REDIR_OP_RE.sub(" ", md or "")
+    return _TEE_CMD_RE.sub(" ", text)
+
+
 def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=False, swarm_ctx=None,
                      use_doc_cache=False, discover_inferred_docs=False):
     d = dict(row)
@@ -5700,7 +5712,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
             add_pr_number(_parse_ascii_int(m))
     if pinned_ops_docs is None:
         if d["kind"] == "ops":
-            cmd_no_redir = re.sub(r"(?:>>?|\btee\s+(?:-a\s+)?)\s*[^\s;&|`'\"]+", " ", d.get("commands_md") or "")
+            cmd_no_redir = _strip_cmd_output_targets(d.get("commands_md") or "")
             doc_corpus = "\n".join(filter(None, (
                 d.get("title"), d.get("summary"), d.get("context_md"), d.get("current_md"),
                 cmd_no_redir, d.get("options_md"), d.get("recommendation"),
@@ -6163,24 +6175,63 @@ def hive_ops_gate_complete(conn, decision_id, evidence, expected_authorization_s
         stored_docs = _parse_json_list(row["doc_hashes_json"]) if row["doc_hashes_json"] else []
         cur_docs = _ops_doc_snapshot_tx(conn, row)
         bad_doc = _unhashable_explicit_doc(cur_docs)
-        if ((stored_docs or cur_docs) and cur_docs != stored_docs) or bad_doc is not None:
-            reason = (
-                "Authorization revoked automatically: explicit runbook document %r is unreadable or exceeds the hash limit."
-                % (bad_doc.get("display_path") or bad_doc.get("raw_ref") or "")
-                if bad_doc is not None
-                else "Authorization revoked automatically: linked runbook document changed on disk."
+        already_verified = int(row["verified_auth_seq"] or 0) == exp_auth_seq
+        has_doc_drift = bool(((stored_docs or cur_docs) and cur_docs != stored_docs) or bad_doc is not None)
+        if not already_verified:
+            if has_doc_drift:
+                reason = (
+                    "Authorization revoked automatically: explicit runbook document %r is unreadable or exceeds the hash limit."
+                    % (bad_doc.get("display_path") or bad_doc.get("raw_ref") or "")
+                    if bad_doc is not None
+                    else "Authorization revoked automatically: linked runbook document changed on disk."
+                )
+                _revoke_ops_drift_tx(conn, row, cur_docs, trusted_author, reason)
+                drift_err = DecisionConflictError(
+                    "linked runbook document for ops gate #%s changed after authorization; renewed Overmind authorization is required"
+                    % did,
+                    code="revision_mismatch",
+                )
+            else:
+                raise ValueError(
+                    "ops gate #%d must pass pre-execution verification first; call ops_gate_verify "
+                    "(or `gj ops-verify %d --auth-seq %d`) and execute only the verified snapshot before completing"
+                    % (did, did, exp_auth_seq)
+                )
+        elif has_doc_drift:
+            prev_floor = max(
+                float(row["decided_at"] or 0),
+                float(row["completed_at"] or 0),
+                float(row["revoked_at"] or 0),
+                float(row["updated_at"] or 0),
+                _latest_human_event_ts(row),
             )
-            _revoke_ops_drift_tx(conn, row, cur_docs, trusted_author, reason)
+            t_rec = now()
+            if t_rec <= prev_floor:
+                t_rec = math.nextafter(prev_floor, math.inf)
+            comments = _parse_json_list(row["comments_json"])
+            _preserve_legacy_human_event(comments, row)
+            comments.append({
+                "author": trusted_author,
+                "role": "agent",
+                "status": "reconcile",
+                "ops_state": "authorized",
+                "body": "Post-execution document drift detected after verified execution; completion evidence preserved for Overmind reconciliation:\n" + clean_evidence,
+                "at": t_rec,
+            })
+            next_rev = int(row["revision"] or 1) + 1
+            next_prop = int(row["proposal_rev"] or 1) + 1
+            conn.execute(
+                "UPDATE hive_decisions SET status = 'discussing', ops_evidence = ?, comments_json = ?, "
+                "revision = ?, proposal_rev = ?, updated_at = ? WHERE id = ?",
+                (clean_evidence, json.dumps(comments, ensure_ascii=False), next_rev, next_prop, t_rec, did),
+            )
+            _bump_swarm_activity(conn, row["swarm_id"])
             drift_err = DecisionConflictError(
-                "linked runbook document for ops gate #%s changed after authorization; renewed Overmind authorization is required"
+                "linked runbook document for ops gate #%s changed after verified execution started; "
+                "completion evidence has been preserved on the gate and the execution claim remains locked "
+                "for Overmind reconciliation (do not re-execute)"
                 % did,
-                code="revision_mismatch",
-            )
-        elif int(row["verified_auth_seq"] or 0) != exp_auth_seq:
-            raise ValueError(
-                "ops gate #%d must pass pre-execution verification first; call ops_gate_verify "
-                "(or `gj ops-verify %d --auth-seq %d`) and execute only the verified snapshot before completing"
-                % (did, did, exp_auth_seq)
+                code="post_execution_drift",
             )
         else:
             prev_floor = max(
@@ -6217,9 +6268,11 @@ def hive_ops_gate_complete(conn, decision_id, evidence, expected_authorization_s
 
 
 def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_rev=None, ops_action="",
-                        expected_revision=None, expected_doc_digest=None):
+                        expected_revision=None, expected_doc_digest=None, recover_execution=False):
     ensure_hive_schema(conn)
     did = _require_pos_int(decision_id, "decision_id")
+    if not isinstance(recover_execution, bool):
+        raise ValueError("recover_execution must be a boolean")
     clean_ops_action = (ops_action or "").strip().lower()
     if clean_ops_action and clean_ops_action not in HIVE_OPS_ACTIONS:
         raise ValueError("ops_action must be one of: %s" % ", ".join(HIVE_OPS_ACTIONS))
@@ -6355,6 +6408,20 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
             else:
                 raise ValueError("unsupported ops gate transition: status=%r ops_action=%r" % (status, clean_ops_action))
 
+            exec_claimed = (
+                cur_ops_state == "authorized"
+                and int(row["authorized_seq"] or 0) > 0
+                and int(row["verified_auth_seq"] or 0) == int(row["authorized_seq"] or 0)
+            )
+            if exec_claimed and not recover_execution:
+                raise DecisionConflictError(
+                    "ops gate #%d has an active verified Overlord execution in progress (authorized_seq=%d); "
+                    "wait for ops_gate_complete or use explicit execution recovery (`--recover-execution`) "
+                    "after confirming live state"
+                    % (did, int(row["authorized_seq"] or 0)),
+                    code="execution_in_progress",
+                )
+
             next_doc_hashes_json = row["doc_hashes_json"] or ""
             if next_ops_state in ("authorized", "completed"):
                 has_stored = bool(row["doc_hashes_json"])
@@ -6363,9 +6430,16 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                 cur_digest = _doc_snapshot_digest(cur_docs)
                 stored_drifted = bool(has_stored and cur_docs != stored_docs)
                 client_drifted = bool(expected_doc_digest is not None and str(expected_doc_digest) != cur_digest)
-                doc_drifted = stored_drifted or client_drifted
                 bad_doc = _unhashable_explicit_doc(cur_docs)
-                if doc_drifted:
+                reconciling_claimed = bool(exec_claimed and recover_execution and next_ops_state == "completed")
+                verb = "authorizing" if next_ops_state == "authorized" else "completing"
+                if client_drifted and (not stored_drifted or reconciling_claimed):
+                    raise DecisionConflictError(
+                        "stale runbook digest for ops gate #%s; reload and review the latest runbook before %s"
+                        % (did, verb),
+                        code="revision_mismatch",
+                    )
+                if stored_drifted and not reconciling_claimed:
                     if cur_ops_state == "authorized":
                         _revoke_ops_drift_tx(
                             conn, row, cur_docs, "system",
@@ -6378,14 +6452,12 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                             (json.dumps(cur_docs, ensure_ascii=False), cur_rev + 1, cur_prop_rev + 1, t, did),
                         )
                         _bump_swarm_activity(conn, row["swarm_id"])
-                    verb = "authorizing" if next_ops_state == "authorized" else "completing"
-                    doc_drift_err = DecisionConflictError(
+                    break_after_tx = DecisionConflictError(
                         "linked runbook document for ops gate #%s changed on disk; reload and review before %s"
                         % (did, verb),
                         code="revision_mismatch",
                     )
-                    break_after_tx = doc_drift_err
-                elif bad_doc is not None:
+                elif bad_doc is not None and not reconciling_claimed:
                     if cur_ops_state == "authorized":
                         _revoke_ops_drift_tx(
                             conn, row, cur_docs, "system",
@@ -6393,10 +6465,10 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                             % (bad_doc.get("display_path") or bad_doc.get("raw_ref") or ""),
                             t_floor=t,
                         )
-                    verb = "authorize" if next_ops_state == "authorized" else "complete"
+                    verb_inf = "authorize" if next_ops_state == "authorized" else "complete"
                     break_after_tx = ValueError(
                         "cannot %s ops gate #%d: explicit runbook document %r is unreadable or exceeds the %d-byte hash limit"
-                        % (verb, did, bad_doc.get("display_path") or bad_doc.get("raw_ref") or "", DECISION_DOC_HASH_MAX_BYTES)
+                        % (verb_inf, did, bad_doc.get("display_path") or bad_doc.get("raw_ref") or "", DECISION_DOC_HASH_MAX_BYTES)
                     )
                 else:
                     next_doc_hashes_json = json.dumps(cur_docs, ensure_ascii=False)
@@ -6423,7 +6495,12 @@ def hive_decision_reply(conn, decision_id, status, reply="", expected_proposal_r
                 next_comp_at = t if next_ops_state == "completed" else row["completed_at"]
                 next_evidence = row["ops_evidence"] or ""
                 if next_ops_state == "completed":
-                    next_evidence = clean_reply or "Completed manually by Overmind"
+                    if exec_claimed and recover_execution and next_evidence:
+                        next_evidence = (
+                            next_evidence + ("\n\nOvermind reconciliation: " + clean_reply if clean_reply else "")
+                        )
+                    else:
+                        next_evidence = clean_reply or "Completed manually by Overmind"
                 conn.execute(
                     "UPDATE hive_decisions SET status = ?, ops_state = ?, ops_evidence = ?, overmind_reply = ?, "
                     "comments_json = ?, doc_hashes_json = ?, revision = ?, proposal_rev = ?, authorized_seq = ?, "
@@ -8681,7 +8758,8 @@ def cmd_decide(args):
         dec = hive_decision_reply(conn, args.decision_id, args.status, reply=args.reply or "",
                                   expected_proposal_rev=getattr(args, "proposal_rev", None),
                                   ops_action=getattr(args, "ops_action", "") or "",
-                                  expected_revision=getattr(args, "revision", None))
+                                  expected_revision=getattr(args, "revision", None),
+                                  recover_execution=bool(getattr(args, "recover_execution", False)))
     except ValueError as ex:
         sys.exit("gj: %s" % ex)
     if (dec.get("kind") or "design") == "ops":
@@ -8705,8 +8783,15 @@ def cmd_ops_verify(args):
     if getattr(args, "json", False):
         print(json.dumps(snap, indent=2))
         return
-    print("gj: ops gate #%d verified (authorized_seq=%d doc_digest=%s docs=%d)" % (
-        snap["id"], snap["authorized_seq"], snap["doc_digest"], len(snap["docs"])))
+    print("gj: ops gate #%d verified (rev=%d authorized_seq=%d doc_digest=%s)" % (
+        snap["id"], snap["revision"], snap["authorized_seq"], snap["doc_digest"]))
+    print("\n=== COMMANDS ===\n%s" % (snap["commands_md"] or ""))
+    if snap.get("verify_md"):
+        print("\n=== VERIFY ===\n%s" % snap["verify_md"])
+    if snap.get("current_md"):
+        print("\n=== CURRENT / ROLLBACK ===\n%s" % snap["current_md"])
+    for doc in snap.get("docs") or ():
+        print("\n=== DOC: %s (sha256=%s) ===\n%s" % (doc["display_path"], doc["sha256"], doc["content"]))
 
 
 def cmd_ops_complete(args):
@@ -10305,6 +10390,7 @@ async function submitDecision(id, status, btn) {
     if (expectedProposalRev != null) payload.expected_proposal_rev = expectedProposalRev;
     if (isOpsBefore && expectedRevision != null) payload.expected_revision = expectedRevision;
     if (isOpsBefore && expectedDocDigest !== null) payload.expected_doc_digest = expectedDocDigest;
+    if (isOpsBefore && btn && btn.dataset && btn.dataset.recoverExecution === '1') payload.recover_execution = true;
     const saved = await post('/api/decision', payload);
     savedRow = saved;
     const isOps = Boolean((saved && saved.kind === 'ops') || (existingBefore && existingBefore.kind === 'ops') || opsAction);
@@ -10416,7 +10502,9 @@ async function submitDecision(id, status, btn) {
       const itemLbl = freshDec.kind === 'ops' ? `Ops gate #${id}` : `Decision #${id}`;
       toast(code === 'already_resolved'
         ? `${itemLbl} is already ${freshDec.ops_state || freshDec.status}`
-        : `${itemLbl} was revised — review updated details first`);
+        : code === 'execution_in_progress'
+          ? `${itemLbl} has an active Overlord execution — open the gate to inspect or recover`
+          : `${itemLbl} was revised — review updated details first`);
       void refresh();
     } else {
       toast(err.message);
@@ -10677,11 +10765,15 @@ class Handler(BaseHTTPRequestHandler):
                 ops_action_val = body.get("ops_action", "")
                 if not isinstance(status_val, str) or not isinstance(reply_val, str) or not isinstance(ops_action_val, str):
                     raise ValueError("status, reply, and ops_action must be strings")
+                recover_exec = body.get("recover_execution", False)
+                if not isinstance(recover_exec, bool):
+                    raise ValueError("recover_execution must be a boolean")
                 try:
                     row = hive_decision_reply(
                         conn, did, status_val, reply=reply_val,
                         expected_proposal_rev=exp, ops_action=ops_action_val,
                         expected_revision=exp_rev, expected_doc_digest=exp_doc,
+                        recover_execution=recover_exec,
                     )
                 except DecisionConflictError as ex:
                     return self.send(409, json.dumps({
@@ -11338,6 +11430,7 @@ def main(argv=None):
     p.add_argument("--proposal-rev", type=int, default=None, help="expected proposal_rev (required when decision has been revised)")
     p.add_argument("--revision", type=int, default=None, help="expected decision revision (required when ops gate has revision > 1)")
     p.add_argument("--ops-action", choices=HIVE_OPS_ACTIONS, default="", help="ops gate action: authorize|complete|skip|discuss")
+    p.add_argument("--recover-execution", action="store_true", help="explicitly release/reconcile an active verified Overlord execution claim")
     p.set_defaults(fn=cmd_decide)
 
     p = sub.add_parser("ops-verify", help="Pre-execution verification of an authorized Manual Ops Gate and its runbook snapshot")
