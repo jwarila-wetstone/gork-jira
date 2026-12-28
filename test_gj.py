@@ -3037,6 +3037,23 @@ const footDraft = () => (footHtml().match(/<textarea[^>]*>\n?([^<]*)/) || ['', '
   sandbox.closeDrawer();
   draftEl = null;
 
+  // Host PR chips: compact symbols for Efforts, words for the Hive (opt-in object only), accessible name on both
+  const prSample = { number: 4313, state: 'OPEN', checks: 'fail', mergeable: 'CONFLICTING', url: 'https://x/4313', title: 'Cache',
+    ops_gates: [{ id: 7, ops_timing: 'pre_merge', ops_state: 'pending', title: 'Drain' }] };
+  const symChip = sandbox.HiveHost.prChip(prSample), wordChip = sandbox.HiveHost.prChip(prSample, { words: true });
+  if (!symChip.includes('>#4313 ✕ conflict<') || !symChip.includes('>⚠ PRE-MERGE OPS #7<')) throw new Error('Efforts PR chip changed: ' + symChip);
+  if (!wordChip.includes('>#4313 checks failed · conflict<') || !wordChip.includes('>pre-merge ops #7<')
+      || !wordChip.includes('aria-label="PR #4313, checks failed, conflict: Cache"')) throw new Error('Hive worded PR chip wrong: ' + wordChip);
+  if ([prSample].map(sandbox.HiveHost.prChip)[0] !== symChip) throw new Error('Array.map index must not switch PR chips to words');
+  // Hive tab: one crest and only the combined open count; Tools/Activity header controls exist
+  const tabSum = sandbox.HiveHost.getHiveData().summary;
+  const tabOpen = (tabSum.open_ops_gates || 0) + (tabSum.open_decisions || 0) + (tabSum.open_signals || 0);
+  const tabBadge = (els.hivetab.innerHTML.match(/<span class="bdg"[^>]*>(\d+)<\/span>/) || [])[1];
+  if (!els.hivetab.innerHTML.includes('sc2_zerg_crest.png') || (tabOpen ? tabBadge !== String(tabOpen) : tabBadge !== undefined)) {
+    throw new Error('Hive tab identity/badge wrong (' + tabOpen + ' open): ' + els.hivetab.innerHTML);
+  }
+  if (!page.includes('id="toolsbtn"') || !page.includes('id="actbtn"') || !page.includes('id="toolmenu"')) throw new Error('header Tools/Activity controls missing');
+
   // Switching back to Efforts removes .on from #hive and .off from #board (safe even if hive.css 404s)
   await click('[data-view]', { view: 'efforts' });
   if (els.hive.classes.has('on')) throw new Error('#hive still has .on after switching to efforts');
@@ -3106,7 +3123,8 @@ for (const [kind, c] of Object.entries(kinds)) {
     ok(dec.includes(`src="${url}" width="18" height="18" alt="" aria-hidden="true" loading="lazy"`) && !dec.includes('title='), 'decorative caste ' + k + ': ' + dec);
     const pu = '/static/hive/sc2_portrait_' + (PORTRAITS[c] || 'larva') + '.gif';
     eq(icons.portraitUrl(k), pu, 'portraitUrl ' + k);
-    eq(icons.portrait(k), `<span class="z-portrait-box"><img class="z-portrait-img" src="${pu}" width="56" height="56" alt="${t}" title="${t}" decoding="async"><span class="z-portrait-scanline" aria-hidden="true"></span></span>`, 'portrait ' + k);
+    // One carapace frame, no CRT scanline overlay.
+    eq(icons.portrait(k), `<span class="z-portrait-box"><img class="z-portrait-img" src="${pu}" width="56" height="56" alt="${t}" title="${t}" decoding="async"></span>`, 'portrait ' + k);
   }
 }
 
@@ -3139,7 +3157,7 @@ const pBox = icons.portrait('codex', { size: 64, class: 'lg working" onload="x',
 ok(pBox.startsWith('<span class="z-portrait-box lg working onloadx"><img class="z-portrait-img" src="/static/hive/sc2_portrait_hydralisk.gif" width="64" height="64" alt="&lt;b&gt;&quot;Hydra&quot;&lt;/b&gt;"'), 'portrait opts: ' + pBox);
 ok(!pBox.includes('onload="') && !pBox.includes('<b>'), 'portrait XSS leaked: ' + pBox);
 const pDec = icons.portrait('overlord', { size: '54" onerror="x', cls: 'sm stalled', title: '' });
-eq(pDec, '<span class="z-portrait-box sm stalled"><img class="z-portrait-img" src="/static/hive/sc2_portrait_overlord.gif" width="56" height="56" alt="" aria-hidden="true" decoding="async"><span class="z-portrait-scanline" aria-hidden="true"></span></span>', 'decorative portrait');
+eq(pDec, '<span class="z-portrait-box sm stalled"><img class="z-portrait-img" src="/static/hive/sc2_portrait_overlord.gif" width="56" height="56" alt="" aria-hidden="true" decoding="async"></span>', 'decorative portrait');
 
 // SC2 ability glyphs render crisp HotS <img> icons, decorative unless titled
 const ABILITY = { inspect: 'sc2_overseer.png', kill: 'sc2_explode.png', skull: 'sc2_explode.png', promote: 'sc2_boost.png',
@@ -3268,9 +3286,12 @@ const strip = topo.renderSupplyStrip({ id: 2, name: 'hive', max_supply: 10, acti
 if ((strip.match(/class="z-pip /g) || []).length !== 10) throw new Error('expected 10 pips');
 if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
 
-// Freshness chips pause calmly (no warn/bad overdue alarm) when report_gate skips reports or swarm is non-active
+// Supply grid hides zero brood counts and carries no freshness chips (those moved to Team details)
+if (strip.includes('z-fresh') || strip.includes('0 blocked') || strip.includes('larvae')) throw new Error('supply grid should only list nonzero brood counts: ' + strip);
+
+// Freshness chips (Team details) pause calmly (no warn/bad overdue alarm) when report_gate skips reports or swarm is non-active
 const oldTs = Math.floor(Date.now() / 1000) - 6 * 3600;
-const pausedStrip = topo.renderSupplyStrip({
+const pausedStrip = topo.renderTeamVitals({
   id: 3, name: 'parked', max_supply: 10, active_supply: 0, status: 'active', tasks: [],
   last_report_at: oldTs, last_meta_at: 0,
   report_gate: { waiting_on_overmind: true, skip_hourly: true, skip_meta: true, reason: 'waiting on Overmind (1 open decision); no changes since last report' },
@@ -3281,14 +3302,14 @@ if (!pausedStrip.includes('chip z-fresh paused') || !pausedStrip.includes('1h re
 if (pausedStrip.includes('z-fresh bad') || pausedStrip.includes('z-fresh warn')) {
   throw new Error('paused freshness chip should not alarm warn/bad: ' + pausedStrip);
 }
-const doneStrip = topo.renderSupplyStrip({
+const doneStrip = topo.renderTeamVitals({
   id: 4, name: 'finished', max_supply: 10, active_supply: 0, status: 'done', tasks: [],
   last_report_at: oldTs, last_meta_at: oldTs,
 });
 if (!doneStrip.includes('chip z-fresh paused') || doneStrip.includes('z-fresh bad')) {
   throw new Error('done swarm freshness chip should be paused, not overdue: ' + doneStrip);
 }
-const activeOverdueStrip = topo.renderSupplyStrip({
+const activeOverdueStrip = topo.renderTeamVitals({
   id: 5, name: 'running', max_supply: 10, active_supply: 1, status: 'active', tasks: [tasks[0]],
   last_report_at: oldTs, last_meta_at: oldTs,
   report_gate: { waiting_on_overmind: false, skip_hourly: false, skip_meta: false, reason: '' },
@@ -3432,6 +3453,207 @@ console.log('OK');
 """
         p = subprocess.run([node, "-e", script, str(HERE / "ui" / "hive_icons.js"), str(HERE / "ui" / "hive_panels.js")],
                            capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
+
+    def test_hive_multi_team_roster_queue_disclosures_scope_and_motion(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const fs = require('fs'), vm = require('vm');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ok = (cond, msg) => { if (!cond) throw new Error(msg); };
+let reduced = false;
+const mqFns = [], docHooks = {};
+let query = '', data = null;
+const hiveEl = { innerHTML: '', scrollTop: 0, querySelectorAll: () => [], contains: () => true };
+const host = {
+  esc, ago: () => '5m', $: () => hiveEl, getRepFilter: () => 'all', getQuery: () => query, getHiveData: () => data,
+  isDecisionPending: () => false,
+  prChip: (p, o) => `<a class="chip" href="u">#${p.number}${o && o.words ? ' worded' : ' symbols'}</a>`,
+};
+const sandbox = {
+  console,
+  window: { HiveHost: host, matchMedia: () => ({ get matches() { return reduced; }, addEventListener: (n, fn) => mqFns.push(fn) }) },
+  document: { activeElement: null, querySelectorAll: () => [], addEventListener: (n, fn) => { (docHooks[n] ||= []).push(fn); } },
+};
+for (const f of ['hive_icons.js', 'hive_topology.js', 'hive_panels.js']) vm.runInNewContext(fs.readFileSync(process.argv[1] + '/' + f, 'utf8'), sandbox);
+const panels = sandbox.window.HiveUI.panels;
+const html = () => hiveEl.innerHTML;
+const render = () => panels.renderHive(data, query, host);
+// handleClick with a target whose closest() answers only one selector, like a real click on that control
+const clickOn = (sel, dataset, expanded) => panels.handleClick({ target: { closest: s => s === sel ? { dataset, getAttribute: () => (expanded ? 'true' : 'false') } : null } }, host);
+const toggle = (key) => clickOn('[data-hive-toggle]', { hiveToggle: key }, html().includes(`data-hive-toggle="${key}" aria-expanded="true"`));
+const fire = () => mqFns.forEach(fn => fn());
+
+const task = (id, status, extra) => Object.assign({ id, title: 'Task ' + id, status, harness: 'claude', assignee: 'd' + id, priority: 0, updated_at: 100 + id, prs: [], live: {} }, extra || {});
+const team = (id, name, status, tasks, extra) => Object.assign({ id, name, status, max_supply: 10, active_supply: tasks.filter(t => ['claimed', 'in_progress'].includes(t.status)).length, tasks, open_signals: [], open_decisions: [], open_ops_gates: [], stats: { counts_by_status: {}, completed_24h: 0 } }, extra || {});
+const gate7 = { id: 7, kind: 'ops', title: 'Verify cache drained', swarm_id: 5, swarm_name: 'tile delivery', ops_state: 'pending', status: 'open', ops_timing: 'pre_merge', gate_scope: 'task', task_id: 40, revision: 1, proposal_rev: 1, created_at: 100, commands_md: 'atlas leases', comments: [], lineage: { tasks: [], prs: [], docs: [], urls: [], commits: [] } };
+const gate9 = { id: 9, kind: 'ops', title: 'Claimed op', swarm_id: 3, swarm_name: 'hygiene', ops_state: 'authorized', status: 'approved', authorized_seq: 2, verified_auth_seq: 2, ops_timing: 'now', gate_scope: 'swarm', revision: 2, proposal_rev: 1, created_at: 90, commands_md: 'echo', comments: [], lineage: {} };
+const dec5 = { id: 5, kind: 'design', title: 'Cache expiry', swarm_id: 5, swarm_name: 'tile delivery', status: 'open', created_at: 120, comments: [], context_md: 'ctx <b>' };
+const dec6 = { id: 6, kind: 'design', title: 'Duplicate IDs', swarm_id: 6, swarm_name: 'survey ingestion', status: 'open', created_at: 130, comments: [] };
+const dec8 = { id: 8, kind: 'design', title: 'Waiting on Overlord', swarm_id: 6, swarm_name: 'survey ingestion', status: 'discussing', created_at: 80, comments: [{ author: 'Overmind', role: 'human', body: 'Please revise' }] };
+const sig11 = { id: 11, kind: 'ESCALATE', from_agent: 'upload', to_agent: ' Overmind ', swarm_id: 6, swarm_name: 'survey ingestion', task_id: 44, body: 'Old manifest clients', created_at: 110 };
+const sig12 = { id: 12, kind: 'BLOCKED', from_agent: 'cutover', to_agent: 'overlord', swarm_id: 5, swarm_name: 'tile delivery', task_id: 40, body: 'Held for lease check', created_at: 105 };
+const sig13 = { id: 13, kind: 'QUEEN_FIX', from_agent: 'drone', to_agent: 'queen', swarm_id: 3, swarm_name: 'hygiene', body: 'Flaky lint', created_at: 104 };
+const base = () => ({
+  summary: { total_supply: 4, max_supply: 50, open_ops_gates: 2, open_decisions: 3, open_signals: 3, unread_reports: 3, merge_gate_prs: 11 },
+  swarms: [
+    team(5, 'tile delivery', 'active', [task(40, 'blocked', { blocker: 'lease' }), task(39, 'in_progress', { live: { state: 'working', pid_alive: true } }), task(42, 'pr_open', { prs: [{ number: 4313, state: 'OPEN', checks: 'fail', mergeable: 'CONFLICTING' }] })], { open_decisions: [dec5], open_ops_gates: [gate7] }),
+    team(6, 'survey ingestion', 'active', [task(45, 'in_progress', { live: { state: 'stalled' } }), task(44, 'in_progress', { harness: '' })]),
+    team(4, 'hive-ux-clean', 'active', [task(36, 'in_progress'), task(37, 'in_progress')]),
+    team(3, 'hygiene', 'active', [task(22, 'pr_open', { prs: [{ number: 4107, state: 'OPEN', mergeable: 'CONFLICTING' }] })]),
+    team(2, 'live pipelines', 'active', [task(35, 'done')]),
+    team(8, 'archive crew', 'paused', [task(60, 'queued', { title: 'Replay the paused import' })]),
+    team(1, 'hive', 'done', [task(9, 'done')]),
+  ],
+  open_ops_gates: [gate9, gate7],
+  open_decisions: [dec5, dec6, dec8],
+  open_signals: [sig11, sig12, sig13],
+  recent_ops_gates: [{ id: 4, kind: 'ops', title: 'Transfer GIS loader', ops_state: 'completed', status: 'approved', swarm_name: 'live pipelines', created_at: 10 }],
+  recent_decisions: [{ id: 3, title: 'Milestone 4', status: 'approved', swarm_name: 'live pipelines', decided_at: 20 }],
+  reports: [
+    { id: 1, kind: 'queen_patrol', author: 'Queen', swarm_id: null, swarm_name: '', summary_md: 'Global queen patrol', created_at: 300 },
+    { id: 2, kind: 'hourly', author: 'overlord', swarm_id: 5, swarm_name: 'tile delivery', summary_md: 'Tile hourly [PR #4313](https://x/y)', created_at: 290 },
+    { id: 3, kind: 'hourly', author: 'overlord', swarm_id: 6, swarm_name: 'survey ingestion', summary_md: 'Survey hourly', created_at: 280 },
+  ],
+  ci_failures: [{ check_name: 'lint', failures: 4, efforts: 2, latest: 100 }, { check_name: 'unit', failures: 2, efforts: 1, latest: 90 }, { check_name: 'e2e', failures: 1, efforts: 1, latest: 80 }, { check_name: 'judge', failures: 1, efforts: 1, latest: 70 }],
+});
+data = base();
+render();
+
+// --- Roster: stable alphabetical order within status, first-load focus, exceptions, folded inactive teams
+const order = [...html().matchAll(/data-hive-team="(\d+)"/g)].map(m => m[1]);
+ok(order.join(',') === '4,3,2,6,5', 'roster order should be alphabetical active teams, inactive folded: ' + order);
+ok(html().includes('data-hive-team="5" aria-current="true"'), 'first load should focus the team with the highest-ranked human item (tile delivery)');
+ok(/data-hive-team="5"[^]*?2 for you<\/span>[^]*?z-ex bad">conflict</.test(html()), 'tile delivery should read 2 for you · conflict (blocking gate already counted)');
+ok(/data-hive-team="6"[^]*?2 for you<\/span>[^]*?z-ex warn">stalled</.test(html()), 'survey ingestion should read 2 for you · stalled');
+ok(html().includes('data-hive-toggle="roster:paused" aria-expanded="false"') && html().includes('data-hive-toggle="roster:done" aria-expanded="false"'), 'paused and done teams fold under count disclosures');
+ok(!html().includes('data-hive-team="8"'), 'folded paused team should stay out of the roster until revealed');
+ok(html().includes('<optgroup label="Active">') && html().includes('<optgroup label="Paused">') && html().includes('<optgroup label="Done">'), 'phone team select needs Active/Paused/Done optgroups');
+// A deliberate choice wins; new urgent work elsewhere never auto-switches the team
+ok(clickOn('[data-hive-team]', { hiveTeam: '4' }), 'roster click handled');
+ok(html().includes('data-hive-team="4" aria-current="true"') && html().includes('id="z-team-title" tabindex="-1" data-focus-head>hive-ux-clean'), 'roster click selects hive-ux-clean');
+data.open_ops_gates.push(Object.assign({}, gate7, { id: 70, swarm_id: 3, swarm_name: 'hygiene', status: 'discussing', ops_state: 'authorized', authorized_seq: 5, verified_auth_seq: 5 }));
+render();
+ok(html().includes('data-hive-team="4" aria-current="true"'), 'new reconciliation work must not auto-switch the chosen team');
+data.open_ops_gates.pop();
+// Native select change
+docHooks.change.forEach(fn => fn({ target: { matches: s => s === '#hive [data-hive-team-select]', value: '6' } }));
+ok(html().includes('data-hive-team="6" aria-current="true"'), 'select change should switch the team');
+// Removed team falls back to the first-load pick
+data.swarms = data.swarms.filter(s => s.id !== 6);
+render();
+ok(html().includes('data-hive-team="5" aria-current="true"'), 'removed team should fall back to the automatic pick');
+data = base();
+render();
+
+// --- Search across the whole roster: temporary focus, reveal matching inactive team, clear restores
+query = 'paused import';
+render();
+ok(html().includes('archive crew') && html().includes('aria-current="true"') && /data-hive-team="8"[^>]*aria-current="true"/.test(html()), 'query should reveal and temporarily focus the matching paused team');
+ok(html().includes('1 team matches') && html().includes('no matches'), 'roster should show matching team counts');
+ok((html().match(/class="dec z-dec-triage/g) || []).length >= 4, 'queue keeps global alerts visible under a query');
+query = 'zz-nothing';
+render();
+ok(html().includes('No teams, Drones or signals match'), 'no-match state must differ from an empty team');
+query = '';
+render();
+ok(html().includes('data-hive-team="5" aria-current="true"') && !html().includes('data-hive-team="8"'), 'clearing the query restores the previous team and folds');
+
+// --- Unified triage: Needs Overmind, With Overlord, History
+const human = [...html().split('id="zq-agent"')[0].matchAll(/class="dec z-dec-triage[^"]* z-q-row (ops|signal|design) human[^"]*" data-dec-id="(\d+)"/g)].map(m => m[1] + m[2]);
+ok(human.join(',') === 'ops7,signal11,design5,design6', 'Needs Overmind ranking: pending ops, human signal, designs oldest first: ' + human);
+ok(html().includes('Needs Overmind <span class="z-q-n">4</span>') && html().includes('With Overlord <span class="z-q-n">4</span>'), 'queue totals: 4 human items; claimed gate, design awaiting Overlord and two agent signals with Overlord');
+const agentRegion = html().split('id="zq-agent"')[1].split('z-q-history')[0];
+ok(/^ hidden>/.test(agentRegion), 'With Overlord starts collapsed');
+ok(agentRegion.includes('EXECUTING · CLAIMED') && agentRegion.includes('owner unknown (queen)') && agentRegion.includes('awaiting Overlord'), 'agent rows keep explicit owner and state');
+ok(html().includes('1 claimed execution') && html().includes('1 blocks a team'), 'persistent warning shows claimed execution and team block while collapsed');
+ok(!agentRegion.includes('data-dec-quick="1" data-id="9"'), 'claimed execution exposes no quick actions');
+ok(html().includes('id="zq-ops-7" hidden>') && html().split('id="zq-ops-7"')[1].includes('data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1"'), 'guarded quick actions live inside the collapsed Details region');
+ok(html().includes('data-evo-open="7">Review</button>'), 'each human row has one direct Review action');
+// Per-team copies are never concatenated: #5 appears once though it is also in swarms[].open_decisions
+ok((html().match(/data-dec-id="5"/g) || []).length === 1, 'decision #5 rendered once');
+toggle('queue:agent');
+ok(/id="zq-agent">/.test(html()) && html().includes('With Overlord · 1 ops gate · 2 signals · 1 design'), 'With Overlord expands with a breakdown: ' + (html().match(/With Overlord · [^<]*/) || [''])[0]);
+ok(html().includes('id="zq-history" hidden>') && html().includes('z-evo-history collapsed'), 'History starts hidden with collapsed groups');
+toggle('queue:history');
+toggle('evo-history');
+toggle('ops-history');
+ok(html().includes('id="zq-history">') && html().includes('data-evo-open="3"') && html().includes('data-evo-open="4"'), 'History reveals recent decisions and ops gates');
+// Limits: rows past the 4th carry the desktop hide class
+data.open_decisions.push(Object.assign({}, dec6, { id: 16, created_at: 140 }));
+render();
+ok(/z-q-row design human z-q-over4 z-q-over2" data-dec-id="16"/.test(html()) && html().includes('Show all 5'), 'fifth human row is beyond the desktop limit with Show all 5');
+data = base();
+// Zero open items: one All clear row that still opens History
+data.open_ops_gates = []; data.open_decisions = []; data.open_signals = [];
+render();
+ok(html().includes('z-queue clear') && html().includes('>All clear</h2>') && html().includes('data-hive-toggle="queue:history"'), 'zero open items collapse to All clear · History');
+data = base();
+render();
+
+// --- Team disclosures: closed by default, Supply and Topology mutually exclusive, no SVG while closed
+ok(!html().includes('z-topo-svg') && !html().includes('class="z-pips'), 'Supply and Topology closed by default');
+ok(html().includes('data-hive-toggle="supply:5" aria-expanded="false">Supply <b>1/10</b>'), 'Supply disclosure is labeled with occupancy');
+toggle('topo:5');
+ok(html().includes('<svg class="z-topo-svg"') && html().includes('class="btn sm z-topo-close" data-hive-toggle="topo:5"'), 'Topology opens one map with a close control');
+toggle('supply:5');
+ok(!html().includes('z-topo-svg') && (html().match(/class="z-pip /g) || []).length === 10, 'Supply closes Topology and shows the 10-slot grid');
+toggle('topo:5');
+ok(html().includes('z-topo-svg') && !html().includes('class="z-pips'), 'Topology closes Supply');
+toggle('topo:5');
+ok(!html().includes('z-topo-svg'), 'closing Topology unmounts the SVG');
+toggle('details:5');
+ok(html().includes('chip z-fresh') && html().includes('z-team-details'), 'Team details shows report freshness');
+toggle('details:5');
+// Pool rows: worded PR truth, gate link, words for state
+ok(html().includes('#4313 worded') && !html().includes('symbols'), 'Pool rows ask host.prChip for words');
+ok(html().includes('data-evo-open="7" title="Manual Ops Gate #7: Verify cache drained">Gate #7</button>'), 'blocked task links to its local gate');
+
+// --- Activity switch: Reports+Queen replace the Pool, roster click returns to the Pool
+clickOn('[data-hive-toggle]', { hiveToggle: 'activity' }, false);
+ok(html().startsWith('<div class="z-shell act-on">') && panels.activityOpen(), 'Activity switch on');
+clickOn('[data-hive-team]', { hiveTeam: '5' });
+ok(!html().startsWith('<div class="z-shell act-on">'), 'roster click returns to the Pool');
+
+// --- Reports scope: All teams by default (teamless Queen included), explicit team mode tracks the roster
+const repText = () => html().split('class="panel z-reports"')[1].split('class="panel z-telemetry"')[0];
+ok(repText().includes('aria-pressed="true">All teams') && repText().includes('Global queen patrol'), 'Reports default to All teams with the teamless Queen report');
+ok(repText().includes('Tile hourly PR #4313') && !repText().includes('](https'), 'report previews show link labels, not raw Markdown');
+clickOn('[data-hive-scope]', { hiveScope: 'team' });
+ok(repText().includes('aria-pressed="true">Selected team') && repText().includes('Tile hourly') && !repText().includes('Global queen patrol') && !repText().includes('Survey hourly'), 'team scope shows only the selected team');
+ok(repText().includes('Showing tile delivery only'), 'team scope is labeled');
+clickOn('[data-hive-team]', { hiveTeam: '6' });
+ok(repText().includes('Survey hourly') && !repText().includes('Tile hourly'), 'explicit team scope tracks the new roster selection');
+clickOn('[data-hive-scope]', { hiveScope: 'all' });
+ok(repText().includes('Global queen patrol') && repText().includes('Tile hourly'), 'All teams restores every report');
+clickOn('[data-hive-team]', { hiveTeam: '5' });
+
+// --- Queen telemetry: top three checks, plain values
+const queen = html().split('class="panel z-telemetry"')[1];
+ok((queen.match(/<tr><th scope="row" class="z-ci-name"/g) || []).length === 3 && queen.includes('All 4 checks and team throughput'), 'Queen shows the three most frequent checks and discloses the rest');
+
+// --- Reduced motion: static art at first render and on change, including fallbacks and SVG images
+const icons = sandbox.window.HiveUI.icons;
+data.swarms[1].active_supply = 2;
+clickOn('[data-hive-team]', { hiveTeam: '6' });
+toggle('supply:6');
+ok(html().includes('sc2_portrait_overlord.gif') && html().includes('z-still-twin') && html().includes('sc2_cocoon.gif'), 'animated portrait and cocoon slot render without reduced motion');
+reduced = true; fire();
+ok(!/\.gif/.test(html()), 'reduced motion swaps every GIF in the Hive for a static PNG on change');
+ok(icons.casteUrl('supply') === '/static/hive/sc2_overlord.png' && icons.casteUrl('creep') === '/static/hive/sc2_gen_creep.png' && icons.casteUrl('unknown') === '/static/hive/sc2_pool.png', 'static caste fallbacks');
+ok(icons.portrait('codex').includes('sc2_hydralisk.png') && icons.portrait('codex').includes('still'), 'portraits go static');
+toggle('supply:6'); toggle('topo:6');
+ok(html().includes('<svg class="z-topo-svg"') && !/\.gif/.test(html()), 'SVG images are static under reduced motion');
+reduced = false; fire();
+ok(html().includes('sc2_portrait_overlord.gif') && icons.portraitUrl('overlord').endsWith('.gif'), 'animation returns when the preference is lifted');
+console.log('OK');
+"""
+        p = subprocess.run([node, "-e", script, str(HERE / "ui")], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(p.stdout.strip(), "OK")
 
@@ -8033,8 +8255,10 @@ if (!fakeEl.innerHTML.includes('Pause CronJob in GKE Console')) {
 if (fakeEl.innerHTML.includes('data-hive-act="copy"') || fakeEl.innerHTML.includes('kubectl rollout undo')) {
   throw new Error('rollback block was surfaced as primary Copy on ops card: ' + fakeEl.innerHTML);
 }
-if (!fakeEl.innerHTML.includes('Inspect Runbook')) {
-  throw new Error('missing Inspect Runbook guidance for mixed prose+rollback runbook');
+// Guidance points at the row's single Review action (it opens the complete runbook in the drawer).
+if (!fakeEl.innerHTML.includes('open <b>Review</b> to follow the steps and copy each block in order')
+    || !fakeEl.innerHTML.includes('data-evo-open="96">Review</button>')) {
+  throw new Error('missing Review guidance for mixed prose+rollback runbook: ' + fakeEl.innerHTML);
 }
 console.log('ROUND5_UI_OK');
 """

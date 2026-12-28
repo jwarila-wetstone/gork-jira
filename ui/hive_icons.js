@@ -3,10 +3,14 @@
  *
  *   HiveUI.icons.caste(kind, opts)     -> <img> HotS unit / structure icon (harness names map to castes)
  *   HiveUI.icons.casteUrl(kind)        -> static URL of that icon
- *   HiveUI.icons.portrait(kind, opts)  -> animated 3D unit portrait in a .z-portrait-box console window
+ *   HiveUI.icons.portrait(kind, opts)  -> animated 3D unit portrait in a .z-portrait-box carapace frame
  *   HiveUI.icons.portraitUrl(kind)     -> static URL of that portrait GIF
  *   HiveUI.icons.glyph(name, opts)     -> HotS ability icon (inspect, kill, promote, ...) or vector UI glyph
  *   HiveUI.icons.label(kind)           -> plain-text display label; callers must escape it
+ *
+ * Reduced motion: CSS cannot stop a GIF, so while prefers-reduced-motion is on every animated asset
+ * (portraits, cocoon, supply, creep) resolves to a static HotS PNG here, at the URL source. Callers that
+ * cache markup re-render through HiveUI.motion.onChange(fn). HiveUI.motion = { reduced(), onChange(fn) }.
  *
  * opts: size (px; a bare number works too), width / height (override size), title (tooltip +
  *       accessible name; '' marks the icon decorative), class / cls (extra class tokens),
@@ -99,6 +103,50 @@
     queen_patrol: 'queen',
     daily_sweep: 'defiler',
   };
+
+  // Static stand-ins while prefers-reduced-motion is on. Every animated file maps to real HotS art:
+  // Overlords provide supply, Generate Creep spreads creep, and an idle slot reads as the Spawning Pool.
+  const STATIC_FILES = {
+    'sc2_cocoon.gif': 'sc2_pool.png',
+    'sc2_supply.gif': 'sc2_overlord.png',
+    'sc2_creep.gif': 'sc2_gen_creep.png',
+    'sc2_portrait_overlord.gif': 'sc2_overlord.png',
+    'sc2_portrait_drone.gif': 'sc2_drone.png',
+    'sc2_portrait_hydralisk.gif': 'sc2_hydralisk.png',
+    'sc2_portrait_zergling.gif': 'sc2_zergling.png',
+    'sc2_portrait_queen.gif': 'sc2_queen.png',
+    'sc2_portrait_overseer.gif': 'sc2_overseer.png',
+    'sc2_portrait_infestor.gif': 'sc2_infestor.png',
+    'sc2_portrait_larva.gif': 'sc2_pool.png',
+  };
+
+  // ---- prefers-reduced-motion: read at render time and re-render on change
+  const motionListeners = [];
+  let motionQuery;
+  function motionMedia() {
+    if (motionQuery !== undefined) return motionQuery;
+    motionQuery = null;
+    try {
+      if (typeof window.matchMedia === 'function') motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)') || null;
+    } catch (e) { motionQuery = null; }
+    const fire = () => motionListeners.slice().forEach(fn => { try { fn(reduced()); } catch (e) { /* keep notifying */ } });
+    if (motionQuery && typeof motionQuery.addEventListener === 'function') motionQuery.addEventListener('change', fire);
+    else if (motionQuery && typeof motionQuery.addListener === 'function') motionQuery.addListener(fire);
+    return motionQuery;
+  }
+  function reduced() {
+    const m = motionMedia();
+    return Boolean(m && m.matches);
+  }
+  function onMotionChange(fn) {
+    if (typeof fn === 'function' && !motionListeners.includes(fn)) motionListeners.push(fn);
+    motionMedia();
+  }
+  HiveUI.motion = { reduced, onChange: onMotionChange };
+
+  function still(file) {
+    return reduced() && has(STATIC_FILES, file) ? STATIC_FILES[file] : file;
+  }
 
   // HotS command-card ability icons.
   const ABILITY_FILES = {
@@ -220,12 +268,12 @@
   }
 
   function casteUrl(kind) {
-    return BASE + CASTE_FILES[resolve(kind)];
+    return BASE + still(CASTE_FILES[resolve(kind)]);
   }
 
   function portraitUrl(kind) {
     const k = resolve(kind);
-    return BASE + (has(PORTRAIT_FILES, k) ? PORTRAIT_FILES[k] : PORTRAIT_FILES.unknown);
+    return BASE + still(has(PORTRAIT_FILES, k) ? PORTRAIT_FILES[k] : PORTRAIT_FILES.unknown);
   }
 
   function caste(kind, opts) {
@@ -235,21 +283,23 @@
     return inSvg(o) ? svgImage(casteUrl(k), o, cls, 18, label(kind)) : img(casteUrl(k), o, cls, 18, label(kind), true);
   }
 
-  // The portrait GIF sits in a carapace bezel with a CRT scanline overlay; state classes
-  // (sm / lg, working / blocked / stalled, ...) arrive through opts.class.
+  // The portrait sits in a single tapered carapace ridge (drawn by CSS on the box); state classes
+  // (sm / lg, working / blocked / stalled, ...) arrive through opts.class. Reduced motion swaps the GIF
+  // for the caste's static HotS icon and marks the box .still so CSS drops the zoom crop.
   function portrait(kind, opts) {
     const o = options(opts);
     const k = resolve(kind);
-    const box = tokens('z-portrait-box', o.class, o.cls);
-    const face = img(portraitUrl(k), { size: o.size, width: o.width, height: o.height, title: o.title }, 'z-portrait-img', 56, label(kind), false);
-    return `<span class="${box}">${face}<span class="z-portrait-scanline" aria-hidden="true"></span></span>`;
+    const url = portraitUrl(k);
+    const box = tokens('z-portrait-box', o.class, o.cls, /\.png$/.test(url) ? 'still' : '');
+    const face = img(url, { size: o.size, width: o.width, height: o.height, title: o.title }, 'z-portrait-img', 56, label(kind), false);
+    return `<span class="${box}">${face}</span>`;
   }
 
   function glyph(name, opts) {
     const o = options(opts);
     const k = key(name);
     if (has(ABILITY_FILES, k)) {
-      const url = BASE + ABILITY_FILES[k];
+      const url = BASE + still(ABILITY_FILES[k]);
       const cls = `z-ico z-sc2-ico z-glyph z-glyph-${k}`;
       return inSvg(o) ? svgImage(url, o, cls, 15, '') : img(url, o, cls, 15, '', true);
     }

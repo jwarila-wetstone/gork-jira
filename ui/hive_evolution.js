@@ -172,14 +172,13 @@
   }
 
   const STATUS_CHIP = { open: 'warn', discussing: 'warn', approved: 'ok', rejected: 'bad', revised: 'merged', completed: 'ok', authorized: 'ok', executing: 'ok', reconcile: 'warn', skipped: 'merged', pending: 'bad', revoked: 'bad' };
-  const OPS_TIMING_LABEL = {
-    now: 'NOW',
-    pre_merge: 'PRE-MERGE',
-    before_next_wave: 'BEFORE NEXT WAVE',
-    post_merge: 'POST-MERGE',
-    cleanup: 'CLEANUP',
-  };
+  const OPS_TIMING_WORD = { now: 'now', pre_merge: 'pre-merge', before_next_wave: 'before next wave', post_merge: 'post-merge', cleanup: 'cleanup' };
   const TASK_CHIP = { claimed: 'ok', in_progress: 'ok', blocked: 'bad', done: 'ok', pr_open: 'merged', proposed: 'warn' };
+  const cap = w => (w ? w[0].toUpperCase() + w.slice(1) : '');
+
+  function narrowDrawer() {
+    try { return Boolean(window.matchMedia && window.matchMedia('(max-width: 899px)').matches); } catch { return false; }
+  }
 
   function isGateOpen(d) {
     if (!d) return false;
@@ -390,35 +389,38 @@
   function headerHtml(d, host) {
     const { esc, ago } = host;
     const isOps = d.kind === 'ops';
+    const open = isGateOpen(d);
     const st = isOps ? (d.ops_state || 'pending') : (d.status || 'open');
-    const chipCls = isOps && d.status === 'discussing' && st === 'pending' ? 'warn' : (STATUS_CHIP[st] || '');
-    const stLabel = isOps
-      ? (st === 'authorized' ? 'authorized · Overlord running'
-        : d.status === 'discussing' && st === 'pending' ? 'discussing' : st)
-      : st;
-    const when = isGateOpen(d) ? ago(d.created_at) : ago(d.updated_at || d.decided_at || d.created_at);
+    let word;
+    let cls;
+    if (isOps && isOpsExecuting(d)) {
+      word = d.status === 'discussing' ? 'Reconcile needed · claim locked' : 'Executing · claimed';
+      cls = d.status === 'discussing' ? 'bad' : 'ok';
+    } else if (isOps && st === 'authorized') {
+      word = 'Authorized · Overlord running'; cls = 'ok';
+    } else if (isOps && st === 'pending') {
+      word = d.status === 'discussing' ? 'Discussing' : 'Needs Overmind'; cls = 'warn';
+    } else {
+      word = cap(st); cls = STATUS_CHIP[st] || '';
+    }
+    const ts = open ? d.created_at : (d.updated_at || d.decided_at || d.created_at);
+    const a = ago(ts);
+    const when = a ? (open ? `opened ${a === 'now' ? 'just now' : a + ' ago'}` : `resolved ${a === 'now' ? 'just now' : a + ' ago'}`) : '';
+    const timing = isOps && d.ops_timing ? cap(OPS_TIMING_WORD[d.ops_timing] || String(d.ops_timing)) : '';
+    // An open gate states what it blocks; a resolved one keeps its scope as history.
+    const scope = !isOps ? ''
+      : open ? (d.gate_scope === 'swarm' ? 'blocks team' : d.gate_scope === 'task' ? `blocks task${d.task_id ? ' #' + d.task_id : ''}` : 'advisory')
+        : (d.task_id ? `Task #${d.task_id}` : d.gate_scope === 'swarm' ? 'Team-wide' : '');
+    const bits = [timing, scope, d.swarm_name || '', when].filter(Boolean).map(esc);
     const headIco = isOps
       ? img('/static/hive/sc2_neural.png', 28)
       : (icon('caste', 'evo', { size: 28, title: '' }) || img('/static/hive/sc2_evo.png', 28));
-    const timingChip = isOps && d.ops_timing
-      ? `<span class="chip ${d.ops_timing === 'cleanup' ? 'warn' : 'bad'}">${esc(OPS_TIMING_LABEL[d.ops_timing] || d.ops_timing)}</span>` : '';
-    const scopeChip = isOps
-      ? (d.gate_scope === 'swarm' ? '<span class="chip bad">BLOCKS SWARM</span>'
-        : d.gate_scope === 'task' ? `<span class="chip warn">BLOCKS TASK${d.task_id ? ' #' + esc(d.task_id) : ''}</span>`
-        : '<span class="chip">ADVISORY</span>') : '';
     return `${headIco}
       <div class="z-evo-head-meta">
         <div class="z-evo-head-top">
-          <span class="title">#${esc(d.id)} ${esc(d.title || (isOps ? 'Manual Ops Gate' : 'Decision'))}</span>
+          <span class="title" title="${esc(d.title || '')}">#${esc(d.id)} ${esc(d.title || (isOps ? 'Manual Ops Gate' : 'Decision'))}</span>
         </div>
-        <div class="z-evo-head-chips">
-          ${timingChip}
-          ${scopeChip}
-          <span class="chip ${chipCls}">${esc(stLabel)}</span>
-          ${d.swarm_name ? `<span class="chip">${esc(d.swarm_name)}</span>` : ''}
-          ${d.swarm_repo_name ? `<span class="chip z-evo-repo">${esc(d.swarm_repo_name)}</span>` : ''}
-          ${when ? `<span class="age">${esc(when)}</span>` : ''}
-        </div>
+        <div class="z-evo-head-status"><span class="z-flag ${cls}">${esc(word)}</span>${bits.length ? ' · ' + bits.join(' · ') : ''}</div>
       </div>
       <button class="x" data-act="close" aria-label="Close drawer" title="Close (Esc)">×</button>`;
   }
@@ -451,8 +453,8 @@
       <div class="z-evo-opt-head">
         <span class="z-evo-opt-id">Option ${esc(opt.id)}</span>
         <span class="z-evo-opt-title">${esc(opt.title)}</span>
-        ${opt.recommended ? '<span class="chip ok">Recommended</span>' : ''}
-        ${isSel ? '<span class="chip warn">Selected</span>' : ''}
+        ${opt.recommended ? '<span class="z-evo-opt-rec">Recommended</span>' : ''}
+        ${isSel ? '<span class="z-evo-opt-sel">Selected</span>' : ''}
       </div>
       ${body}
     </article>`;
@@ -474,7 +476,7 @@
       return `<div class="z-evo-msg ${isHuman ? 'human' : 'agent'}">
         <div class="z-evo-msg-head">
           <b>${esc(isHuman ? 'Overmind' : who)}</b>
-          ${stLabel && stLabel !== 'comment' ? `<span class="chip ${stCls}">${esc(stLabel)}</span>` : ''}
+          ${stLabel && stLabel !== 'comment' ? `<span class="z-flag ${stCls}">${esc(stLabel)}</span>` : ''}
           ${c.at ? `<span class="age">${esc(ago(c.at))}</span>` : ''}
         </div>
         ${c.body ? `<div class="md">${renderMd(c.body)}</div>` : `<div class="z-evo-msg-empty">Marked ${esc(stLabel || 'updated')} without comment.</div>`}
@@ -501,7 +503,7 @@
       return `<div class="z-ops-code-block">
         <div class="z-ops-code-head">
           <span class="z-ops-code-lbl">${esc(lbl)}</span>
-          <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(seg.code)}">${icon('glyph', 'copy', { size: 13, title: '' })} Copy${codeCount > 1 ? ' #' + blockIdx : ''}</button>
+          <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(seg.code)}">Copy${codeCount > 1 ? ' #' + blockIdx : ''}</button>
         </div>
         <pre><code>${esc(seg.code)}</code></pre>
       </div>`;
@@ -521,30 +523,32 @@
       : isAuth
         ? `<section class="z-ops-auth-banner"><b>Authorized for Overlord execution.</b> This gate stays blocking until the Overlord finishes executing, verifies live state, and calls <code>ops_gate_complete</code> (or you click <b>I ran it (Done)</b> below).</section>`
         : '';
+    const long = String(d.commands_md || '').length + String(d.context_md || '').length + String(d.current_md || '').length > 1200;
     return `<div class="z-evo-main">
+      ${long && d.verify_md ? '<div class="z-evo-jumps"><button type="button" class="btn sm" data-evo-jump="verify">Jump to verification</button></div>' : ''}
       ${tldr ? `<section class="z-evo-tldr z-ops-tldr">
-        <span class="z-evo-kicker">Manual Cluster / DB Operation</span>
+        <span class="z-evo-kicker">Manual cluster / DB operation</span>
         <div class="md">${renderMd(tldr)}</div>
       </section>` : ''}
       ${authBanner}
       ${d.commands_md ? `<section class="z-evo-sec z-ops-commands">
-        <h4>Runbook &amp; Commands</h4>
+        <h4>Runbook &amp; commands</h4>
         ${opsCommandsHtml(d.commands_md, esc)}
       </section>` : ''}
-      ${d.verify_md ? `<section class="z-evo-sec z-evo-rec">
-        <h4>Post-Op Verification Check</h4>
+      ${d.verify_md ? `<section class="z-evo-sec z-evo-rec" data-evo-sec="verify">
+        <h4>Post-op verification</h4>
         <div class="md">${renderMd(d.verify_md)}</div>
       </section>` : ''}
       ${showFullContext ? `<section class="z-evo-sec">
-        <h4>Why Now &amp; Impact</h4>
+        <h4>Why now &amp; impact</h4>
         <div class="md">${renderMd(d.context_md)}</div>
       </section>` : ''}
       ${d.current_md ? `<section class="z-evo-sec z-evo-current">
-        <h4>Current State / Rollback</h4>
+        <h4>Current state / rollback</h4>
         <div class="md">${renderMd(d.current_md)}</div>
       </section>` : ''}
       ${d.ops_evidence ? `<section class="z-evo-sec z-ops-evidence">
-        <h4>Verification Evidence</h4>
+        <h4>Verification evidence</h4>
         <div class="md">${renderMd(d.ops_evidence)}</div>
       </section>` : ''}
       ${commentsHtml(d, host)}
@@ -562,7 +566,7 @@
 
     let optionsBlock = '';
     if (opts.length) {
-      optionsBlock = `<section class="z-evo-sec">
+      optionsBlock = `<section class="z-evo-sec" data-evo-sec="opts">
         <div class="z-evo-sec-head">
           <h4>Options</h4>
           ${isOpen ? '<span class="z-evo-hint">Click an option to select it for Approve</span>' : ''}
@@ -571,29 +575,31 @@
         <div class="z-evo-opts">${opts.map(o => optionCardHtml(o, d.id, isOpen, selectedId, esc)).join('')}</div>
       </section>`;
     } else if (d.options_md) {
-      optionsBlock = `<section class="z-evo-sec"><h4>Options</h4><div class="md">${renderMd(d.options_md)}</div></section>`;
+      optionsBlock = `<section class="z-evo-sec" data-evo-sec="opts"><h4>Options</h4><div class="md">${renderMd(d.options_md)}</div></section>`;
     }
+    const long = String(d.context_md || '').length + String(d.current_md || '').length + String(d.options_md || '').length > 1500;
 
     const recBlock = d.recommendation
       ? `<section class="z-evo-sec z-evo-rec">
-          <h4>Overlord Recommendation</h4>
+          <h4>Overlord recommendation</h4>
           <div class="md">${renderMd(d.recommendation)}</div>
         </section>` : '';
 
     const currentBlock = d.current_md
       ? `<section class="z-evo-sec z-evo-current">
-          <h4>Current Design</h4>
+          <h4>Current design</h4>
           <div class="md">${renderMd(d.current_md)}</div>
         </section>` : '';
 
     return `<div class="z-evo-main">
+      ${long && optionsBlock ? '<div class="z-evo-jumps"><button type="button" class="btn sm" data-evo-jump="opts">Jump to options</button></div>' : ''}
       ${tldr ? `<section class="z-evo-tldr">
         <span class="z-evo-kicker">Summary</span>
         <div class="md">${renderMd(tldr)}</div>
       </section>` : ''}
       ${currentBlock}
       ${showFullContext ? `<section class="z-evo-sec">
-        <h4>Background &amp; Why Now</h4>
+        <h4>Background &amp; why now</h4>
         <div class="md">${renderMd(d.context_md)}</div>
       </section>` : ''}
       ${optionsBlock}
@@ -602,7 +608,7 @@
     </div>`;
   }
 
-  function railHtml(d, host) {
+  function railHtml(d, host, railOpen) {
     const { esc } = host;
     const lin = d.lineage || {};
     const tasks = Array.isArray(lin.tasks) ? lin.tasks : [];
@@ -615,19 +621,19 @@
       if (doc.readable) {
         return `<button class="z-evo-ref doc" data-evo-doc="${esc(doc.idx)}" title="${esc(doc.display_path)}">
           <span class="z-evo-ref-main"><b>${esc(doc.label)}</b><span class="z-evo-ref-sub">${esc(doc.display_path)}</span></span>
-          <span class="chip ok">Read</span>
+          <span class="z-evo-ref-tag ok">Read</span>
         </button>`;
       }
       return `<div class="z-evo-ref doc dim" title="${esc(doc.display_path)}">
         <span class="z-evo-ref-main"><b>${esc(doc.label)}</b><span class="z-evo-ref-sub">${esc(doc.display_path)}</span></span>
-        <span class="chip">Unavailable</span>
+        <span class="z-evo-ref-tag">Unavailable</span>
       </div>`;
     }).join('') : '<div class="z-evo-empty">No source design docs linked yet.</div>';
 
     const taskItems = tasks.map(t => `<button class="z-evo-ref task" data-hive-act="inspect" data-id="${esc(t.id)}" title="Open Drone Inspector for #${esc(t.id)}">
       <span class="z-evo-ref-main"><b>#${esc(t.id)} ${esc(t.title)}</b>
         <span class="z-evo-ref-sub">${esc([t.assignee, t.branch].filter(Boolean).join(' · ') || 'Inspect Drone')}</span></span>
-      <span class="chip ${TASK_CHIP[t.status] || ''}">${esc(t.status || 'task')}</span>
+      <span class="z-evo-ref-tag ${TASK_CHIP[t.status] || ''}">${esc(t.status || 'task')}</span>
     </button>`).join('');
 
     const prItems = prs.map(p => {
@@ -635,7 +641,7 @@
       const sub = [p.repo, p.title].filter(Boolean).join(' · ');
       const inner = `<span class="z-evo-ref-main"><b>${esc(p.label || ('PR #' + p.number))}</b>
         ${sub ? `<span class="z-evo-ref-sub">${esc(sub)}</span>` : ''}</span>
-        ${p.state ? `<span class="chip ${cls}">${esc(p.state)}</span>` : ''}`;
+        ${p.state ? `<span class="z-evo-ref-tag ${cls}">${esc(p.state.toLowerCase())}</span>` : ''}`;
       return p.url
         ? `<a class="z-evo-ref pr" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${inner}</a>`
         : `<div class="z-evo-ref pr">${inner}</div>`;
@@ -649,17 +655,18 @@
       <span class="z-evo-ref-main"><code>${esc(c.ref)}</code>${c.label && c.label !== c.ref ? `<span class="z-evo-ref-sub">${esc(c.label)}</span>` : ''}</span>
     </div>`).join('');
 
-    return `<div class="z-evo-rail" role="complementary" aria-label="Source context and lineage">
+    const open = narrowDrawer() ? Boolean(railOpen) : true;
+    return `<details class="z-evo-rail"${open ? ' open' : ''}><summary>Sources &amp; lineage</summary>
+      <div class="z-evo-rail-body" role="complementary" aria-label="Source context and lineage">
       <div class="z-evo-rail-sec">
         <h4>Origin Swarm</h4>
         <div class="z-evo-origin">
           <div class="z-evo-origin-name">
-            ${icon('caste', 'crest', { size: 15, title: '' }) || img('/static/hive/sc2_zerg_crest.png', 15)}
             <b>${esc(d.swarm_name || 'Swarm')}</b>
-            ${d.swarm_repo_name ? `<span class="chip">${esc(d.swarm_repo_name)}</span>` : ''}
+            ${d.swarm_repo_name ? `<span class="z-evo-ref-tag">${esc(d.swarm_repo_name)}</span>` : ''}
           </div>
           ${d.swarm_goal ? `<p class="z-evo-goal">${esc(d.swarm_goal)}</p>` : ''}
-          ${d.overlord_resume ? `<button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(d.overlord_resume)}">${icon('glyph', 'copy', { size: 13, title: '' })} Copy Overlord link</button>` : ''}
+          ${d.overlord_resume ? `<button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(d.overlord_resume)}">Copy Overlord link</button>` : ''}
         </div>
       </div>
       <div class="z-evo-rail-sec">
@@ -670,7 +677,8 @@
       ${prItems ? `<div class="z-evo-rail-sec"><h4>Related Pull Requests</h4><div class="z-evo-refs">${prItems}</div></div>` : ''}
       ${urlItems ? `<div class="z-evo-rail-sec"><h4>Reference Links</h4><div class="z-evo-refs">${urlItems}</div></div>` : ''}
       ${commitItems ? `<div class="z-evo-rail-sec"><h4>Commits</h4><div class="z-evo-refs">${commitItems}</div></div>` : ''}
-    </div>`;
+      </div>
+    </details>`;
   }
 
   function docPaneHtml(d, docState, host) {
@@ -699,7 +707,7 @@
         </div>
         <div class="z-evo-doc-acts">
           ${path ? `<button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(path)}">Copy path</button>` : ''}
-          <button class="btn sm z-cmd-btn" data-evo-doc-close="1">Context rail</button>
+          <button class="btn sm z-cmd-btn" data-evo-doc-close="1">Back to proposal</button>
         </div>
       </div>
       ${tabs}
@@ -716,14 +724,7 @@
     const { esc, ago } = host;
     const isOps = d.kind === 'ops';
     const isOpen = isGateOpen(d);
-    if (!isOpen) {
-      const st = isOps ? (d.ops_state || d.status) : d.status;
-      const cls = STATUS_CHIP[st] || '';
-      return `<div class="z-evo-foot resolved">
-        <span class="chip ${cls}">${esc(st)}</span>
-        <span class="z-evo-resolved-note">Resolved ${esc(ago(d.updated_at || d.decided_at || d.created_at) || 'recently')}.</span>
-      </div>`;
-    }
+    if (!isOpen) return '';
     const busy = typeof host.isDecisionPending === 'function' && host.isDecisionPending(d.id) ? ' disabled' : '';
     const draft = drafts[String(d.id)] ?? '';
     const propRev = Number(d.proposal_rev || 1);
@@ -749,12 +750,12 @@
           <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reconciliation note for ops gate #${esc(d.id)}" placeholder="Live verification / reconciliation note…">\n${esc(draft)}</textarea>
           <div class="dacts">
             ${recoveryUnlocked
-              ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_transfusion.png')} Reconcile &amp; Mark Done</button>
-                 <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_neural.png')} Release Claim &amp; Discuss</button>
-                 <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_explode.png')} Release Claim &amp; Skip</button>`
-              : `<button class="btn sm z-cmd-btn ok" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>
-                 <button class="btn sm z-cmd-btn" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">${img('/static/hive/sc2_neural.png')} Revoke &amp; Discuss</button>
-                 <button class="btn sm z-cmd-btn bad" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">${img('/static/hive/sc2_explode.png')} Defer / Skip</button>`}
+              ? `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Reconcile &amp; Mark Done</button>
+                 <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Release Claim &amp; Discuss</button>
+                 <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip"${recAttr} data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Release Claim &amp; Skip</button>`
+              : `<button class="btn sm z-cmd-btn ok" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">I ran it (Done)</button>
+                 <button class="btn sm z-cmd-btn" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">Revoke &amp; Discuss</button>
+                 <button class="btn sm z-cmd-btn bad" data-ops-exec-locked="1" disabled title="${esc(execMsg)}">Defer / Skip</button>`}
           </div>
         </div>`;
       }
@@ -766,13 +767,13 @@
         <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to ops gate #${esc(d.id)}" placeholder="${isAuth ? 'Optional note if completing manually or revoking authorization… (⌘/Ctrl+Enter to Discuss)' : 'Verification output, conditions, or follow-up question… (⌘/Ctrl+Enter to Discuss)'}">\n${esc(draft)}</textarea>
         <div class="dacts">
           ${!isAuth ? (locked
-            ? `<button class="btn sm z-cmd-btn ok" data-ops-drawer-locked="1" data-ops-action="authorize" data-id="${esc(d.id)}" disabled title="${esc(lockTip)}">${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>`
-            : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_boost.png')} Authorize Overlord to run</button>`) : ''}
+            ? `<button class="btn sm z-cmd-btn primary" data-ops-drawer-locked="1" data-ops-action="authorize" data-id="${esc(d.id)}" disabled title="${esc(lockTip)}">Authorize Overlord to run</button>`
+            : `<button class="btn sm z-cmd-btn primary" data-dec-act="approved" data-ops-action="authorize" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Authorize Overlord to run</button>`) : ''}
           ${locked
-            ? `<button class="btn sm z-cmd-btn ok" data-ops-drawer-locked="1" data-ops-action="complete" data-id="${esc(d.id)}" disabled title="${esc(lockTip)}">${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`
-            : `<button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_transfusion.png')} I ran it (Done)</button>`}
-          <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_neural.png')} ${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
-          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${img('/static/hive/sc2_explode.png')} Defer / Skip</button>
+            ? `<button class="btn sm z-cmd-btn" data-ops-drawer-locked="1" data-ops-action="complete" data-id="${esc(d.id)}" disabled title="${esc(lockTip)}">I ran it (Done)</button>`
+            : `<button class="btn sm z-cmd-btn" data-dec-act="approved" data-ops-action="complete" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>I ran it (Done)</button>`}
+          <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-ops-action="discuss" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>${isAuth ? 'Revoke & Discuss' : 'Discuss'}</button>
+          <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-ops-action="skip" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Defer / Skip</button>
         </div>
       </div>`;
     }
@@ -785,10 +786,10 @@
       </div>` : ''}
       <textarea data-dec-input="${esc(d.id)}" aria-label="Overmind reply to decision #${esc(d.id)}" placeholder="Feedback, conditions, or follow-up question… (⌘/Ctrl+Enter to send as Discuss)">\n${esc(draft)}</textarea>
       <div class="dacts">
-        <button class="btn sm z-cmd-btn ok" data-dec-act="approved" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_transfusion.png')} ${esc(approveLabel)}</button>
-        <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_neural.png')} Discuss</button>
-        <button class="btn sm z-cmd-btn" data-dec-act="revised" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_evo.png')} Revise</button>
-        <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${img('/static/hive/sc2_explode.png')} Reject</button>
+        <button class="btn sm z-cmd-btn primary" data-dec-act="approved" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>${esc(approveLabel)}</button>
+        <button class="btn sm z-cmd-btn" data-dec-act="discussing" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>Discuss</button>
+        <button class="btn sm z-cmd-btn" data-dec-act="revised" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>Revise</button>
+        <button class="btn sm z-cmd-btn bad" data-dec-act="rejected" data-id="${esc(d.id)}" data-prop-rev="${esc(propRev)}"${busy}>Reject</button>
       </div>
     </div>`;
   }
@@ -833,6 +834,7 @@
       docState: null,
       opsReviewRequired: null,
       recoveryUnlocked: false,
+      railOpen: false,
       lastMainSig: '',
       lastFootSig: '',
       lastHeadSig: '',
@@ -877,7 +879,7 @@
       const openDetails = new Set();
       bodyEl.querySelectorAll('.z-evo-opt-more').forEach((el, i) => { if (el.open) openDetails.add(i); });
 
-      const right = session.docState ? docPaneHtml(d, session.docState, host) : railHtml(d, host);
+      const right = session.docState ? docPaneHtml(d, session.docState, host) : railHtml(d, host, session.railOpen);
       const grid = `<div class="z-evo-grid${session.docState ? ' doc-open' : ''}">${mainColumnHtml(d, host, selId)}${right}</div>`;
       if (force || grid !== session.lastMainSig) {
         bodyEl.innerHTML = grid;
@@ -998,6 +1000,20 @@
 
     drawer.addEventListener('click', ev => {
       if (active !== session) return;
+      // Narrow layout: remember the Sources disclosure across live re-renders (click precedes the toggle).
+      const railSum = ev.target.closest('summary');
+      const rail = railSum && typeof railSum.closest === 'function' ? railSum.closest('.z-evo-rail') : null;
+      if (rail && railSum.parentElement === rail) {
+        session.railOpen = !rail.open;
+        return;
+      }
+      const jump = ev.target.closest('[data-evo-jump]');
+      if (jump) {
+        ev.preventDefault();
+        const sec = bodyEl.querySelector(`[data-evo-sec="${jump.dataset.evoJump === 'verify' ? 'verify' : 'opts'}"]`);
+        if (sec && typeof sec.scrollIntoView === 'function') sec.scrollIntoView({ block: 'start' });
+        return;
+      }
       const docBtn = ev.target.closest('[data-evo-doc]');
       if (docBtn) {
         ev.preventDefault();
