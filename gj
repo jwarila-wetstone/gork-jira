@@ -10934,7 +10934,7 @@ For building work, do this without being asked:
 
    | Stage | What you do | Move on when |
    |---|---|---|
-   | `plan` | Ask the questions whose answers change the design. Then propose a plan: the change, its risks, and **how you will verify it** (which tests, E2E run, or environment rehearsal). Keep it to a few lines for a small change. Stop and wait. | The user approves it. If the request already settles the approach, say so and go on. |
+   | `plan` | State a plan: the change, its risks, and **how you will verify it** (which tests, E2E run, or environment rehearsal). Keep it to a few lines for a small change. Stop and wait only if an answer would change the design or a step can't be undone; ask that question. | Nothing is waiting on the user. Otherwise, when they answer. |
    | `build` | Implement the plan. | It is built. |
    | `verify` | Run the verification the plan named, in the most realistic environment it calls for. | It passes: `gj stage review --note "<what you ran, where, and the result>"`. If it fails, go back to `build`. |
    | `review` | Review your own diff once (`/code-review` in Claude Code) and fix what is real. One pass. | Open the PR ready for review (`gh pr create`, not `--draft`, so Codex runs while CI does), run `gj pr <url>`, then `gj stage ci`. |
