@@ -9727,21 +9727,23 @@ PAGE = r"""<!doctype html>
 <title>gj</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%2322a06b'/></svg>">
 <style>
-:root { --bg:#f6f6f3; --panel:#ffffff; --fg:#1b1b19; --mut:#6d6d67; --faint:#9b9b94; --line:#e4e4de;
-  --soft:#efefea; --work:#1f8a5b; --worksoft:#e3f3ea; --you:#b5530b; --yousoft:#fcefe2;
+:root { --bg:#f6f6f3; --panel:#ffffff; --fg:#1b1b19; --mut:#6d6d67; --faint:#60605B; --line:#e4e4de;
+  --soft:#efefea; --work:#1a7a50; --worksoft:#e3f3ea; --you:#aa4e0a; --yousoft:#fcefe2;
   --rev:#2f5bd3; --revsoft:#e7edfb; --idle:#7b7b74; --ship:#6e40c9; --shipsoft:#efe8fb;
   --bad:#b3261e; --badsoft:#fbe9e7; --shade:rgba(0,0,0,.25);
   --mono:ui-monospace,SFMono-Regular,Menlo,monospace; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#121211; --panel:#1b1b1a;
-  --fg:#ececea; --mut:#a2a29b; --faint:#77776f; --line:#2b2b28; --soft:#252523; --work:#5fd39a;
+  --fg:#ececea; --mut:#a2a29b; --faint:#99998E; --line:#2b2b28; --soft:#252523; --work:#5fd39a;
   --worksoft:#16301f; --you:#f2a65e; --yousoft:#36261a; --rev:#8ab4f8; --revsoft:#1b2638;
-  --idle:#9a9a93; --ship:#c3a6f5; --shipsoft:#2a2138; --bad:#f28b82; --badsoft:#3c1f1d; --shade:rgba(0,0,0,.5); } }
+  --idle:#9a9a93; --ship:#c3a6f5; --shipsoft:#2a2138; --bad:#f28b82; --badsoft:#3c1f1d; --shade:rgba(0,0,0,.5); }
+  :root:not([data-theme="light"]) .tab .bdg { color:var(--bg) } }
 * { box-sizing:border-box }
 html, body { height:100% }
 body { margin:0; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; overflow:hidden;
   font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif; -webkit-font-smoothing:antialiased }
 a { color:inherit }
 button, input { font:inherit; color:inherit }
+:focus-visible { outline:2px solid var(--rev); outline-offset:2px }
 
 /* ---- top bar: brand, live counts, tools ---- */
 header { flex:none; display:flex; align-items:center; gap:4px 14px; padding:7px 12px; border-bottom:1px solid var(--line); flex-wrap:wrap }
@@ -9760,8 +9762,14 @@ header { flex:none; display:flex; align-items:center; gap:4px 14px; padding:7px 
 .count.idle b { color:var(--idle) } .count.shipped b { color:var(--ship) } .count.zero b { color:var(--faint) }
 .grow { flex:1 }
 .tools { display:flex; gap:8px; align-items:center }
+.toolmenu { display:contents }
+#toolcounts, .z-hdr-only, #hivetab .z-tab-crest { display:none }
 #q { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:3px 8px; width:130px; font-size:12px }
 #q:focus { outline:none; border-color:var(--rev) }
+/* Efforts contrast: the Quiet count, the Filter placeholder and its resting edge */
+body:not(.view-hive) .count.idle:not(.zero) b { color:var(--mut) }
+body:not(.view-hive) #q::placeholder { color:var(--faint); opacity:1 }
+body:not(.view-hive) #q:not(:focus) { border-color:var(--faint) }
 .btn { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:3px 9px; cursor:pointer; font-size:12px; white-space:nowrap }
 .btn:hover { border-color:var(--fg) }
 .btn:disabled { opacity:.5; cursor:default }
@@ -9893,10 +9901,15 @@ pre { white-space:pre-wrap; background:var(--soft); padding:8px 10px; border-rad
   <span class="counts" id="counts"></span>
   <span class="grow"></span>
   <span class="tools">
-    <input id="q" placeholder="Filter  /" autocomplete="off">
-    <button class="btn" id="dailybtn" data-sum="daily" title="Yesterday's work and what's open (Claude, once a day)">Daily</button>
-    <button class="btn" id="weeklybtn" data-sum="weekly" title="This week at a high level (Claude, runs on demand)">Weekly</button>
-    <button class="btn" id="syncbtn" title="Pull PR state from GitHub">Sync</button>
+    <input id="q" placeholder="Filter  /" autocomplete="off" aria-label="Filter">
+    <button class="btn z-hdr-only" id="actbtn" type="button" data-hive-toggle="activity" aria-expanded="false">Activity</button>
+    <button class="btn z-hdr-only" id="toolsbtn" type="button" aria-expanded="false" aria-controls="toolmenu" aria-haspopup="true">Tools</button>
+    <span class="toolmenu" id="toolmenu">
+      <span class="counts" id="toolcounts"></span>
+      <button class="btn" id="dailybtn" data-sum="daily" title="Yesterday's work and what's open (Claude, once a day)">Daily</button>
+      <button class="btn" id="weeklybtn" data-sum="weekly" title="This week at a high level (Claude, runs on demand)">Weekly</button>
+      <button class="btn" id="syncbtn" title="Pull PR state from GitHub">Sync</button>
+    </span>
     <span id="synced"></span>
   </span>
 </header>
@@ -9946,40 +9959,49 @@ function where(e, full) {
   if (!full) repo = repo.split('/').pop();
   return [repo, e.branch].filter(Boolean).join(' · ');
 }
-function prOpsBadges(p) {
+function prOpsBadges(p, words, origin) {
   const gates = Array.isArray(p && p.ops_gates) ? p.ops_gates : [];
   if (!gates.length) return '';
   return gates.map(g => {
     const timing = String(g.ops_timing || '');
     const st = String(g.ops_state || 'pending');
-    let lbl = `OPS #${g.id}`;
+    let lbl = `OPS #${g.id}`, word = `ops #${g.id}`;
     let cls = 'warn';
-    if (st === 'authorized') { lbl = `OPS RUNNING #${g.id}`; cls = 'ok'; }
-    else if (timing === 'pre_merge') { lbl = `⚠ PRE-MERGE OPS #${g.id}`; cls = 'bad'; }
+    if (st === 'authorized') { lbl = `OPS RUNNING #${g.id}`; word = `ops running #${g.id}`; cls = 'ok'; }
+    else if (timing === 'pre_merge') { lbl = `⚠ PRE-MERGE OPS #${g.id}`; word = `pre-merge ops #${g.id}`; cls = 'bad'; }
     else if (timing === 'post_merge') {
       lbl = p.state === 'MERGED' ? `⚠ RUN POST-MERGE OPS #${g.id}` : `POST-MERGE OPS #${g.id}`;
+      word = p.state === 'MERGED' ? `run post-merge ops #${g.id}` : `post-merge ops #${g.id}`;
       cls = p.state === 'MERGED' ? 'bad' : 'warn';
-    } else if (timing === 'before_next_wave' || timing === 'now') { lbl = `⚠ OPS GATE #${g.id}`; cls = 'bad'; }
-    else if (timing === 'cleanup') { lbl = `CLEANUP OPS #${g.id}`; cls = 'warn'; }
-    return `<button type="button" class="chip ${cls} z-pr-ops-badge" data-evo-open="${esc(g.id)}" title="${esc(`Manual Ops Gate #${g.id}: ${g.title} (${st})`)}">${esc(lbl)}</button>`;
+    } else if (timing === 'before_next_wave' || timing === 'now') { lbl = `⚠ OPS GATE #${g.id}`; word = `ops gate #${g.id}`; cls = 'bad'; }
+    else if (timing === 'cleanup') { lbl = `CLEANUP OPS #${g.id}`; word = `cleanup ops #${g.id}`; cls = 'warn'; }
+    const from = origin ? ` data-focus-origin="${esc(`${origin}:prgate:${g.id}`)}"` : '';
+    return `<button type="button" class="chip ${cls} z-pr-ops-badge"${from} data-evo-open="${esc(g.id)}" title="${esc(`Manual Ops Gate #${g.id}: ${g.title} (${st})`)}">${esc(words ? word : lbl)}</button>`;
   }).join('');
 }
-function prChip(p) {
-  const bits = ['#' + p.number];
+// prChip(p) keeps the compact Efforts symbols; prChip(p, {words: true}) spells the state out for the Hive,
+// and {origin: 'pool:41'} gives its gate badges a stable focus-origin key for drawer return.
+// (Array.map passes an index as the second argument, so only a real options object turns words on.)
+function prChip(p, o) {
+  const words = Boolean(o && typeof o === 'object' && o.words);
+  const origin = o && typeof o === 'object' && o.origin ? String(o.origin) : '';
+  const bits = ['#' + p.number], said = [];
   let cls = '';
-  if (p.state === 'MERGED') { bits.push('merged'); cls = 'merged'; }
-  else if (p.state === 'CLOSED') { bits.push('closed'); cls = 'bad'; }
+  if (p.state === 'MERGED') { bits.push('merged'); said.push('merged'); cls = 'merged'; }
+  else if (p.state === 'CLOSED') { bits.push('closed'); said.push('closed'); cls = 'bad'; }
   else {
-    if (p.draft) bits.push('draft');
-    if (p.checks === 'fail') { bits.push('✕'); cls = 'bad'; }
-    else if (p.checks === 'pending') bits.push('…');
-    else if (p.checks === 'pass') bits.push('✓');
-    if (p.mergeable === 'CONFLICTING') { bits.push('conflict'); cls = 'bad'; }
-    if (p.review === 'CHANGES_REQUESTED') { bits.push('changes'); cls = 'bad'; }
-    else if (p.review === 'APPROVED') { bits.push('approved'); cls = cls || 'ok'; }
-    if (p.auto_merge) { bits.push('auto-merge'); cls = cls || 'ok'; }
+    if (p.draft) { bits.push('draft'); said.push('draft'); }
+    if (p.checks === 'fail') { bits.push('✕'); said.push('checks failed'); cls = 'bad'; }
+    else if (p.checks === 'pending') { bits.push('…'); said.push('checks pending'); }
+    else if (p.checks === 'pass') { bits.push('✓'); said.push('checks passed'); }
+    if (p.mergeable === 'CONFLICTING') { bits.push('conflict'); said.push('conflict'); cls = 'bad'; }
+    if (p.review === 'CHANGES_REQUESTED') { bits.push('changes'); said.push('changes requested'); cls = 'bad'; }
+    else if (p.review === 'APPROVED') { bits.push('approved'); said.push('approved'); cls = cls || 'ok'; }
+    if (p.auto_merge) { bits.push('auto-merge'); said.push('auto-merge'); cls = cls || 'ok'; }
   }
-  return `<a class="chip ${cls}" href="${esc(p.url)}" target="_blank" rel="noopener" title="${esc(p.title)}">${esc(bits.join(' '))}</a>${prOpsBadges(p)}`;
+  const text = words ? `#${p.number}${said.length ? ' ' + said.join(' · ') : ''}` : bits.join(' ');
+  const name = `PR #${p.number}${said.length ? ', ' + said.join(', ') : ''}${p.title ? ': ' + p.title : ''}`;
+  return `<a class="chip ${cls}" href="${esc(p.url)}" target="_blank" rel="noopener" title="${esc(p.title)}" aria-label="${esc(name)}">${esc(text)}</a>${prOpsBadges(p, words, origin)}`;
 }
 const openPrs = e => e.prs.filter(p => p.state === 'OPEN' || p.state === '' || (Array.isArray(p.ops_gates) && p.ops_gates.length));
 
@@ -10053,20 +10075,47 @@ function setView(v) {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   $('board').classList.toggle('off', view === 'hive');
   $('hive').classList.toggle('on', view === 'hive');
+  if (view !== 'hive') setTools(false);
   if (view !== 'hive' && drawerOpen && openId === null && !sumKind) closeDrawer();
   if (data) render(); else renderHive();
+}
+
+// Hive header: Daily / Weekly / Sync (and, on phones, the global metrics) fold into a Tools menu.
+let toolsOpen = false;
+function setTools(open) {
+  toolsOpen = Boolean(open);
+  const m = $('toolmenu'), b = $('toolsbtn');
+  if (m && m.classList) m.classList.toggle('on', toolsOpen);
+  if (b && typeof b.setAttribute === 'function') b.setAttribute('aria-expanded', toolsOpen ? 'true' : 'false');
+}
+// The header's Activity switch (phones) mirrors the panels' Activity state.
+function syncActivityBtn() {
+  const b = $('actbtn');
+  if (!b || !hiveData) return;
+  const on = Boolean(HiveUI.panels && HiveUI.panels.activityOpen && HiveUI.panels.activityOpen());
+  const loaded = (hiveData.reports || []).filter(r => r && !r.acknowledged_at).length;
+  const unread = Math.max(Number(hiveData.summary && hiveData.summary.unread_reports) || 0, loaded);
+  b.textContent = on ? 'Back to Pool' : `Activity${unread ? ` (${unread} unread)` : ''}`;
+  if (typeof b.setAttribute === 'function') b.setAttribute('aria-expanded', on ? 'true' : 'false');
 }
 
 function renderHive() {
   if (!hiveData) return;
   const sm = hiveData.summary;
-  const alerts = (sm.open_ops_gates || 0) + sm.open_decisions + sm.open_signals;
-  const tabIco = HiveUI.icons && HiveUI.icons.caste ? HiveUI.icons.caste('hatchery', {size: 13, title: ''}) : '';
-  $('hivetab').innerHTML = `${tabIco}Hive` + (alerts ? `<span class="bdg${sm.open_ops_gates ? ' ops' : ''}">${alerts}</span>` : '');
+  const ops = sm.open_ops_gates || 0, decs = sm.open_decisions || 0, sigs = sm.open_signals || 0;
+  const alerts = ops + decs + sigs;
+  // The Hive identity: one 24px Zerg crest (shown only in the Hive view) and only the combined open count.
+  const parts = [[ops, 'ops gate'], [decs, 'decision'], [sigs, 'signal']].filter(([n]) => n).map(([n, l]) => `${n} ${l}${n === 1 ? '' : 's'}`);
+  $('hivetab').innerHTML = '<img class="z-ico z-tab-crest" src="/static/hive/sc2_zerg_crest.png" width="24" height="24" alt="" aria-hidden="true">Hive'
+    + (alerts ? `<span class="bdg" aria-hidden="true">${alerts}</span>` : '');
+  if (typeof $('hivetab').setAttribute === 'function') {
+    $('hivetab').setAttribute('aria-label', alerts ? `Hive, ${alerts} open: ${parts.join(', ')}` : 'Hive');
+  }
+  const counts = (HiveUI.topology && HiveUI.topology.renderHeaderCounts) ? HiveUI.topology.renderHeaderCounts(sm) : '';
   if (view === 'hive') {
-    $('counts').innerHTML = (HiveUI.topology && HiveUI.topology.renderHeaderCounts)
-      ? HiveUI.topology.renderHeaderCounts(sm)
-      : '';
+    $('counts').innerHTML = counts;
+    $('toolcounts').innerHTML = counts;
+    syncActivityBtn();
   }
   if (HiveUI.evolution && HiveUI.evolution.sync) HiveUI.evolution.sync(hiveData);
   if (view !== 'hive') return;
@@ -10116,7 +10165,7 @@ function focusDrawer() {
 
 function openDrawerHtml(html, opts) {
   const o = opts || {};
-  if (!drawerOpen) drawerReturnFocus = document.activeElement || null;
+  if (!drawerOpen) rememberOpener();
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   openId = null; sumKind = null; drawerOpen = true;
   setBackgroundInert(true);
@@ -10132,7 +10181,7 @@ function drawer() {
   const e = data && data.efforts.find(x => x.id === openId);
   if (!e) return closeDrawer();
   const wasOpen = drawerOpen;
-  if (!wasOpen) drawerReturnFocus = document.activeElement || null;
+  if (!wasOpen) rememberOpener();
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   drawerOpen = true;
   setBackgroundInert(true);
@@ -10170,12 +10219,38 @@ function closeDrawer() {
   dr.classList.remove('on', 'wide', 'evo-wide'); $('shade').classList.remove('on'); dr.setAttribute('aria-hidden', 'true');
   dr.innerHTML = '';
   setBackgroundInert(false);
-  document.querySelectorAll('.sel').forEach(x => x.classList.remove('sel'));
-  const ret = drawerReturnFocus;
-  drawerReturnFocus = null;
+  document.querySelectorAll('#board .card.sel, #board .row.sel').forEach(x => x.classList.remove('sel'));
+  let ret = drawerReturnFocus;
+  const origin = drawerReturnOrigin, section = drawerReturnSection;
+  drawerReturnFocus = null; drawerReturnOrigin = ''; drawerReturnSection = '';
+  // A refresh may have rebuilt the view behind the drawer: return to the same opener by its origin key
+  // (surface + action + entity), else to the heading of the section it came from. Never to another
+  // control that merely shares the decision or task id.
+  if (ret && ret.isConnected === false) ret = sameControl(origin) || sectionHeading(section);
   if (ret && typeof ret.focus === 'function' && ret.isConnected !== false) {
     try { ret.focus({preventScroll: true}); } catch (e) {}
   }
+}
+let drawerReturnOrigin = '', drawerReturnSection = '';
+function rememberOpener() {
+  const el = document.activeElement || null;
+  drawerReturnFocus = el;
+  drawerReturnOrigin = el && typeof el.getAttribute === 'function' ? (el.getAttribute('data-focus-origin') || '') : '';
+  const sec = el && typeof el.closest === 'function' ? el.closest('[data-focus-section]') : null;
+  drawerReturnSection = sec && typeof sec.getAttribute === 'function' ? (sec.getAttribute('data-focus-section') || '') : '';
+}
+const visibleEl = x => !!x && (typeof x.getClientRects !== 'function' || x.getClientRects().length > 0) && !x.disabled
+  && !(typeof x.closest === 'function' && x.closest('[inert]'));
+function sameControl(origin) {
+  if (!origin || typeof document.querySelectorAll !== 'function') return null;
+  const key = String(origin).replace(/["\\]/g, '\\$&');
+  return [...document.querySelectorAll(`[data-focus-origin="${key}"]`)].find(visibleEl) || null;
+}
+function sectionHeading(section) {
+  if (!section || typeof document.querySelector !== 'function') return null;
+  const key = String(section).replace(/["\\]/g, '\\$&');
+  const head = document.querySelector(`#hive [data-focus-section="${key}"] [data-focus-head]`);
+  return visibleEl(head) ? head : null;
 }
 
 // ---- Claude summaries: nothing runs until a button is clicked
@@ -10198,7 +10273,7 @@ function md(t) {
 function sumView(kind, row, busy, err) {
   if (sumKind !== kind) return;
   const wasOpen = drawerOpen;
-  if (!wasOpen) drawerReturnFocus = document.activeElement || null;
+  if (!wasOpen) rememberOpener();
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   drawerOpen = true;
   setBackgroundInert(true);
@@ -10219,7 +10294,7 @@ function sumView(kind, row, busy, err) {
 async function summary(kind, rerun) {
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   openId = null; sumKind = kind;
-  document.querySelectorAll('.sel').forEach(x => x.classList.remove('sel'));
+  document.querySelectorAll('#board .card.sel, #board .row.sel').forEach(x => x.classList.remove('sel'));
   let row = null;
   try { row = await (await fetch('/api/summary?kind=' + kind, {cache: 'no-store'})).json(); } catch (e) {}
   if (row && row.text && !rerun) return sumView(kind, row);   // daily: today's copy; weekly: the last run
@@ -10275,9 +10350,12 @@ async function post(path, body) {
 }
 
 document.addEventListener('click', async ev => {
+  if (ev.target.closest('#toolsbtn')) return setTools(!toolsOpen);
+  if (toolsOpen && (!ev.target.closest('#toolmenu') || ev.target.closest('#toolmenu .btn'))) setTools(false);
   const tb = ev.target.closest('[data-view]');
   if (tb) return setView(tb.dataset.view);
   if (view === 'hive' && HiveUI.panels && HiveUI.panels.handleClick && HiveUI.panels.handleClick(ev, window.HiveHost)) {
+    syncActivityBtn();
     return;
   }
   const rf = ev.target.closest('[data-rep-filter]');
@@ -10531,6 +10609,11 @@ document.addEventListener('keydown', e => {
   }
   const editable = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable);
   if (e.key === '/' && !editable) { e.preventDefault(); $('q').focus(); }
+  if (e.key === 'Escape' && toolsOpen) {
+    setTools(false);
+    if (typeof $('toolsbtn').focus === 'function') $('toolsbtn').focus();
+    return;
+  }
   if (e.key === 'Escape') {
     if (openId !== null || sumKind || drawerOpen) closeDrawer();
     else { $('q').value = ''; $('q').blur(); render(); }
@@ -10548,6 +10631,7 @@ window.HiveHost = {
   openDrawerHtml,
   closeDrawer,
 };
+document.addEventListener('change', () => { if (view === 'hive') syncActivityBtn(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 setInterval(tick, 1000);
@@ -10898,7 +10982,12 @@ def cmd_serve(args):
                     c.close()
         threading.Thread(target=notify_loop, daemon=True).start()
     conn.close()
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    class _DashboardServer(ThreadingHTTPServer):
+        # The default listen backlog of 5 can reset loopback connections when Chrome fetches the dashboard's
+        # ~15 HotS icons concurrently on a cold load.
+        request_queue_size = 32
+
+    srv = _DashboardServer(("127.0.0.1", args.port), Handler)
     url = "http://127.0.0.1:%d/" % args.port
     print("gj: dashboard at %s  (db: %s)" % (url, DB_PATH))
     if args.open:

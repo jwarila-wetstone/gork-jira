@@ -13,8 +13,9 @@
     try { return HiveUI.icons?.[method]?.(...args) || ''; } catch { return ''; }
   }
 
-  function glyph(name) {
-    return icon('glyph', name, { size: 14, title: '' });
+  // Reduced motion flips at runtime: re-render the open Inspector so its portrait swaps to static art.
+  if (HiveUI.motion && typeof HiveUI.motion.onChange === 'function') {
+    HiveUI.motion.onChange(() => { if (active && typeof active.rerender === 'function') active.rerender(); });
   }
 
   const PORTRAITS = {
@@ -30,11 +31,14 @@
     claude: '/static/hive/sc2_drone.png',
     codex: '/static/hive/sc2_hydralisk.png',
     gemini: '/static/hive/sc2_zergling.png',
-    unknown: '/static/hive/sc2_cocoon.gif',
+    unknown: '/static/hive/sc2_pool.png',
   };
 
   function reducedMotion() {
-    try { return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches); } catch { return false; }
+    try {
+      if (HiveUI.motion && typeof HiveUI.motion.reduced === 'function') return Boolean(HiveUI.motion.reduced());
+      return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    } catch { return false; }
   }
 
   function liveStateOf(task) {
@@ -50,14 +54,13 @@
       : live === 'working' || live === 'stalled' ? live : task.status || 'idle';
     const cls = `lg ${esc(state)}`;
     if (reducedMotion()) {
-      const src = icon('casteUrl', kind) || STATIC_PORTRAITS[kind];
-      return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${esc(src)}" width="64" height="64" alt=""></span>`;
+      // Static caste art only: never the animated cocoon fallback.
+      return `<span class="z-portrait-box ${cls} still"><img class="z-portrait-img" src="${esc(STATIC_PORTRAITS[kind])}" width="64" height="64" alt=""></span>`;
     }
     const box = icon('portrait', kind, { size: 64, class: cls, title: '' });
     if (box) return box;
     const src = icon('portraitUrl', kind) || PORTRAITS[kind];
-    return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${esc(src)}" width="64" height="64" alt="">
-      <span class="z-portrait-scanline" aria-hidden="true"></span></span>`;
+    return `<span class="z-portrait-box ${cls}"><img class="z-portrait-img" src="${esc(src)}" width="64" height="64" alt=""></span>`;
   }
 
   function runtime(task) {
@@ -70,18 +73,21 @@
     return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
   }
 
-  const STATUS_CHIP = { __proto__: null, claimed: 'ok', in_progress: 'ok', blocked: 'bad', done: 'ok', pr_open: 'merged', proposed: 'warn' };
+  const STATUS_WORD = { __proto__: null, claimed: ['claimed', ''], in_progress: ['in progress', ''], blocked: ['blocked', 'bad'],
+    done: ['done', 'ok'], dropped: ['dropped', ''], pr_open: ['PR follow-up', 'merged'], proposed: ['proposed', 'warn'], queued: ['queued', ''] };
 
   function header(task, esc) {
-    const status = STATUS_CHIP[task.status] || '';
     const live = liveStateOf(task);
+    const [word, cls] = STATUS_WORD[task.status] || [task.status || 'unknown', ''];
     return `${portrait(task, esc)}
       <div class="z-insp-title-wrap" style="flex:1;min-width:0;overflow-wrap:anywhere">
         <span class="title">#${esc(task.id)} ${esc(task.title)}</span>
-        <div class="dacts">
-          <span class="chip ${status}">${esc(task.status)}</span>
-          ${task.live?.pid_alive ? '<span class="z-live-badge">LIVE</span>' : ''}
-          ${live === 'stalled' ? '<span class="chip warn">stalled</span>' : ''}
+        <div class="z-insp-state">
+          <span class="z-flag ${cls}">${esc(word)}</span>
+          ${task.live?.pid_alive ? '<span class="z-live-badge">Live</span>' : ''}
+          ${live === 'stalled' ? '<span class="z-flag warn">stalled</span>' : live === 'working' ? '<span class="z-flag ok">working</span>' : ''}
+          <span>${task.live?.pid_alive ? 'Elapsed' : 'Runtime'} <span data-runtime></span></span>
+          ${task.exit_code != null ? `<span>exit ${esc(task.exit_code)}</span>` : ''}
         </div>
       </div>
       <button class="x" data-act="close" aria-label="Close inspector" title="Close (Esc)">×</button>`;
@@ -89,49 +95,54 @@
 
   function metadata(task, host) {
     const { esc } = host;
-    const label = icon('label', task.harness) || task.harness || 'Unassigned';
-    const kv = (key, value) => `<div class="z-insp-kv"><span class="k">${esc(key)}</span>
-      <span class="v">${esc(value ?? '—')}</span></div>`;
-    const prs = (task.prs || []).map(host.prChip).join('');
-    return `<div class="z-insp-meta">
-        ${kv('Caste / Harness', [label, task.model].filter(Boolean).join(' · '))}
-        ${kv('Assignee', task.assignee || 'Unassigned')}
-        ${kv('Swarm', task.swarm_name)}
-        <div class="z-insp-kv"><span class="k">${task.live?.pid_alive ? 'Elapsed' : 'Runtime'}</span>
-          <span class="v" data-runtime></span></div>
-        ${task.exit_code != null ? kv('Exit Code', task.exit_code) : ''}
-        ${kv('Branch', task.branch || '—')}
-        ${kv('Worktree', task.worktree || '—')}
-      </div>
-      ${prs ? `<div class="prrow">${glyph('pr')} ${prs}</div>` : ''}
-      ${task.resume ? `<div class="cmd"><code>${esc(task.resume)}</code>
-        <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(task.resume)}">${glyph('copy')} Copy resume</button></div>` : ''}
+    const label = icon('label', task.harness) || task.harness || 'Larva';
+    const prChip = typeof host.prChip === 'function' ? host.prChip : () => '';
+    const prs = (task.prs || []).map(p => prChip(p, { words: true })).join('');
+    const who = [`<b>${esc(task.assignee || 'Unassigned')}</b>`, esc(label), task.swarm_name ? esc(task.swarm_name) : ''].filter(Boolean);
+    return `${task.blocker ? `<p class="z-insp-blocker"><b>Blocker</b> · ${esc(task.blocker)}</p>` : ''}
+      <div class="z-insp-row">${who.join('<span class="z-sep" aria-hidden="true"> · </span>')}</div>
+      ${prs ? `<div class="z-insp-row prrow">${prs}</div>` : ''}
       ${(task.live?.pid_alive || task.status === 'proposed') ? `<div class="dacts">
+        ${task.status === 'proposed' ? `<button class="btn sm z-cmd-btn" data-hive-act="promote" data-id="${esc(task.id)}">Queue</button>` : ''}
         ${task.live?.pid_alive ? `<button class="btn sm z-cmd-btn bad" data-hive-act="kill" data-id="${esc(task.id)}">
-          <img class="z-ico z-sc2-ico" src="/static/hive/sc2_explode.png" width="14" height="14" alt=""> Kill</button>` : ''}
-        ${task.status === 'proposed' ? `<button class="btn sm z-cmd-btn ok" data-hive-act="promote" data-id="${esc(task.id)}">
-          <img class="z-ico z-sc2-ico" src="/static/hive/sc2_boost.png" width="14" height="14" alt=""> Queue</button>` : ''}
+          <img class="z-ico z-sc2-ico" src="/static/hive/sc2_explode.png" width="16" height="16" alt=""> Kill</button>` : ''}
       </div>` : ''}`;
   }
 
+  // Full branch / worktree, session, resume command, model, brief and past result: labeled disclosures.
   function sections(task, esc) {
     const spec = task.spec || 'No brief provided.';
-    const short = spec.length <= 400 && spec.split('\n').length <= 6;
-    return `${task.blocker ? `<section class="z-insp-section"><h4>Blocker</h4>
-        <div class="txt why">${esc(task.blocker)}</div></section>` : ''}
-      ${task.result_summary ? `<section class="z-insp-section"><h4>Result Summary</h4>
-        <div class="txt" style="white-space:pre-wrap">${esc(task.result_summary)}</div></section>` : ''}
-      <details class="z-insp-section" ${short ? 'open' : ''}><summary>Brief / Spec</summary>
-        <div class="txt" style="white-space:pre-wrap">${esc(spec)}</div></details>`;
+    const kv = (k, v) => (v ? `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>` : '');
+    const label = icon('label', task.harness) || task.harness || '';
+    return `<details class="z-insp-section" data-sec="session"><summary>Session &amp; workspace</summary>
+        <dl class="z-insp-kv">${kv('Caste', [label, task.harness && label.indexOf(task.harness) < 0 ? task.harness : ''].filter(Boolean).join(' · '))}${kv('Model', task.model)}
+          ${kv('Branch', task.branch || '—')}${kv('Worktree', task.worktree || '—')}${kv('Session', task.session_id)}</dl>
+        ${task.resume ? `<div class="cmd"><code>${esc(task.resume)}</code>
+          <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(task.resume)}">Copy resume</button></div>` : ''}
+      </details>
+      <details class="z-insp-section" data-sec="brief"><summary>Brief / spec</summary>
+        <div class="txt" style="white-space:pre-wrap">${esc(spec)}</div></details>
+      ${task.result_summary ? `<details class="z-insp-section" data-sec="result"><summary>Result summary</summary>
+        <div class="txt" style="white-space:pre-wrap">${esc(task.result_summary)}</div></details>` : ''}`;
+  }
+
+  function isPrefixOf(title, detail) {
+    const norm = v => String(v ?? '').replace(/\s+/g, ' ').trim();
+    const head = norm(title).replace(/(?:…|\.\.\.)$/, '').trim();
+    return head.length > 0 && norm(detail).startsWith(head);
   }
 
   function stream(data, tab, esc) {
     if (tab === 'raw') return `<pre class="z-raw-log" title="${esc(data.log_path)}">${esc(data.log || '')}</pre>`;
-    const events = (data.events || []).map(event => `<div class="z-ev ${esc(event.kind)}">
+    const events = (data.events || []).map(event => {
+      // A summary that only shortens the visible detail (command, message) would say the same thing twice.
+      const repeat = Boolean(event.detail) && isPrefixOf(event.title, event.detail);
+      return `<div class="z-ev ${esc(event.kind)}">
       <span class="z-ev-kind">${esc(event.kind)}</span>
-      <div class="z-ev-text">${esc(event.title)}
-        ${event.detail ? `<div class="z-ev-detail" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(event.detail)}</div>` : ''}
-      </div></div>`).join('');
+      <div class="z-ev-text">${repeat ? '' : esc(event.title)}
+        ${event.detail ? `<div class="z-ev-detail${repeat ? ' only' : ''}" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(event.detail)}</div>` : ''}
+      </div></div>`;
+    }).join('');
     return `<div class="z-stream">${events || '<div class="hint">No stream events yet.</div>'}</div>`;
   }
 
@@ -145,10 +156,10 @@
         <div class="z-insp-info"></div>
         <div class="z-insp-notes"></div>
         <div class="z-insp-notice" role="status"><div class="wait"><span class="pulse"></span>Loading log…</div></div>
-        <section class="z-insp-section" hidden>
+        <section class="z-insp-section z-insp-logsec" hidden>
           <div class="tabs z-insp-tabs" role="group" aria-label="Log format">
-            <button class="tab on" data-log-tab="parsed" aria-pressed="true">${glyph('log')} Parsed Stream</button>
-            <button class="tab" data-log-tab="raw" aria-pressed="false">${glyph('raw')} Raw JSONL</button>
+            <button class="tab on" data-log-tab="parsed" aria-pressed="true">Parsed</button>
+            <button class="tab" data-log-tab="raw" aria-pressed="false">Raw</button>
           </div>
           <div class="z-insp-log"></div>
         </section>
@@ -163,15 +174,18 @@
     const log = body.querySelector('.z-insp-log');
     const notice = body.querySelector('.z-insp-notice');
     let data, tab = 'parsed', loading = false;
-    let lastHeader, lastMetadata;
+    let lastHeader, lastMetadata, lastNotes;
+    session.rerender = () => { if (active === session && data) render(data); };
 
     function renderLog() {
       const old = log.firstElementChild;
       const top = old?.scrollTop || 0;
+      const left = old?.scrollLeft || 0;
       const follow = !old || old.scrollHeight - old.clientHeight - top <= 2;
       log.innerHTML = stream(data, tab, esc);
       const next = log.firstElementChild;
       next.scrollTop = follow ? next.scrollHeight : top;
+      if (left) next.scrollLeft = left;
     }
 
     tabs.addEventListener('click', ev => {
@@ -202,13 +216,16 @@
       if (info !== lastMetadata) body.querySelector('.z-insp-info').innerHTML = info;
       lastHeader = head;
       lastMetadata = info;
-      body.querySelector('[data-runtime]').innerHTML = esc(runtime(task));
-      const prev = data?.task;
-      if (!prev || prev.spec !== task.spec || prev.blocker !== task.blocker || prev.result_summary !== task.result_summary) {
+      const rt = drawer.querySelector('[data-runtime]') || body.querySelector('[data-runtime]');
+      if (rt) rt.innerHTML = esc(runtime(task));
+      const notesHtml = sections(task, esc);
+      if (notesHtml !== lastNotes) {
+        // Keep every expanded disclosure expanded across live updates.
         const notes = body.querySelector('.z-insp-notes');
-        const expanded = notes.querySelector('details')?.open;
-        notes.innerHTML = sections(task, esc);
-        if (expanded != null) notes.querySelector('details').open = expanded;
+        const opened = new Set(Array.from(notes.querySelectorAll('details[open]')).map(d => d.dataset && d.dataset.sec));
+        notes.innerHTML = notesHtml;
+        notes.querySelectorAll('details').forEach(d => { if (d.dataset && opened.has(d.dataset.sec)) d.open = true; });
+        lastNotes = notesHtml;
       }
       tabs.parentElement.hidden = false;
       const changed = !data || data.log !== next.log || data.log_path !== next.log_path;
