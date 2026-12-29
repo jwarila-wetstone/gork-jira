@@ -13,7 +13,8 @@
 
   const MIN_W = 680;  // the diagram's minimum width; wider panels give the labels the extra room
   const MAX_UNITS = 10;
-  const PITCH = 32; // unit row pitch in the map (CSS px at actual size)
+  const PITCH = 32;        // unit row pitch in the map (CSS px at actual size)
+  const PITCH_COARSE = 44; // touch: every unit row is a full 44px target
   const ACTIVE = { claimed: 1, in_progress: 1 };
   const HARNESSES = { claude: 1, codex: 1, gemini: 1 };
   const STATUSES = { proposed: 1, queued: 1, claimed: 1, in_progress: 1, pr_open: 1, blocked: 1, done: 1, dropped: 1 };
@@ -98,6 +99,15 @@
     const a = ts ? host().ago(ts) : '';
     if (!a) return '';
     return a === 'now' ? 'just now' : a + ' ago';
+  }
+
+  function coarsePointer() {
+    try {
+      return typeof window !== 'undefined' && !!window && typeof window.matchMedia === 'function'
+        && !!window.matchMedia('(pointer: coarse)').matches;
+    } catch (e) {
+      return false;
+    }
   }
 
   function reducedMotion() {
@@ -473,7 +483,7 @@
 
   // A brood unit row: framed 24px caste art, then title and a worded state line. Hit area = one pitch.
   // Identifiers are reserved first; prose is trimmed; the caste moves to the tooltip when space is tight.
-  function renderUnit(u, ux, uy, uid, W) {
+  function renderUnit(u, ux, uy, uid, W, pitch) {
     const { esc } = host();
     const t = u.t;
     const st = u.st;
@@ -490,7 +500,7 @@
     const ident = unitStatusText(t, st);
     const prose = unitDetail(t, st);
     const room = metaChars - ident.length;
-    const withCaste = room >= casteShort.length + 3 + (prose ? 3 + 16 : 0);
+    const withCaste = room >= casteShort.length + 3 + (prose ? 3 + 16 : 0) && casteShort.toLowerCase() !== ident.toLowerCase();
     const left = room - (withCaste ? casteShort.length + 3 : 0) - 3;
     const meta = [ident, withCaste ? casteShort : '', prose && left >= 8 ? clip(prose, left) : ''].filter(Boolean).join(' · ');
     const aria = `Inspect task #${t.id}: ${t.title || 'untitled'} (${ident})`;
@@ -499,7 +509,7 @@
     return `<g class="${esc(cls)}" data-focus-origin="map:${esc(t.id)}:inspect" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" `
       + `aria-label="${esc(aria)}" cursor="pointer">`
       + `<title>${esc(unitTooltip(t, st))}</title>`
-      + `<rect class="z-hit" x="${f1(ux - U / 2 - 4)}" y="${f1(uy - PITCH / 2)}" width="${f1(W - 4 - (ux - U / 2 - 4))}" height="${PITCH}" rx="4" fill="transparent"/>`
+      + `<rect class="z-hit" x="${f1(ux - U / 2 - 4)}" y="${f1(uy - pitch / 2)}" width="${f1(W - 4 - (ux - U / 2 - 4))}" height="${pitch}" rx="4" fill="transparent"/>`
       + frame(ux, uy, U, color, h || 'unknown', uid)
       + `<text x="${f1(lx)}" y="${f1(uy - 2)}" font-size="12.5" font-weight="600" style="fill:${titleFill}">${esc(clip(`#${t.id} ${t.title || 'untitled'}`, titleChars))}</text>`
       + `<text x="${f1(lx)}" y="${f1(uy + 12)}" font-size="12" style="fill:${metaFill}">${esc(meta.length > metaChars + 24 ? clip(meta, metaChars + 24) : meta)}</text>`
@@ -517,8 +527,9 @@
     const units = ranked.slice(0, maxUnits);
     const hiddenUnits = ranked.slice(maxUnits);
     const n = units.length;
-    const span = n > 1 ? (n - 1) * PITCH : 0;
-    const H = Math.max(160, span + PITCH + (hiddenUnits.length ? 36 : 16));
+    const pitch = coarsePointer() ? PITCH_COARSE : PITCH;
+    const span = n > 1 ? (n - 1) * pitch : 0;
+    const H = Math.max(160, span + pitch + (hiddenUnits.length ? 36 : 16));
     const cy = Math.round((hiddenUnits.length ? H - 20 : H) / 2);
     const uid = 'zt-' + (String(sw.id == null ? sw.name || '' : sw.id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'swarm');
     keepUnitFocus(uid);
@@ -541,7 +552,7 @@
     // Brood tendrils fan out from the Hatchery to a straight column of units.
     const top = cy - span / 2;
     units.forEach((u, i) => {
-      const y = top + i * PITCH;
+      const y = top + i * pitch;
       out.push(tendril(curve(HX + S / 2 + 4, cy, UX - U / 2 - 4, y, 0), u.st, unitColor(u), u.st === 'working' && !isStalled(u)));
     });
     if (n === 0) out.push(tendril(curve(HX + S / 2 + 4, cy, UX - U / 2 - 4, cy, 0), 'queued', C.faint, false));
@@ -576,7 +587,7 @@
       + nodeLabels(HX, cy + LABEL_DY, 'Hatchery', clip(name, 18), C.mut)
       + '</g>');
 
-    units.forEach((u, i) => out.push(renderUnit(u, UX, top + i * PITCH, uid, W)));
+    units.forEach((u, i) => out.push(renderUnit(u, UX, top + i * pitch, uid, W, pitch)));
 
     if (n === 0) {
       out.push('<g class="z-empty">'

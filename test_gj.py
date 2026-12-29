@@ -3329,6 +3329,27 @@ if (!wide.includes('viewBox="0 0 790 ') || !/height="(\d+)"/.test(wide) || wide.
   throw new Error('wide map should widen the viewBox but keep its height');
 }
 
+// Touch: coarse pointers get a 44px unit pitch (six units = 6x44 + 16 = 280px), hit rows never overlap;
+// fine pointers keep 32px. A queued Larva reads "larva", not "larva · Larva" (the tooltip keeps the caste).
+const six = Object.assign({}, tile, { tasks: tile.tasks.concat([
+  { id: 43, title: 'Pan at low bandwidth', status: 'queued', harness: '', prs: [] },
+  { id: 37, title: 'Spare', status: 'queued', harness: 'gemini', prs: [] },
+]) });
+const pitchOf = svg => { const ys = [...svg.matchAll(/<rect class="z-hit" x="[^"]+" y="([\d.]+)" width="[^"]+" height="(\d+)"/g)].map(m => [Number(m[1]), Number(m[2])]); return ys; };
+const fineMap = topo.renderSwarmMap(six);
+const fineRows = pitchOf(fineMap);
+if (fineRows.length !== 6 || fineRows.some(r => r[1] !== 32) || fineMap.match(/height="(\d+)"/)[1] !== '208') throw new Error('fine pointer should keep 32px rows at 208px: ' + JSON.stringify(fineRows));
+const savedMM = sandbox.window.matchMedia;
+sandbox.window.matchMedia = q => ({ matches: /pointer:\s*coarse/.test(q) });
+const coarseMap = topo.renderSwarmMap(six);
+sandbox.window.matchMedia = savedMM;
+const coarseRows = pitchOf(coarseMap);
+if (coarseRows.length !== 6 || coarseRows.some(r => r[1] !== 44)) throw new Error('coarse pointer rows must be 44px: ' + JSON.stringify(coarseRows));
+if (coarseRows.some((r, i) => i && r[0] < coarseRows[i - 1][0] + coarseRows[i - 1][1])) throw new Error('coarse hit rows overlap: ' + JSON.stringify(coarseRows));
+if (coarseMap.match(/height="(\d+)"/)[1] !== '280') throw new Error('six coarse units should be 280px high');
+if (/larva · Larva/i.test(fineMap) || !fineMap.includes('>larva</text>')) throw new Error('queued Larva line should read "larva" once');
+if (!fineMap.includes('Larva\nStatus: queued')) throw new Error('Larva caste stays in the tooltip');
+
 // Freshness chips (Team details) pause calmly (no warn/bad overdue alarm) when report_gate skips reports or swarm is non-active
 const oldTs = Math.floor(Date.now() / 1000) - 6 * 3600;
 const pausedStrip = topo.renderTeamVitals({

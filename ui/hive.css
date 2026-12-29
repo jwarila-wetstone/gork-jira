@@ -926,3 +926,26 @@ aside.wide .z-ops-code-block pre, .z-ops-code-block pre { margin: 0; padding: 10
     .hive .drone { grid-template-columns: minmax(0, 1fr) auto 44px; }
   }
 }
+
+/* Touch phones: every target >= 44x44 with zero overlap. Gate badges reserve 10px block margins so their
+   hit extensions stay inside the links row; the ten supply slots wrap to two rows of five. */
+@media (pointer: coarse) and (max-width: 799px) {
+  body.view-hive header { padding-block: 2px; row-gap: 2px; }
+  body.view-hive header .tabs { padding-block: 2px; }
+  body.view-hive header .tab, body.view-hive #toolsbtn { position: relative; }
+  body.view-hive header .tab::after, body.view-hive #toolsbtn::after {
+    content: ""; position: absolute; inset: -4px 0;
+  }
+  body.view-hive #toolsbtn::after { inset: -5px -1px; }
+  body.view-hive #q { min-height: 44px; }
+  body.view-hive .hive .btn, body.view-hive .toolmenu .btn, .hive .z-q-showall {
+    min-height: 44px;
+  }
+  .hive .z-row-links > .z-gate-link, .hive .z-row-links > button.z-pr-ops-badge {
+    margin-block: 10px;
+  }
+  .hive .z-rep-filters .z-pill { min-width: 44px; }
+  .hive .z-pips { display: grid; grid-template-columns: repeat(5, 44px); }
+  .hive .z-pip { width: 44px; height: 44px; }
+}
+
