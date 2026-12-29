@@ -238,6 +238,34 @@ body.view-hive:has(#drawer.on) .hive .z-portrait-box .z-anim { display: none; }
 body.view-hive:has(#drawer.on) .hive .z-portrait-box .z-still-twin { display: block; }
 .z-portrait-box.offline .z-portrait-img, .z-portrait-box.dropped .z-portrait-img { filter: grayscale(.5) brightness(1.1); }
 
+/* The focused team console alone: a 154x7 tapered bronze/plum crest and a chitin wash behind its head. */
+.hive .z-team-head { position: relative; isolation: isolate; }
+.hive .z-team-head::before, .hive .z-team-head::after {
+  content: ""; position: absolute; z-index: -1; pointer-events: none;
+  top: -12px; left: -16px; border-top-left-radius: 7px;
+}
+.hive .z-team-head::before {
+  width: min(100%, 360px); height: 78px;
+  background: radial-gradient(ellipse 95% 97% at 5% 0%, #472834 0%, #2e1e2b 43%, transparent 100%);
+}
+.hive .z-team-head::after {
+  width: 154px; height: 7px;
+  background: linear-gradient(112deg, #83523c, #d19962 23%, #864962 68%, #492e44);
+  clip-path: polygon(0 0, 100% 0, 53% 34%, 43% 78%, 23% 38%, 0 100%);
+}
+@media (max-width: 799px) {
+  .hive .z-team-head::before, .hive .z-team-head::after { left: -12px; }
+}
+.z-team-head .z-portrait-box.md.offline .z-anim { filter: grayscale(.20) brightness(1.55) contrast(1.04); }
+/* Pool caste art: one 1px bronze-to-plum lip with alternating 9/4px radii around the 28px icon. */
+.hive .z-row-ico { position: relative; isolation: isolate; width: 28px; height: 28px; }
+.hive .z-row-ico::before {
+  content: ""; position: absolute; z-index: -1; inset: -1px; pointer-events: none;
+  border-radius: 9px 4px;
+  background: linear-gradient(135deg, #926044, #533b40 36%, #392738 70%, #77405d);
+}
+.hive .z-row-ico .z-caste-ico { display: block; border-radius: 8px 3px; }
+
 /* ---------------------------------------------------------------- layout */
 .hive { padding: 16px; scrollbar-width: thin; }
 .hive.on { display: block; }
@@ -299,8 +327,8 @@ body.view-hive:has(#drawer.on) .hive .z-portrait-box .z-still-twin { display: bl
 }
 .z-roster-list > .z-team-row:first-child { border-top-color: transparent; }
 .z-team-row:hover { background: var(--z-surface-3); }
-.z-team-row.sel { background: var(--z-sel); box-shadow: inset 3px 0 0 var(--z-amber); border-radius: 5px; }
-.z-team-row.sel + .z-team-row, .z-team-row:hover + .z-team-row { border-top-color: transparent; }
+.z-team-row[aria-current="true"] { background: var(--z-sel); box-shadow: inset 3px 0 0 var(--z-amber); border-radius: 5px; }
+.z-team-row[aria-current="true"] + .z-team-row, .z-team-row:hover + .z-team-row { border-top-color: transparent; }
 .z-team-l1 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 14px; line-height: 20px; font-weight: 600; min-width: 0; }
 .z-team-name { min-width: 0; overflow-wrap: anywhere; }
 .z-team-cap { flex: none; color: var(--z-mut); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
@@ -500,7 +528,7 @@ body.view-hive .z-node:focus-visible { outline: none; }
 .hive .drone {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto 32px;
   column-gap: 10px;
   align-items: center;
   min-height: 56px;
@@ -508,6 +536,11 @@ body.view-hive .z-node:focus-visible { outline: none; }
   border-top: 1px solid var(--z-border);
 }
 .z-group-body > .drone:first-child { border-top-color: transparent; }
+.hive .drone > .z-row-inspect { grid-column: 1; grid-row: 1; }
+.hive .drone > .z-row-links { grid-column: 2; grid-row: 1; }
+.hive .drone > .z-row-state { grid-column: 3; grid-row: 1; }
+.hive .drone > .z-row-more { grid-column: 4; grid-row: 1; }
+.hive .drone > .z-row-acts { grid-column: 1 / -1; grid-row: 2; }
 .z-row-inspect {
   display: grid; grid-template-columns: 28px minmax(0, 1fr); column-gap: 10px; align-items: center;
   min-width: 0; margin: 0 -6px; padding: 4px 6px; border: 0; border-radius: 5px;
@@ -519,10 +552,14 @@ body.view-hive .z-node:focus-visible { outline: none; }
 .hive .drone .dtitle { font-size: 14px; line-height: 20px; }
 .hive .drone .dsub { font-size: 13px; line-height: 18px; color: var(--z-mut); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hive .drone.blocked .z-doing { color: var(--z-blood-fg); }
-.hive .drone.stalled .z-doing { color: var(--z-amber); }
 .hive .drone.done .dtitle, .hive .drone.dropped .dtitle { color: var(--z-mut); font-weight: 550; }
 .hive .drone.dropped .dtitle { text-decoration: line-through; text-decoration-color: var(--z-faint); }
-.z-row-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 10px; max-width: 320px; }
+.z-row-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 10px; max-width: 320px; }
+.hive .z-row-links a.chip { display: inline-flex; align-items: center; min-height: 32px; }
+.hive .z-gate-link, .hive button.chip.z-pr-ops-badge, aside.wide button.chip.z-pr-ops-badge { position: relative; display: inline-flex; align-items: center; }
+.hive .z-gate-link::after, .hive button.chip.z-pr-ops-badge::after, aside.wide button.chip.z-pr-ops-badge::after {
+  content: ""; position: absolute; left: -1px; right: -1px; top: -5px; bottom: -5px;
+}
 .z-more-n { color: var(--z-faint); font-size: 12px; }
 .z-gate-link {
   min-height: 24px; padding: 0 6px; border: 1px solid currentColor; border-radius: 5px; background: none;
@@ -545,8 +582,11 @@ body.view-hive .z-node:focus-visible { outline: none; }
 .z-row-more:hover, .z-row-more[aria-expanded="true"] { color: var(--z-fg); background: var(--z-surface-3); }
 .z-row-acts { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; padding: 2px 0 8px; }
 @container (max-width: 560px) {
-  .hive .drone { grid-template-columns: minmax(0, 1fr) auto auto; }
-  .hive .z-row-links { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; max-width: none; padding: 0 0 4px 38px; }
+  .hive .drone { grid-template-columns: minmax(0, 1fr) auto 32px; }
+  .hive .drone > .z-row-state { grid-column: 2; grid-row: 1; }
+  .hive .drone > .z-row-more { grid-column: 3; grid-row: 1; }
+  .hive .drone > .z-row-links { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; max-width: none; padding: 0 0 4px 38px; }
+  .hive .drone > .z-row-acts { grid-row: 3; }
 }
 
 /* ---------------------------------------------------------------- reports */
@@ -585,6 +625,7 @@ body.view-hive .z-node:focus-visible { outline: none; }
 .z-ci-table thead th, .z-tp-table thead th { border-top: 0; color: var(--z-mut); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .z-ci-table th:first-child, .z-tp-table th:first-child, .z-tp-table .z-tp-counts { text-align: left; }
 .z-ci-table .z-ci-name { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.z-telemetry.expanded .z-ci-table .z-ci-name { max-width: none; width: auto; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .z-ci-table td { white-space: nowrap; }
 .z-tp-table caption { text-align: left; margin-top: 10px; }
 .z-tp-counts { color: var(--z-mut); }
@@ -841,6 +882,10 @@ aside.wide .z-ops-code-block pre, .z-ops-code-block pre { margin: 0; padding: 10
   .z-crit-desk { display: none; }
   .z-crit-phone { display: inline; }
   .hive .panel { padding: 12px; }
+  .hive .panel.z-queue, .hive .panel.z-queue.clear { padding: 0; }
+  /* Activity keeps its 36px face; an invisible box extends the hit 4px up and down (44px), inside the gaps. */
+  body.view-hive #actbtn { position: relative; }
+  body.view-hive #actbtn::after { content: ""; position: absolute; left: -1px; right: -1px; top: -5px; bottom: -5px; }
   .z-q-row { grid-template-columns: 20px minmax(0, 1fr); padding: 8px 12px; row-gap: 6px; }
   .z-q-row.agent { grid-template-columns: minmax(0, 1fr); }
   .z-q-acts { grid-column: 2; justify-content: flex-start; }
@@ -873,4 +918,11 @@ aside.wide .z-ops-code-block pre, .z-ops-code-block pre { margin: 0; padding: 10
 @media (pointer: coarse) {
   .hive .btn, aside.wide .btn, .z-disc, .z-pill, .z-q-tab, .z-group-head, .z-roster-fold, .z-row-more { min-height: 44px; }
   .z-row-more { width: 44px; }
+  .hive .drone { grid-template-columns: minmax(0, 1fr) auto auto 44px; }
+  .hive .z-row-links { gap: 20px 12px; }
+  .hive .z-row-links a.chip { min-height: 44px; }
+  .hive .z-gate-link::after, .hive button.chip.z-pr-ops-badge::after, aside.wide button.chip.z-pr-ops-badge::after { top: -11px; bottom: -11px; }
+  @container (max-width: 560px) {
+    .hive .drone { grid-template-columns: minmax(0, 1fr) auto 44px; }
+  }
 }

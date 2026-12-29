@@ -443,7 +443,7 @@
     const bits = [];
     if (f.humanCount) bits.push(`<span class="z-you">${f.humanCount} for you</span>`);
     if (ctx.q) bits.push(`<span class="z-match${m && m.hit ? '' : ' none'}">${m && m.hit ? (m.swarmHit ? 'team matches' : plural(m.count, 'match', 'matches')) : 'no matches'}</span>`);
-    else if (f.group !== 'active') bits.push(`<span class="z-ex idle">${esc(f.s.status || 'done')}</span>`);
+    else if (f.group !== 'active') bits.push(`<span class="z-ex idle">${plural((f.s.tasks || []).length, 'task')}</span>`);
     else if (f.ex) bits.push(`<span class="z-ex ${esc(f.ex[1])}">${esc(f.ex[0])}</span>`);
     else if (f.working) bits.push(`<span class="z-ex ok">${f.working} working</span>`);
     const cap = f.group === 'active' ? `${f.used}/${f.cap}` : esc(f.s.status || 'done');
@@ -549,6 +549,20 @@
     return {shown: shown.slice(0, 3), more: Math.max(0, prs.length - Math.min(shown.length, 3))};
   }
 
+  // A short plain-text activity label: Markdown syntax stripped, tool/code dumps reduced to the tool name.
+  // Blockers stay verbatim elsewhere; the exact live text stays in the Inspector.
+  function activityLabel(raw) {
+    const text = String(raw ?? '')
+      .replace(/\[([^\]\n]+)\]\([^)\s]*\)?/g, '$1')
+      .replace(/\*\*|__|`+|~~/g, '')
+      .replace(/\s+/g, ' ').trim();
+    if (!text) return '';
+    const tool = /^([A-Za-z][\w.-]{0,30})\s*[:(]\s*(.*)$/.exec(text);
+    if (tool && /[{}();=<>$]|=>|\bawait\b|\beval\b|\bfunction\b/.test(tool[2])) return `${tool[1]} tool call`;
+    if (/^[\[{(<]/.test(text) || (text.match(/[{}();=<>$]/g) || []).length > 6) return 'tool call';
+    return text.length > 90 ? text.slice(0, 89).trimEnd() + '…' : text;
+  }
+
   function droneRow(t, host, icons, ctx) {
     const {esc, ago} = host;
     const id = esc(t.id);
@@ -558,16 +572,16 @@
     const cls = ['drone', t.status, lv.state === 'working' ? 'working' : '', lv.state === 'stalled' ? 'stalled' : '', lv.pid_alive ? 'live' : '']
       .filter(Boolean).map(esc).join(' ');
     const doing = bucket === 'blocked' ? (t.blocker || '')
-      : bucket === 'active' ? (lv.doing || '')
-      : bucket === 'pr' && lv.pid_alive ? (lv.doing || '') : '';
+      : bucket === 'active' ? activityLabel(lv.doing)
+      : bucket === 'pr' && lv.pid_alive ? activityLabel(lv.doing) : '';
     const who = t.assignee || icons.label(t.harness);
     const prChip = typeof host.prChip === 'function' ? host.prChip : () => '';
     const {shown, more} = rowPrs(t);
     const gate = ctx.gateByTask.get(String(t.id));
-    const links = shown.map(p => prChip(p, {words: true})).join('')
+    const links = shown.map(p => prChip(p, {words: true, origin: `pool:${t.id}`})).join('')
       + (more ? `<span class="z-more-n">+${more} PR${more === 1 ? '' : 's'}</span>` : '')
       + (gate && !shown.some(p => (p.ops_gates || []).some(x => String(x.id) === String(gate.id)))
-        ? `<button type="button" class="z-gate-link ${gate.ops_state === 'authorized' ? 'ok' : 'bad'}" data-evo-open="${esc(gate.id)}" title="${esc(`Manual Ops Gate #${gate.id}: ${gate.title || ''}`)}">Gate #${esc(gate.id)}</button>` : '');
+        ? `<button type="button" class="z-gate-link ${gate.ops_state === 'authorized' ? 'ok' : 'bad'}" data-focus-origin="pool:${id}:gate:${esc(gate.id)}" data-evo-open="${esc(gate.id)}" title="${esc(`Manual Ops Gate #${gate.id}: ${gate.title || ''}`)}">Gate #${esc(gate.id)}</button>` : '');
     const actsKey = `acts:${t.id}`;
     const hasActs = Boolean(t.resume || t.status === 'proposed' || lv.pid_alive);
     const actsOpen = hasActs && isOpen(actsKey, false);
@@ -578,7 +592,7 @@
       </div>` : '';
     const age = ago(bucket === 'active' && lv.seen ? lv.seen : (t.finished_at && bucket === 'archive' ? t.finished_at : t.updated_at));
     return `<div class="${cls}" data-task-id="${id}">
-      <button type="button" class="z-row-inspect" data-hive-act="inspect" data-id="${id}" title="Inspect Drone #${id}">
+      <button type="button" class="z-row-inspect" data-focus-origin="pool:${id}:inspect" data-hive-act="inspect" data-id="${id}" title="Inspect Drone #${id}">
         <span class="z-row-ico">${icons.caste(t.harness, 28)}</span>
         <span class="z-row-main"><span class="dtitle">#${id} ${hl(t.title, ctx.q, esc)}</span>
           <span class="dsub">${esc(who)}${doing ? `<span class="z-sep" aria-hidden="true"> · </span><span class="z-doing">${esc(doing)}</span>` : ''}</span></span>
@@ -637,7 +651,7 @@
     const banner = blockers.length ? `<div class="z-swarm-ops-banner">
         <span class="z-ban-txt"><b>Team paused by ops gate${blockers.length > 1 ? 's' : ''}</b>
         ${blockers.map(b => `#${esc(b.id)} ${esc(b.title)} · ${esc(OPS_TIMING_WORD[b.ops_timing] || 'manual ops')} · ${esc(b.ops_state === 'authorized' ? 'Overlord executing' : 'needs Overmind')}`).join('; ')}</span>
-        <button type="button" class="btn sm z-ops-open-btn" data-evo-open="${esc(blockers[0].id)}">Open gate #${esc(blockers[0].id)}</button>
+        <button type="button" class="btn sm z-ops-open-btn" data-focus-origin="team:${esc(sid)}:gate:${esc(blockers[0].id)}" data-evo-open="${esc(blockers[0].id)}">Open gate #${esc(blockers[0].id)}</button>
       </div>` : '';
     const disc = (key, open, label, cls) => `<button type="button" class="z-disc ${cls}${open ? ' on' : ''}" data-hive-toggle="${esc(key)}" aria-expanded="${open}"${open ? ` aria-controls="z-${esc(key.replace(':', '-'))}"` : ''}>${label}</button>`;
     const sigs = Array.isArray(s.open_signals) ? s.open_signals : [];
@@ -646,7 +660,7 @@
         ${safeRender(topo.renderTeamVitals, s)}
         ${sigs.length ? `<div class="z-team-sigs"><h4 class="z-h4">Open signals</h4>${sigs.map(sig => `<p class="z-team-sig">
             <b>${esc(SIG_WORD[sig.kind] || sig.kind)}</b> · ${esc(sig.from_agent)} → ${esc(sig.to_agent)}
-            ${sig.task_id ? `· <button type="button" class="z-link" data-hive-act="inspect" data-id="${esc(sig.task_id)}">#${esc(sig.task_id)}</button>` : ''}
+            ${sig.task_id ? `· <button type="button" class="z-link" data-focus-origin="team:${esc(sid)}:sig:${esc(sig.id)}:task:${esc(sig.task_id)}" data-hive-act="inspect" data-id="${esc(sig.task_id)}">#${esc(sig.task_id)}</button>` : ''}
             · ${esc(mdPreview(sig.body, 120))}</p>`).join('')}</div>` : ''}
         ${s.overlord_resume ? `<div class="dacts"><button type="button" class="btn sm" data-hive-act="copy" data-v="${esc(s.overlord_resume)}">Copy Overlord link</button></div>` : ''}
       </div>` : '';
@@ -665,7 +679,7 @@
       </div>
       ${banner}
       ${supplyOpen ? `<div class="z-team-panel" id="z-${esc(supplyKey.replace(':', '-'))}">${safeRender(topo.renderSupplyStrip, s)}</div>` : ''}
-      ${topoOpen ? `<div class="z-team-panel z-topo" id="z-${esc(topoKey.replace(':', '-'))}">${safeRender(topo.renderSwarmMap, s, {closeKey: topoKey})}</div>` : ''}
+      ${topoOpen ? `<div class="z-team-panel z-topo" id="z-${esc(topoKey.replace(':', '-'))}">${safeRender(topo.renderSwarmMap, s, {closeKey: topoKey, width: ctx.topoWidth})}</div>` : ''}
       ${details}
       ${poolHtml(s, m, host, icons, ctx)}
     </section>`;
@@ -828,10 +842,10 @@
     if (tasks.length) {
       tasks.slice(0, 2).forEach(t => {
         const lbl = t.assignee ? `#${t.id} ${t.assignee}` : `#${t.id}`;
-        links.push(`<button type="button" class="z-link" data-hive-act="inspect" data-id="${esc(t.id)}" title="Inspect Drone #${esc(t.id)}: ${esc(t.title)}">${esc(lbl)}</button>`);
+        links.push(`<button type="button" class="z-link" data-focus-origin="queue:${esc(d.id)}:task:${esc(t.id)}" data-hive-act="inspect" data-id="${esc(t.id)}" title="Inspect Drone #${esc(t.id)}: ${esc(t.title)}">${esc(lbl)}</button>`);
       });
     } else if (d.task_id) {
-      links.push(`<button type="button" class="z-link" data-hive-act="inspect" data-id="${esc(d.task_id)}" title="Inspect Drone #${esc(d.task_id)}">#${esc(d.task_id)}</button>`);
+      links.push(`<button type="button" class="z-link" data-focus-origin="queue:${esc(d.id)}:task:${esc(d.task_id)}" data-hive-act="inspect" data-id="${esc(d.task_id)}" title="Inspect Drone #${esc(d.task_id)}">#${esc(d.task_id)}</button>`);
     }
     const prs = Array.isArray(lin.prs) ? lin.prs : [];
     prs.slice(0, 2).forEach(p => {
@@ -840,7 +854,7 @@
     });
     const docs = (Array.isArray(lin.docs) ? lin.docs : []).filter(x => x.readable);
     docs.slice(0, 2).forEach(doc => {
-      links.push(`<button type="button" class="z-link doc" data-evo-open="${esc(d.id)}" data-doc-idx="${esc(doc.idx)}" title="Open ${esc(doc.display_path)}">${esc(doc.label)}</button>`);
+      links.push(`<button type="button" class="z-link doc" data-focus-origin="queue:${esc(d.id)}:doc:${esc(doc.idx)}" data-evo-open="${esc(d.id)}" data-doc-idx="${esc(doc.idx)}" title="Open ${esc(doc.display_path)}">${esc(doc.label)}</button>`);
     });
     return links.length ? `<p class="z-evo-prov">${links.join('<span class="z-sep" aria-hidden="true"> · </span>')}</p>` : '';
   }
@@ -901,14 +915,14 @@
       ? `${authDocLocked
            ? `<button class="btn sm z-cmd-btn" data-ops-rev-locked="1" data-ops-action="complete" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">I ran it (Done)</button>`
            : `<button class="btn sm z-cmd-btn" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>I ran it (Done)</button>`}
-         <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">Revoke &amp; Discuss</button>
+         <button class="btn sm z-cmd-btn" data-focus-origin="queue:discuss:${esc(g.id)}" data-evo-open="${esc(g.id)}" data-focus-reply="1">Revoke &amp; Discuss</button>
          <button class="btn sm z-cmd-btn bad z-skip" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Defer / Skip</button>`
       : `${needsReview
            ? `<button class="btn sm z-cmd-btn primary" data-ops-rev-locked="1" data-ops-action="authorize" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">Authorize Overlord</button>
               <button class="btn sm z-cmd-btn" data-ops-rev-locked="1" data-ops-action="complete" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" disabled title="${esc(revLockTip)}">I ran it (Done)</button>`
            : `<button class="btn sm z-cmd-btn primary" data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Authorize Overlord</button>
               <button class="btn sm z-cmd-btn" data-dec-act="approved" data-ops-action="complete" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>I ran it (Done)</button>`}
-         <button class="btn sm z-cmd-btn" data-evo-open="${esc(g.id)}" data-focus-reply="1">Discuss</button>
+         <button class="btn sm z-cmd-btn" data-focus-origin="queue:discuss:${esc(g.id)}" data-evo-open="${esc(g.id)}" data-focus-reply="1">Discuss</button>
          <button class="btn sm z-cmd-btn bad z-skip" data-dec-act="rejected" data-ops-action="skip" data-dec-quick="1" data-id="${esc(g.id)}" data-prop-rev="${esc(propRev)}" data-dec-rev="${esc(decRev)}" data-doc-digest="${esc(docDig)}"${busy}>Defer / Skip</button>`;
     const changeChip = (needsReview || authDocLocked)
       ? `<span class="z-flag warn">${docDrifted && !revChanged ? 'DOC CHANGED' : `REVISED · REV ${esc(propRev)}`}</span>`
@@ -947,7 +961,7 @@
       meta: [esc(g.swarm_name || 'No team'), esc(OPS_TIMING_WORD[g.ops_timing] || 'manual ops'),
         human ? esc(scope) : owner, ...linkedRefs(g).map(esc), `<span class="age">${esc(ago(g.created_at))}</span>`],
       flags: [opsStateFlag(g, human), changeChip].filter(Boolean).join(' '),
-      primary: `<button type="button" class="btn sm z-q-review" data-evo-open="${esc(g.id)}">${reviewLabel}</button>`,
+      primary: `<button type="button" class="btn sm z-q-review" data-focus-origin="queue:review:${esc(g.id)}" data-evo-open="${esc(g.id)}">${reviewLabel}</button>`,
       details,
     }, host, ctx);
   }
@@ -976,7 +990,7 @@
       ${rec ? `<p class="z-evo-triage-rec">Recommended: ${esc(rec)}</p>` : ''}
       <div class="dacts z-q-actions">
         <button class="btn sm z-cmd-btn" data-dec-act="approved" data-dec-quick="1" data-id="${esc(d.id)}" data-prop-rev="${esc(Number(d.proposal_rev || 1))}"${busy}>Quick approve</button>
-        <button class="btn sm z-cmd-btn" data-evo-open="${esc(d.id)}" data-focus-reply="1">Discuss</button>
+        <button class="btn sm z-cmd-btn" data-focus-origin="queue:discuss:${esc(d.id)}" data-evo-open="${esc(d.id)}" data-focus-reply="1">Discuss</button>
       </div>`;
     return qRowShell(item, {
       human, type: 'Design',
@@ -984,7 +998,7 @@
       title: `#${esc(d.id)} ${hl(d.title, ctx.q, esc)}`,
       meta: [esc(d.swarm_name || 'No team'), optsCount ? `${optsCount} options` : '', ...tasks.map(id => `task #${esc(id)}`),
         ...linkedRefs(d).map(esc), human ? '' : 'Overlord', esc(statusWord), `<span class="age">${esc(ago(d.created_at))}</span>`],
-      primary: `<button type="button" class="btn sm z-q-review" data-evo-open="${esc(d.id)}">Review</button>`,
+      primary: `<button type="button" class="btn sm z-q-review" data-focus-origin="queue:review:${esc(d.id)}" data-evo-open="${esc(d.id)}">Review</button>`,
       details,
     }, host, ctx);
   }
@@ -995,13 +1009,13 @@
     const word = SIG_WORD[s.kind] || String(s.kind || 'Signal');
     const owner = human ? 'Overmind' : (item.owner || `owner unknown${item.ownerRaw ? ' (' + item.ownerRaw + ')' : ''}`);
     const details = `<div class="md z-sig-body">${renderMarkdown(s.body)}</div>
-      <p class="z-q-l2">${esc(s.from_agent || 'agent')} → ${esc(s.to_agent || 'unassigned')}${s.task_id ? ` · <button type="button" class="z-link" data-hive-act="inspect" data-id="${esc(s.task_id)}" title="Inspect Drone #${esc(s.task_id)}">task #${esc(s.task_id)}</button>` : ''}</p>
+      <p class="z-q-l2">${esc(s.from_agent || 'agent')} → ${esc(s.to_agent || 'unassigned')}${s.task_id ? ` · <button type="button" class="z-link" data-focus-origin="queue:sig:${esc(s.id)}:task:${esc(s.task_id)}" data-hive-act="inspect" data-id="${esc(s.task_id)}" title="Inspect Drone #${esc(s.task_id)}">task #${esc(s.task_id)}</button>` : ''}</p>
       <div class="dacts z-q-actions"><button class="btn sm z-cmd-btn" data-hive-act="resolve" data-id="${esc(s.id)}">Resolve</button></div>`;
     return qRowShell(item, {
       human, type: word, cls: 'sig',
-      mark: icons.mark('sc2_neural.png', 20),
+      mark: icons.mark('sc2_overseer.png', 20),
       title: `${s.task_id ? `From #${esc(s.task_id)} — ` : ''}${hl(mdPreview(s.body, 110) || word, ctx.q, esc)}`,
-      meta: [esc(s.swarm_name || 'No team'), esc(String(s.kind || '').toUpperCase()), `${esc(s.from_agent || 'agent')} → ${esc(owner)}`,
+      meta: [esc(s.swarm_name || 'No team'), `${esc(s.from_agent || 'agent')} → ${esc(owner)}`,
         `<span class="age">${esc(ago(s.created_at))}</span>`],
       details, detailsLabel: 'View',
     }, host, ctx);
@@ -1020,7 +1034,7 @@
     const note = g.ops_evidence || g.overmind_reply || '';
     const meta = [g.swarm_name, OPS_STATE_WORD[st] || st, OPS_TIMING_WORD[g.ops_timing] || '', g.task_id ? `task #${g.task_id}` : '']
       .filter(Boolean).map(esc).join(' · ');
-    return `<button type="button" class="z-hist-row z-dec-resolved ${esc(st === 'completed' ? 'approved' : 'rejected')}" data-evo-open="${esc(g.id)}" title="Open ops gate #${esc(g.id)}">
+    return `<button type="button" class="z-hist-row z-dec-resolved ${esc(st === 'completed' ? 'approved' : 'rejected')}" data-focus-origin="history:${esc(g.id)}" data-evo-open="${esc(g.id)}" title="Open ops gate #${esc(g.id)}">
       <span class="z-hist-l1"><span class="dtitle">#${esc(g.id)} ${esc(g.title)}</span><span class="age">${esc(ago(g.updated_at || g.decided_at || g.created_at))}</span></span>
       <span class="z-hist-l2">${meta}${note ? ` · ${st === 'completed' ? 'Verified' : 'Note'}: ${esc(mdPreview(note, 140))}` : ''}</span>
     </button>`;
@@ -1029,7 +1043,7 @@
   function resolvedDecisionRow(d, host) {
     const {esc, ago} = host;
     const meta = [d.swarm_name, d.status].filter(Boolean).map(esc).join(' · ');
-    return `<button type="button" class="z-hist-row z-dec-resolved ${esc(d.status)}" data-evo-open="${esc(d.id)}" title="Open decision #${esc(d.id)}">
+    return `<button type="button" class="z-hist-row z-dec-resolved ${esc(d.status)}" data-focus-origin="history:${esc(d.id)}" data-evo-open="${esc(d.id)}" title="Open decision #${esc(d.id)}">
       <span class="z-hist-l1"><span class="dtitle">#${esc(d.id)} ${esc(d.title)}</span><span class="age">${esc(ago(d.decided_at || d.created_at))}</span></span>
       <span class="z-hist-l2">${meta}${d.overmind_reply ? ` · Overmind: ${esc(mdPreview(d.overmind_reply, 140))}` : ''}</span>
     </button>`;
@@ -1220,7 +1234,7 @@
       return `<tr><th scope="row">${esc(s.name)}</th><td>${done24}</td><td class="z-tp-counts">${parts}</td></tr>`;
     }).join('');
     const extra = ci.length > 3 || throughput;
-    return `<section class="panel z-telemetry" aria-labelledby="z-queen-title" data-focus-section="queen">
+    return `<section class="panel z-telemetry${more ? ' expanded' : ''}" aria-labelledby="z-queen-title" data-focus-section="queen">
       <div class="phead">${icons.mark('sc2_queen.png', 22)}<h3 class="z-h" id="z-queen-title" tabindex="-1" data-focus-head>Queen telemetry</h3><span class="z-scope-word">Global</span></div>
       <p class="z-q-sub">Recurring CI failures across efforts</p>
       ${ci.length ? table(ci.slice(0, 3)) : '<p class="z-quiet">No recurring CI failures</p>'}
@@ -1233,6 +1247,7 @@
 
   // ---- Refresh-safe rendering
   const FOCUS_KEYS = [
+    ['focusOrigin', 'data-focus-origin'],
     ['decInput', 'data-dec-input'],
     ['decAct', 'data-dec-act'],
     ['evoOpen', 'data-evo-open'],
@@ -1247,12 +1262,28 @@
 
   // Controls can repeat (several "Copy resume" buttons, a Review and a Discuss per gate), so a focused
   // control is identified by its attributes plus its position among the controls that share them.
+  // A candidate must be focusable right now: rendered (not display:none or hidden), enabled and not inert.
+  function focusable(x) {
+    if (!x) return false;
+    if (typeof x.getClientRects === 'function' && !x.getClientRects().length) return false;
+    if (x.disabled) return false;
+    return !(typeof x.closest === 'function' && x.closest('[inert]'));
+  }
+
   function focusSiblings(h, f) {
     return Array.from(h.querySelectorAll(`[${f.attr}]`)).filter(x => (
       x.dataset[f.prop] === f.val && x.tagName === f.tag && x.dataset.id === f.id
       && x.dataset.v === f.v && x.dataset.opsAction === f.opsAction
       && x.dataset.propRev === f.propRev && x.dataset.decRev === f.decRev
-      && x.dataset.docDigest === f.docDigest));
+      && x.dataset.docDigest === f.docDigest) && focusable(x));
+  }
+
+  // Focus el and report whether it actually took focus.
+  function focusNow(el) {
+    if (!el || typeof el.focus !== 'function') return false;
+    el.focus({preventScroll: true});
+    return typeof document === 'undefined' || !('activeElement' in document) || document.activeElement === el
+      || document.activeElement === null || document.activeElement === undefined;
   }
 
   function captureState(h) {
@@ -1280,7 +1311,7 @@
       // Plain links (PR chips, provenance) carry no data identity: remember them by href and position.
       if (!st.focus && ae.tagName === 'A' && typeof ae.getAttribute === 'function' && ae.getAttribute('href')) {
         const href = ae.getAttribute('href');
-        st.link = {href, nth: Math.max(0, Array.from(h.querySelectorAll('a')).filter(a => a.getAttribute('href') === href).indexOf(ae))};
+        st.link = {href, nth: Math.max(0, Array.from(h.querySelectorAll('a')).filter(a => a.getAttribute('href') === href && focusable(a)).indexOf(ae))};
       }
       const sec = typeof ae.closest === 'function' ? ae.closest('[data-focus-section]') : null;
       if (sec && sec.dataset) st.section = sec.dataset.focusSection;
@@ -1294,22 +1325,21 @@
     if (f) {
       const same = focusSiblings(h, f);
       const el = same[f.nth] || same[0];
-      if (el) {
-        el.focus({preventScroll: true});
+      if (el && focusNow(el)) {
         restored = true;
         if (f.sel && typeof el.setSelectionRange === 'function') el.setSelectionRange(f.sel[0], f.sel[1], f.sel[2] || 'none');
       }
     }
     if (!restored && st.link) {
-      const same = Array.from(h.querySelectorAll('a')).filter(a => a.getAttribute('href') === st.link.href);
+      const same = Array.from(h.querySelectorAll('a')).filter(a => a.getAttribute('href') === st.link.href && focusable(a));
       const el = same[st.link.nth] || same[0];
-      if (el) { el.focus({preventScroll: true}); restored = true; }
+      if (el && focusNow(el)) restored = true;
     }
     // The focused item went away (acked, resolved, filtered): land on its section heading, never a new action.
     if (!restored && st.section && typeof h.querySelector === 'function'
         && (!document.activeElement || document.activeElement === document.body || !h.contains(document.activeElement))) {
       const head = h.querySelector(`[data-focus-section="${st.section}"] [data-focus-head]`);
-      if (head && typeof head.focus === 'function') head.focus({preventScroll: true});
+      if (focusable(head)) focusNow(head);
     }
     h.querySelectorAll('[data-dec-input]').forEach(el => {
       const v = decView[el.dataset.decInput];
@@ -1340,6 +1370,15 @@
   }
 
   const GROUP_RANK = {active: 0, paused: 1, done: 2};
+
+  // Width the open map may use: its current viewport, else the team panel's content box (680 minimum).
+  function topoWidth(h) {
+    if (!h || typeof h.querySelector !== 'function') return 0;
+    const scroller = h.querySelector('.z-topo-scroll');
+    if (scroller && scroller.clientWidth) return scroller.clientWidth;
+    const panel = h.querySelector('.z-team-area .z-swarm');
+    return panel && panel.clientWidth ? panel.clientWidth - 32 : 0;
+  }
 
   function renderHive(hiveData, q, host) {
     if (!hiveData || !host) return;
@@ -1380,7 +1419,7 @@
     const loadedUnread = (Array.isArray(hiveData.reports) ? hiveData.reports : []).filter(r => r && !r.acknowledged_at).length;
     const sumUnread = hiveData.summary ? Number(hiveData.summary.unread_reports) : NaN;
     const unreadTotal = Number.isFinite(sumUnread) ? Math.max(sumUnread, loadedUnread) : loadedUnread;
-    const ctx = {data: hiveData, q, queue, facts, matches, viewId, gateByTask, unreadTotal};
+    const ctx = {data: hiveData, q, queue, facts, matches, viewId, gateByTask, unreadTotal, topoWidth: topoWidth(h)};
 
     const view = viewId !== null ? byId.get(viewId) : null;
     let team;
@@ -1444,6 +1483,12 @@
       const m = /^(supply|topo):(.*)$/.exec(key || '');
       if (m && next) toggles[(m[1] === 'supply' ? 'topo:' : 'supply:') + m[2]] = false;
       rerender(host);
+      // The Pool's switch and Back to Pool share the toggle key but never show together: hand focus across.
+      // The phone header's persistent #actbtn keeps its own focus while its caption changes.
+      if (key === 'activity' && inRoot(el) && root && typeof root.querySelector === 'function') {
+        const target = root.querySelector(next ? '.z-side-back button' : '.z-act-btn');
+        if (focusable(target)) focusNow(target);
+      }
       return true;
     }
     const team = target.closest('[data-hive-team]');

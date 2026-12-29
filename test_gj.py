@@ -3289,6 +3289,46 @@ if (!strip.includes('PR open')) throw new Error('expected PR open brood chip');
 // Supply grid hides zero brood counts and carries no freshness chips (those moved to Team details)
 if (strip.includes('z-fresh') || strip.includes('0 blocked') || strip.includes('larvae')) throw new Error('supply grid should only list nonzero brood counts: ' + strip);
 
+// Supply tells the truth about activity and PRs: working needs a confirmed heartbeat, a live process with a
+// stale heartbeat is stalled, open PRs are counted once by repo/number, and a merged-only follow-up is never "PR open".
+const plain = html => html.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+const survey = { id: 6, name: 'survey ingestion', max_supply: 10, active_supply: 2, status: 'active', tasks: [
+  { id: 44, title: 'Resume upload', status: 'in_progress', harness: 'claude', live: { state: 'working', pid_alive: true }, prs: [] },
+  { id: 45, title: 'Compare manifests', status: 'in_progress', harness: 'codex', live: { state: 'stalled', pid_alive: true, stale_pid: false }, prs: [] },
+  { id: 46, title: 'Reconcile IDs', status: 'blocked', harness: 'codex', blocker: 'needs decision', live: { pid_alive: false, state: 'working' }, prs: [] },
+  { id: 47, title: 'Audit trail', status: 'pr_open', harness: 'claude', prs: [{ number: 4315, repo: 'o/r', state: 'OPEN', checks: 'pending' }] },
+  { id: 48, title: 'Dry run', status: 'proposed', harness: '', prs: [] },
+] };
+const surveyText = plain(topo.renderSupplyStrip(survey));
+if (surveyText !== '2/10 supply · 1 working · 1 stalled · 1 PR open · 1 blocked · 1 larva') throw new Error('survey supply summary: ' + surveyText);
+const hygiene = { id: 3, name: 'hygiene', max_supply: 8, active_supply: 0, status: 'active', tasks: [
+  { id: 22, title: 'Delete map_demo', status: 'pr_open', harness: 'claude', prs: [{ number: 4107, repo: 'o/r', state: 'OPEN', checks: 'pass', mergeable: 'CONFLICTING' }] },
+  { id: 24, title: 'Retire nodule v1', status: 'pr_open', harness: 'codex', prs: [{ number: 4116, repo: 'o/r', state: 'MERGED', checks: 'pass' }] },
+  { id: 21, title: 'Restore CI tests', status: 'done', harness: 'codex', prs: [{ number: 4117, repo: 'o/r', state: 'MERGED' }] },
+] };
+const hygText = plain(topo.renderSupplyStrip(hygiene));
+if (hygText !== '0/8 supply · 1 PR open · 1 merged follow-up · 1 done') throw new Error('hygiene supply summary: ' + hygText);
+const hygMap = topo.renderSwarmMap(hygiene);
+if (!hygMap.includes('merged PR #4116 · follow-up') || /PR #4116 · (open|PR open)/.test(hygMap) || hygMap.includes('PR open · PR')) {
+  throw new Error('merged-only follow-up implied an open PR on the map: ' + hygMap);
+}
+if (!hygMap.includes('PR #4107 · conflict')) throw new Error('open PR identifier must lead the unit line');
+// The same open PR linked from two tasks counts once; tile keeps 2/10 and 2 PR open
+const tile = { id: 5, name: 'tile delivery', max_supply: 10, active_supply: 2, status: 'active', tasks: [
+  { id: 39, title: 'Replay', status: 'in_progress', harness: 'claude', live: { state: 'working', pid_alive: true }, prs: [] },
+  { id: 38, title: 'Bound', status: 'in_progress', harness: 'codex', live: {}, prs: [] },
+  { id: 42, title: 'Hit rate', status: 'pr_open', harness: 'claude', prs: [{ number: 4313, repo: 'o/r', state: 'OPEN', checks: 'fail', mergeable: 'CONFLICTING' }] },
+  { id: 41, title: 'Readers', status: 'pr_open', harness: 'codex', prs: [{ number: 4312, repo: 'o/r', state: 'OPEN', checks: 'pass' }, { number: 4313, repo: 'o/r', state: 'OPEN' }] },
+] };
+const tileText = plain(topo.renderSupplyStrip(tile));
+if (tileText !== '2/10 supply · 1 working · 1 in progress · 2 PR open') throw new Error('tile supply summary: ' + tileText);
+// Identifiers first on the unit line; wider panels give labels more room without changing symbol size or height
+const narrow = topo.renderSwarmMap(tile), wide = topo.renderSwarmMap(tile, { width: 790 });
+if (!narrow.includes('PR #4313 · conflict · checks failed') || narrow.includes('PR open · PR')) throw new Error('#42 line should lead with its PR: ' + narrow);
+if (!wide.includes('viewBox="0 0 790 ') || !/height="(\d+)"/.test(wide) || wide.match(/height="(\d+)"/)[1] !== narrow.match(/height="(\d+)"/)[1]) {
+  throw new Error('wide map should widen the viewBox but keep its height');
+}
+
 // Freshness chips (Team details) pause calmly (no warn/bad overdue alarm) when report_gate skips reports or swarm is non-active
 const oldTs = Math.floor(Date.now() / 1000) - 6 * 3600;
 const pausedStrip = topo.renderTeamVitals({
@@ -3556,6 +3596,12 @@ query = 'paused import';
 render();
 ok(html().includes('archive crew') && html().includes('aria-current="true"') && /data-hive-team="8"[^>]*aria-current="true"/.test(html()), 'query should reveal and temporarily focus the matching paused team');
 ok(html().includes('1 team matches') && html().includes('no matches'), 'roster should show matching team counts');
+query = '';
+toggle('roster:paused');
+const pausedRow = html().split('data-hive-team="8"')[1].split('</button>')[0];
+ok((pausedRow.match(/paused/g) || []).length === 1 && pausedRow.includes('1 task'), 'inactive team states its status once, counts on line two: ' + pausedRow);
+toggle('roster:paused');
+query = 'paused import';
 ok((html().match(/class="dec z-dec-triage/g) || []).length >= 4, 'queue keeps global alerts visible under a query');
 query = 'zz-nothing';
 render();
@@ -3575,6 +3621,9 @@ ok(html().includes('1 claimed execution') && html().includes('1 blocks a team'),
 ok(!agentRegion.includes('data-dec-quick="1" data-id="9"'), 'claimed execution exposes no quick actions');
 ok(html().includes('id="zq-ops-7" hidden>') && html().split('id="zq-ops-7"')[1].includes('data-dec-act="approved" data-ops-action="authorize" data-dec-quick="1"'), 'guarded quick actions live inside the collapsed Details region');
 ok(html().includes('data-evo-open="7">Review</button>'), 'each human row has one direct Review action');
+ok(html().includes('data-focus-origin="queue:review:7" data-evo-open="7"') && html().includes('data-focus-origin="pool:40:gate:7" data-evo-open="7"'), 'queue Review and Pool gate link carry distinct origin keys');
+const sigRow = html().split('data-dec-id="11"')[1].split('z-q-details')[0];
+ok(!sigRow.includes('ESCALATE') && sigRow.includes('sc2_overseer.png') && sigRow.includes('>Escalation<'), 'signals read Escalation once with the Overseer mark: ' + sigRow);
 // Per-team copies are never concatenated: #5 appears once though it is also in swarms[].open_decisions
 ok((html().match(/data-dec-id="5"/g) || []).length === 1, 'decision #5 rendered once');
 toggle('queue:agent');
@@ -3612,6 +3661,11 @@ ok(html().includes('chip z-fresh') && html().includes('z-team-details'), 'Team d
 toggle('details:5');
 // Pool rows: worded PR truth, gate link, words for state
 ok(html().includes('#4313 worded') && !html().includes('symbols'), 'Pool rows ask host.prChip for words');
+data.swarms[0].tasks[1].live.doing = 'exec: await eval(load("s"))({ **x** })';
+render();
+ok(html().includes('<span class="z-doing">exec tool call</span>') && !html().includes('await eval'), 'noisy tool dumps reduce to a short activity label');
+data.swarms[0].tasks[1].live.doing = '';
+render();
 ok(html().includes('data-evo-open="7" title="Manual Ops Gate #7: Verify cache drained">Gate #7</button>'), 'blocked task links to its local gate');
 
 // --- Activity switch: Reports+Queen replace the Pool, roster click returns to the Pool
@@ -3636,6 +3690,9 @@ clickOn('[data-hive-team]', { hiveTeam: '5' });
 // --- Queen telemetry: top three checks, plain values
 const queen = html().split('class="panel z-telemetry"')[1];
 ok((queen.match(/<tr><th scope="row" class="z-ci-name"/g) || []).length === 3 && queen.includes('All 4 checks and team throughput'), 'Queen shows the three most frequent checks and discloses the rest');
+toggle('queen:more');
+ok(html().includes('class="panel z-telemetry expanded"') && (html().split('z-telemetry expanded')[1].match(/class="z-ci-name"/g) || []).length === 4, 'expanded Queen table marks itself so check names can wrap');
+toggle('queen:more');
 
 // --- Reduced motion: static art at first render and on change, including fallbacks and SVG images
 const icons = sandbox.window.HiveUI.icons;
@@ -3656,6 +3713,136 @@ console.log('OK');
         p = subprocess.run([node, "-e", script, str(HERE / "ui")], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
         self.assertEqual(p.stdout.strip(), "OK")
+
+    def test_hive_drawer_opener_origin_and_activity_focus_round_trip(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        # 1. Host: a drawer opened from the Pool's gate link returns to that same origin after a changed background
+        #    refresh rebuilt the view; if the opener is gone it lands on its section heading, never on the queue's
+        #    Review that merely shares decision #7. Roster selection (.sel / aria-current) survives closing.
+        page_script = r"""
+const fs = require('fs'), vm = require('vm');
+const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
+const els = {}, hooks = {};
+const removed = [];
+const mkNode = () => ({ value: '', style: {}, innerHTML: '', scrollTop: 0, disabled: false,
+  classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+  setAttribute() {}, removeAttribute() {}, addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; },
+  contains() { return false; } });
+const elem = id => els[id] || (els[id] = mkNode());
+let candidates = [];
+let sandbox;
+const control = (origin, section, head) => ({ origin, section, head: !!head, focused: 0, isConnected: true, disabled: false,
+  getAttribute(n) { return n === 'data-focus-origin' ? this.origin : null; },
+  getClientRects() { return [1]; },
+  closest(sel) { return sel === '[data-focus-section]' ? { getAttribute: () => this.section } : null; },
+  focus() { this.focused++; sandbox.document.activeElement = this; } });
+const rosterSel = { classList: { remove: () => removed.push('roster') } };
+let hive = {
+  summary: { total_supply: 1, max_supply: 10, open_ops_gates: 1, open_decisions: 0, open_signals: 0, merge_gate_prs: 0, unread_reports: 0 },
+  open_ops_gates: [{ id: 7, kind: 'ops', title: 'Drain', swarm_id: 5, swarm_name: 'tile', ops_state: 'pending', status: 'open', task_id: 40, gate_scope: 'task', ops_timing: 'pre_merge', revision: 1, proposal_rev: 1, created_at: 1, comments: [] }],
+  open_decisions: [], open_signals: [], recent_ops_gates: [], recent_decisions: [], reports: [], ci_failures: [],
+  swarms: [{ id: 5, name: 'tile', status: 'active', max_supply: 10, active_supply: 1, open_signals: [], tasks: [{ id: 40, title: 'Drain old cache', status: 'blocked', harness: 'claude', prs: [] }] }],
+};
+sandbox = {
+  console, AbortController,
+  document: {
+    getElementById: elem, body: elem('body'), activeElement: null,
+    querySelector: sel => { const m = /data-focus-section="([^"]+)"\] \[data-focus-head\]/.exec(sel); return m ? candidates.find(c => c.head && c.section === m[1]) || null : null; },
+    querySelectorAll: sel => {
+      const m = /^\[data-focus-origin="([^"]+)"\]$/.exec(sel);
+      if (m) return candidates.filter(c => c.origin === m[1]);
+      if (sel === '.sel') return [rosterSel];
+      return [];
+    },
+    addEventListener: (n, fn) => { (hooks[n] ||= []).push(fn); },
+  },
+  location: { hash: '#hive', reload() {} }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
+  fetch: async url => ({ ok: true, status: 200, json: async () => url.includes('board') ? { efforts: [] } : JSON.parse(JSON.stringify(hive)) }),
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
+  vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
+}
+const ok = (c, m) => { if (!c) throw new Error(m); };
+(async () => {
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  // Opened from the Pool gate link while the queue also offers Review #7
+  const poolGate = control('pool:40:gate:7', 'team'), queueReview = control('queue:review:7', 'queue');
+  candidates = [queueReview, poolGate];
+  sandbox.document.activeElement = poolGate;
+  sandbox.openDrawerHtml('<div class="dhead"></div>', { wide: true, evo: true });
+  // A changed background response arrives and rebuilds the queue and the Pool behind the drawer
+  hive.summary.unread_reports = 3;
+  hive.reports = [{ id: 1, kind: 'hourly', author: 'o', swarm_id: 5, swarm_name: 'tile', summary_md: 'new', created_at: 5 }];
+  await sandbox.refresh();
+  poolGate.isConnected = false; queueReview.isConnected = false;
+  const queue2 = control('queue:review:7', 'queue'), pool2 = control('pool:40:gate:7', 'team');
+  candidates = [queue2, pool2];
+  sandbox.closeDrawer();
+  ok(pool2.focused === 1 && queue2.focused === 0, 'drawer must return to the Pool gate link, not queue Review #7');
+  ok(!removed.includes('roster'), 'closing a drawer must not clear the roster selection');
+  // The opener disappeared on refresh (task unblocked): land on the Pool's section heading
+  sandbox.document.activeElement = pool2;
+  sandbox.openDrawerHtml('<div class="dhead"></div>', { wide: true, evo: true });
+  hive.swarms[0].tasks[0].status = 'in_progress';
+  await sandbox.refresh();
+  pool2.isConnected = false;
+  const queue3 = control('queue:review:7', 'queue'), teamHead = control('', 'team', true);
+  candidates = [queue3, teamHead];
+  sandbox.closeDrawer();
+  ok(teamHead.focused === 1 && queue3.focused === 0, 'missing opener falls back to its section heading, never another action on #7');
+  ok(!page.includes("document.querySelectorAll('.sel')"), 'only the Efforts board may clear .sel');
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p = subprocess.run([node, "-e", page_script, str(HERE / "gj"), str(HERE / "ui")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
+
+        # 2. Panels: Activity is a keyboard round trip (800-1279). Enter moves focus to Back to Pool, refreshes keep
+        #    it there (hidden duplicates of the same toggle never win), and Back to Pool returns to the Pool switch.
+        activity_script = r"""
+const fs = require('fs'), vm = require('vm');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let panels = null, data = null;
+const sandbox = { console, window: {}, document: { activeElement: null, querySelectorAll: () => [], addEventListener: () => {} } };
+const button = (isBack) => ({
+  tagName: 'BUTTON', dataset: { hiveToggle: 'activity' }, focused: 0, disabled: false,
+  getAttribute: n => (n === 'aria-expanded' ? (isBack ? 'true' : 'false') : null),
+  getClientRects() { const on = panels && panels.activityOpen(); return (isBack ? on : !on) ? [1] : []; },
+  closest: () => null,
+  focus() { if (this.getClientRects().length) { this.focused++; sandbox.document.activeElement = this; } },
+});
+const actBtn = button(false), backBtn = button(true);
+const hiveEl = {
+  innerHTML: '', scrollTop: 0, contains: () => true,
+  querySelectorAll: sel => (sel === '[data-hive-toggle]' ? [actBtn, backBtn] : []),
+  querySelector: sel => (sel === '.z-side-back button' ? backBtn : sel === '.z-act-btn' ? actBtn : null),
+};
+const host = { esc, ago: () => '1m', $: () => hiveEl, getRepFilter: () => 'all', getQuery: () => '', getHiveData: () => data, prChip: () => '' };
+sandbox.window.HiveHost = host;
+for (const f of ['hive_icons.js', 'hive_topology.js', 'hive_panels.js']) vm.runInNewContext(fs.readFileSync(process.argv[1] + '/' + f, 'utf8'), sandbox);
+panels = sandbox.window.HiveUI.panels;
+data = { summary: { unread_reports: 2 }, swarms: [{ id: 1, name: 'tile', status: 'active', tasks: [], open_signals: [] }], reports: [], open_ops_gates: [], open_decisions: [], open_signals: [] };
+const ok = (c, m) => { if (!c) throw new Error(m); };
+panels.renderHive(data, '', host);
+sandbox.document.activeElement = actBtn;
+panels.handleClick({ target: { closest: s => (s === '[data-hive-toggle]' ? actBtn : null) } }, host);
+ok(panels.activityOpen() && sandbox.document.activeElement === backBtn && actBtn.focused === 0, 'Enter on Activity must focus Back to Pool');
+for (let i = 0; i < 2; i++) { data.summary.unread_reports += 1; panels.renderHive(data, '', host); }
+ok(sandbox.document.activeElement === backBtn, 'two refreshes keep focus on the visible Back to Pool');
+panels.handleClick({ target: { closest: s => (s === '[data-hive-toggle]' ? backBtn : null) } }, host);
+ok(!panels.activityOpen() && sandbox.document.activeElement === actBtn, 'Back to Pool must return focus to the Activity switch');
+console.log('OK');
+"""
+        p2 = subprocess.run([node, "-e", activity_script, str(HERE / "ui")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+        self.assertEqual(p2.stdout.strip(), "OK")
 
     def test_gemini_session_cwd_disambiguation_and_wait_parked(self):
         brain = self.tmp / "ag" / "brain"

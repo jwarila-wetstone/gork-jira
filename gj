@@ -9766,6 +9766,10 @@ header { flex:none; display:flex; align-items:center; gap:4px 14px; padding:7px 
 #toolcounts, .z-hdr-only, #hivetab .z-tab-crest { display:none }
 #q { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:3px 8px; width:130px; font-size:12px }
 #q:focus { outline:none; border-color:var(--rev) }
+/* Efforts contrast: the Quiet count, the Filter placeholder and its resting edge */
+body:not(.view-hive) .count.idle:not(.zero) b { color:var(--mut) }
+body:not(.view-hive) #q::placeholder { color:var(--faint); opacity:1 }
+body:not(.view-hive) #q:not(:focus) { border-color:var(--faint) }
 .btn { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:3px 9px; cursor:pointer; font-size:12px; white-space:nowrap }
 .btn:hover { border-color:var(--fg) }
 .btn:disabled { opacity:.5; cursor:default }
@@ -9955,7 +9959,7 @@ function where(e, full) {
   if (!full) repo = repo.split('/').pop();
   return [repo, e.branch].filter(Boolean).join(' · ');
 }
-function prOpsBadges(p, words) {
+function prOpsBadges(p, words, origin) {
   const gates = Array.isArray(p && p.ops_gates) ? p.ops_gates : [];
   if (!gates.length) return '';
   return gates.map(g => {
@@ -9971,13 +9975,16 @@ function prOpsBadges(p, words) {
       cls = p.state === 'MERGED' ? 'bad' : 'warn';
     } else if (timing === 'before_next_wave' || timing === 'now') { lbl = `⚠ OPS GATE #${g.id}`; word = `ops gate #${g.id}`; cls = 'bad'; }
     else if (timing === 'cleanup') { lbl = `CLEANUP OPS #${g.id}`; word = `cleanup ops #${g.id}`; cls = 'warn'; }
-    return `<button type="button" class="chip ${cls} z-pr-ops-badge" data-evo-open="${esc(g.id)}" title="${esc(`Manual Ops Gate #${g.id}: ${g.title} (${st})`)}">${esc(words ? word : lbl)}</button>`;
+    const from = origin ? ` data-focus-origin="${esc(`${origin}:prgate:${g.id}`)}"` : '';
+    return `<button type="button" class="chip ${cls} z-pr-ops-badge"${from} data-evo-open="${esc(g.id)}" title="${esc(`Manual Ops Gate #${g.id}: ${g.title} (${st})`)}">${esc(words ? word : lbl)}</button>`;
   }).join('');
 }
-// prChip(p) keeps the compact Efforts symbols; prChip(p, {words: true}) spells the state out for the Hive.
+// prChip(p) keeps the compact Efforts symbols; prChip(p, {words: true}) spells the state out for the Hive,
+// and {origin: 'pool:41'} gives its gate badges a stable focus-origin key for drawer return.
 // (Array.map passes an index as the second argument, so only a real options object turns words on.)
 function prChip(p, o) {
   const words = Boolean(o && typeof o === 'object' && o.words);
+  const origin = o && typeof o === 'object' && o.origin ? String(o.origin) : '';
   const bits = ['#' + p.number], said = [];
   let cls = '';
   if (p.state === 'MERGED') { bits.push('merged'); said.push('merged'); cls = 'merged'; }
@@ -9994,7 +10001,7 @@ function prChip(p, o) {
   }
   const text = words ? `#${p.number}${said.length ? ' ' + said.join(' · ') : ''}` : bits.join(' ');
   const name = `PR #${p.number}${said.length ? ', ' + said.join(', ') : ''}${p.title ? ': ' + p.title : ''}`;
-  return `<a class="chip ${cls}" href="${esc(p.url)}" target="_blank" rel="noopener" title="${esc(p.title)}" aria-label="${esc(name)}">${esc(text)}</a>${prOpsBadges(p, words)}`;
+  return `<a class="chip ${cls}" href="${esc(p.url)}" target="_blank" rel="noopener" title="${esc(p.title)}" aria-label="${esc(name)}">${esc(text)}</a>${prOpsBadges(p, words, origin)}`;
 }
 const openPrs = e => e.prs.filter(p => p.state === 'OPEN' || p.state === '' || (Array.isArray(p.ops_gates) && p.ops_gates.length));
 
@@ -10158,7 +10165,7 @@ function focusDrawer() {
 
 function openDrawerHtml(html, opts) {
   const o = opts || {};
-  if (!drawerOpen) drawerReturnFocus = document.activeElement || null;
+  if (!drawerOpen) rememberOpener();
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   openId = null; sumKind = null; drawerOpen = true;
   setBackgroundInert(true);
@@ -10174,7 +10181,7 @@ function drawer() {
   const e = data && data.efforts.find(x => x.id === openId);
   if (!e) return closeDrawer();
   const wasOpen = drawerOpen;
-  if (!wasOpen) drawerReturnFocus = document.activeElement || null;
+  if (!wasOpen) rememberOpener();
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   drawerOpen = true;
   setBackgroundInert(true);
@@ -10212,24 +10219,38 @@ function closeDrawer() {
   dr.classList.remove('on', 'wide', 'evo-wide'); $('shade').classList.remove('on'); dr.setAttribute('aria-hidden', 'true');
   dr.innerHTML = '';
   setBackgroundInert(false);
-  document.querySelectorAll('.sel').forEach(x => x.classList.remove('sel'));
+  document.querySelectorAll('#board .card.sel, #board .row.sel').forEach(x => x.classList.remove('sel'));
   let ret = drawerReturnFocus;
-  drawerReturnFocus = null;
-  // A refresh may have rebuilt the view behind the drawer: return to the same control by its stable identity.
-  if (ret && ret.isConnected === false) ret = sameControl(ret);
+  const origin = drawerReturnOrigin, section = drawerReturnSection;
+  drawerReturnFocus = null; drawerReturnOrigin = ''; drawerReturnSection = '';
+  // A refresh may have rebuilt the view behind the drawer: return to the same opener by its origin key
+  // (surface + action + entity), else to the heading of the section it came from. Never to another
+  // control that merely shares the decision or task id.
+  if (ret && ret.isConnected === false) ret = sameControl(origin) || sectionHeading(section);
   if (ret && typeof ret.focus === 'function' && ret.isConnected !== false) {
     try { ret.focus({preventScroll: true}); } catch (e) {}
   }
 }
-const FOCUS_IDENTITY = ['data-evo-open', 'data-hive-act', 'data-id', 'data-hive-toggle', 'data-hive-team', 'data-doc-idx',
-  'data-focus-reply', 'data-dec-act', 'data-ops-action', 'data-rep-filter', 'data-hive-scope'];
-function sameControl(el) {
-  if (!el || typeof el.getAttribute !== 'function' || typeof el.hasAttribute !== 'function' || !el.tagName) return null;
-  const parts = FOCUS_IDENTITY.filter(a => el.hasAttribute(a))
-    .map(a => `[${a}="${String(el.getAttribute(a)).replace(/["\\]/g, '\\$&')}"]`);
-  if (!parts.length || typeof document.querySelectorAll !== 'function') return null;
-  return [...document.querySelectorAll(el.tagName.toLowerCase() + parts.join(''))]
-    .find(x => typeof x.getClientRects !== 'function' || x.getClientRects().length) || null;
+let drawerReturnOrigin = '', drawerReturnSection = '';
+function rememberOpener() {
+  const el = document.activeElement || null;
+  drawerReturnFocus = el;
+  drawerReturnOrigin = el && typeof el.getAttribute === 'function' ? (el.getAttribute('data-focus-origin') || '') : '';
+  const sec = el && typeof el.closest === 'function' ? el.closest('[data-focus-section]') : null;
+  drawerReturnSection = sec && typeof sec.getAttribute === 'function' ? (sec.getAttribute('data-focus-section') || '') : '';
+}
+const visibleEl = x => !!x && (typeof x.getClientRects !== 'function' || x.getClientRects().length > 0) && !x.disabled
+  && !(typeof x.closest === 'function' && x.closest('[inert]'));
+function sameControl(origin) {
+  if (!origin || typeof document.querySelectorAll !== 'function') return null;
+  const key = String(origin).replace(/["\\]/g, '\\$&');
+  return [...document.querySelectorAll(`[data-focus-origin="${key}"]`)].find(visibleEl) || null;
+}
+function sectionHeading(section) {
+  if (!section || typeof document.querySelector !== 'function') return null;
+  const key = String(section).replace(/["\\]/g, '\\$&');
+  const head = document.querySelector(`#hive [data-focus-section="${key}"] [data-focus-head]`);
+  return visibleEl(head) ? head : null;
 }
 
 // ---- Claude summaries: nothing runs until a button is clicked
@@ -10252,7 +10273,7 @@ function md(t) {
 function sumView(kind, row, busy, err) {
   if (sumKind !== kind) return;
   const wasOpen = drawerOpen;
-  if (!wasOpen) drawerReturnFocus = document.activeElement || null;
+  if (!wasOpen) rememberOpener();
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   drawerOpen = true;
   setBackgroundInert(true);
@@ -10273,7 +10294,7 @@ function sumView(kind, row, busy, err) {
 async function summary(kind, rerun) {
   if (drawerCleanup) { const fn = drawerCleanup; drawerCleanup = null; fn(); }
   openId = null; sumKind = kind;
-  document.querySelectorAll('.sel').forEach(x => x.classList.remove('sel'));
+  document.querySelectorAll('#board .card.sel, #board .row.sel').forEach(x => x.classList.remove('sel'));
   let row = null;
   try { row = await (await fetch('/api/summary?kind=' + kind, {cache: 'no-store'})).json(); } catch (e) {}
   if (row && row.text && !rerun) return sumView(kind, row);   // daily: today's copy; weekly: the last run

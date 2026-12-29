@@ -11,7 +11,7 @@
   'use strict';
   const HiveUI = (window.HiveUI = window.HiveUI || {});
 
-  const W = 680;
+  const MIN_W = 680;  // the diagram's minimum width; wider panels give the labels the extra room
   const MAX_UNITS = 10;
   const PITCH = 32; // unit row pitch in the map (CSS px at actual size)
   const ACTIVE = { claimed: 1, in_progress: 1 };
@@ -196,10 +196,56 @@
     return { tasks, active, cap, used, level };
   }
 
+  function openPrs(t) {
+    return Array.isArray(t && t.prs) ? t.prs.filter(p => p && p.number && p.state === 'OPEN') : [];
+  }
+
+  function mergedPrs(t) {
+    return Array.isArray(t && t.prs) ? t.prs.filter(p => p && p.number && p.state === 'MERGED') : [];
+  }
+
+  // Activity, not allocation (supplyInfo keeps slot occupancy). Working needs a confirmed heartbeat; a live
+  // process whose heartbeat went stale is stalled; a claimed task with no heartbeat is merely in progress.
+  // A PR follow-up task with no OPEN PR is a follow-up, never an open PR.
+  function activityOf(t) {
+    if (t.status === 'blocked') return 'blocked';
+    if (isActive(t)) {
+      const st = liveOf(t).state;
+      return st === 'working' ? 'working' : st === 'stalled' ? 'stalled' : 'active';
+    }
+    if (t.status === 'pr_open') return openPrs(t).length ? 'pr_task' : 'follow_up';
+    if (t.status === 'done' || t.status === 'dropped') return 'done';
+    return 'queued';
+  }
+
+  // Per-activity task counts, plus open PRs counted once each by repo and number.
   function broodCounts(tasks) {
-    const c = { working: 0, blocked: 0, pr_open: 0, queued: 0, done: 0 };
-    tasks.forEach(t => { c[unitState(t)] += 1; });
+    const c = { working: 0, stalled: 0, active: 0, blocked: 0, pr_task: 0, follow_up: 0, merged_follow_up: 0, queued: 0, done: 0, prs_open: 0 };
+    const open = new Set();
+    tasks.forEach(t => {
+      const a = activityOf(t);
+      c[a] += 1;
+      if (a === 'follow_up' && mergedPrs(t).length) c.merged_follow_up += 1;
+      openPrs(t).forEach(p => open.add(`${p.repo || p.url || ''}#${p.number}`));
+    });
+    c.prs_open = open.size;
     return c;
+  }
+
+  // "1 working · 1 stalled · 1 PR open · 1 blocked · 1 larva": nonzero parts only, with honest plurals.
+  function broodParts(c) {
+    const plainFollow = c.follow_up - c.merged_follow_up;
+    return [
+      ['working', c.working, 'working', 'working'],
+      ['stalled', c.stalled, 'stalled', 'stalled'],
+      ['active', c.active, 'in progress', 'in progress'],
+      ['pr_open', c.prs_open, 'PR open', 'PR open'],
+      ['follow_up', c.merged_follow_up, 'merged follow-up', 'merged follow-ups'],
+      ['follow_up', plainFollow, 'follow-up', 'follow-ups'],
+      ['blocked', c.blocked, 'blocked', 'blocked'],
+      ['queued', c.queued, 'larva', 'larvae'],
+      ['done', c.done, 'done', 'done'],
+    ].filter(([, n]) => n > 0).map(([k, n, one, many]) => [k, n, n === 1 ? one : many]);
   }
 
   /* ---------- header: the two plain global metrics ---------- */
@@ -293,7 +339,7 @@
       'Click to open the Drone Inspector',
     ].filter(Boolean).join('\n');
     const aria = `Inspect task #${t.id}: ${t.title || 'untitled'}${cond ? ' (' + cond + ')' : ''}`;
-    return `<span class="${classes('z-pip', 'filled', h || 'unknown', cond, lvl)}" data-hive-act="inspect" data-id="${esc(t.id)}" data-v="supply-slot" `
+    return `<span class="${classes('z-pip', 'filled', h || 'unknown', cond, lvl)}" data-focus-origin="supply:${esc(t.id)}:inspect" data-hive-act="inspect" data-id="${esc(t.id)}" data-v="supply-slot" `
       + `role="button" tabindex="0" title="${esc(tip)}" aria-label="${esc(aria)}">`
       + sc2Img(h || 'unknown', 26, 'z-pip-ico', true) + '</span>';
   }
@@ -308,18 +354,14 @@
         ? `<span class="z-pip empty" title="${esc(`Empty supply slot ${i + 1}/${sup.cap}`)}"></span>`
         : pipSlot(sup.active[i], i, sup.cap, sup.level);
     }
-    const c = broodCounts(sup.tasks);
     const note = sup.level === 'full' ? 'at cap · no new Drones can hatch' : sup.level === 'warn' ? 'nearing cap' : '';
     const supplyTip = `${sup.used} of ${sup.cap} supply slots filled` + (note ? ' — ' + note : '');
-    const brood = [
-      ['working', c.working, 'working'], ['pr_open', c.pr_open, 'PR open'], ['blocked', c.blocked, 'blocked'],
-      ['queued', c.queued, 'larvae'], ['done', c.done, 'done'],
-    ].filter(([, n]) => n > 0)
-      .map(([k, n, l]) => `<span class="z-brood-n ${k}"><b>${n}</b> ${esc(l)}</span>`).join('');
+    const sep = '<span class="z-sep" aria-hidden="true"> · </span>';
+    const brood = broodParts(broodCounts(sup.tasks))
+      .map(([k, n, l]) => `${sep}<span class="z-brood-n ${k}"><b>${n}</b> ${esc(l)}</span>`).join('');
     return `<div class="z-supply-grid${sup.level ? ' ' + sup.level : ''}">`
       + `<span class="z-pips z-sc2-grid" role="group" aria-label="${esc('Unit selection: ' + supplyTip)}">${pips}</span>`
-      + `<span class="z-supply-note"><b>${sup.used}/${sup.cap}</b> supply${note ? ` · <span class="z-supply-warn">${esc(note)}</span>` : ''}</span>`
-      + (brood ? `<span class="z-brood">${brood}</span>` : '')
+      + `<span class="z-supply-note"><b>${sup.used}/${sup.cap}</b> supply${note ? `${sep}<span class="z-supply-warn">${esc(note)}</span>` : ''}${brood}</span>`
       + '</div>';
   }
 
@@ -362,10 +404,6 @@
       + (sub ? `<text x="${f1(cx)}" y="${f1(cy + 15)}" text-anchor="middle" font-size="12" style="fill:${subColor || C.mut}">${esc(sub)}</text>` : '');
   }
 
-  function openPrs(t) {
-    return Array.isArray(t.prs) ? t.prs.filter(p => p && p.number && p.state === 'OPEN') : [];
-  }
-
   function prTrouble(p) {
     const w = [];
     if (p.mergeable === 'CONFLICTING') w.push('conflict');
@@ -374,21 +412,32 @@
     return w;
   }
 
+  const ACTIVITY_WORD = { working: 'working', stalled: 'stalled', active: 'in progress', blocked: 'blocked' };
+
+  // The part of a unit's second line that must never be trimmed: its state and complete PR identifiers.
   function unitStatusText(t, st) {
-    const lv = liveOf(t);
-    if (st === 'working') return lv.state === 'stalled' ? 'stalled' : lv.state === 'working' ? 'working' : 'active';
+    const a = activityOf(t);
+    if (ACTIVITY_WORD[a]) return ACTIVITY_WORD[a];
     if (st === 'pr_open') {
-      const bad = openPrs(t).flatMap(prTrouble);
-      return bad.length ? bad.filter((x, i) => bad.indexOf(x) === i).join(' · ') : 'PR open';
+      const open = openPrs(t);
+      if (open.length) {
+        const bad = open.flatMap(prTrouble);
+        const words = bad.filter((x, i) => bad.indexOf(x) === i);
+        return open.map(p => 'PR #' + p.number).join(' · ') + ' · ' + (words.length ? words.join(' · ') : 'open');
+      }
+      const merged = mergedPrs(t);
+      return merged.length ? `merged PR #${merged[merged.length - 1].number} · follow-up` : 'follow-up';
     }
-    return statusOf(t) || 'larva';
+    if (st === 'done') return t.status === 'dropped' ? 'dropped' : 'done';
+    return t.status === 'proposed' ? 'proposed' : 'larva';
   }
 
+  // Trimmable prose after the identifiers.
   function unitDetail(t, st) {
     const lv = liveOf(t);
     if (st === 'working') return lv.doing || '';
     if (st === 'blocked') return t.blocker || '';
-    if (st === 'pr_open') return openPrs(t).map(p => 'PR #' + p.number).join(' ') || t.branch || '';
+    if (st === 'pr_open') return openPrs(t).length ? '' : (t.branch || '');
     if (st === 'done') return agoText(doneAt(t));
     return t.assignee || '';
   }
@@ -414,12 +463,17 @@
 
   function unitColor(u) {
     if (isStalled(u)) return C.amber;
-    if (u.st === 'pr_open' && openPrs(u.t).some(p => prTrouble(p).length)) return C.bloodFg;
+    if (u.st === 'pr_open') {
+      const open = openPrs(u.t);
+      if (!open.length) return C.mut; // follow-up only: nothing open on GitHub
+      if (open.some(p => prTrouble(p).length)) return C.bloodFg;
+    }
     return STATE_COLOR[u.st];
   }
 
   // A brood unit row: framed 24px caste art, then title and a worded state line. Hit area = one pitch.
-  function renderUnit(u, ux, uy, uid) {
+  // Identifiers are reserved first; prose is trimmed; the caste moves to the tooltip when space is tight.
+  function renderUnit(u, ux, uy, uid, W) {
     const { esc } = host();
     const t = u.t;
     const st = u.st;
@@ -429,20 +483,26 @@
     const color = unitColor(u);
     const cls = classes('z-node', 'unit', st, status !== st && status, h || 'unknown', lv.state === 'stalled' && 'stalled');
     const lx = ux + U / 2 + 8;
-    const titleChars = Math.max(10, Math.floor((W - 8 - lx) / 6.9));
-    const metaChars = Math.max(10, Math.floor((W - 8 - lx) / 6.6));
+    // Measured system-font advance at actual size: ~6.4px (12.5px semibold titles), ~5.9px (12px meta).
+    const titleChars = Math.max(10, Math.floor((W - 12 - lx) / 6.4));
+    const metaChars = Math.max(10, Math.floor((W - 12 - lx) / 5.9));
     const casteShort = casteLabel(h || t.harness).split(' · ')[0];
-    const meta = [casteShort, unitStatusText(t, st), unitDetail(t, st)].filter(Boolean).join(' · ');
-    const aria = `Inspect task #${t.id}: ${t.title || 'untitled'} (${unitStatusText(t, st)})`;
+    const ident = unitStatusText(t, st);
+    const prose = unitDetail(t, st);
+    const room = metaChars - ident.length;
+    const withCaste = room >= casteShort.length + 3 + (prose ? 3 + 16 : 0);
+    const left = room - (withCaste ? casteShort.length + 3 : 0) - 3;
+    const meta = [ident, withCaste ? casteShort : '', prose && left >= 8 ? clip(prose, left) : ''].filter(Boolean).join(' · ');
+    const aria = `Inspect task #${t.id}: ${t.title || 'untitled'} (${ident})`;
     const titleFill = st === 'done' ? C.mut : C.fg;
     const metaFill = st === 'done' || st === 'queued' ? C.mut : color;
-    return `<g class="${esc(cls)}" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" `
+    return `<g class="${esc(cls)}" data-focus-origin="map:${esc(t.id)}:inspect" data-hive-act="inspect" data-id="${esc(t.id)}" role="button" tabindex="0" `
       + `aria-label="${esc(aria)}" cursor="pointer">`
       + `<title>${esc(unitTooltip(t, st))}</title>`
       + `<rect class="z-hit" x="${f1(ux - U / 2 - 4)}" y="${f1(uy - PITCH / 2)}" width="${f1(W - 4 - (ux - U / 2 - 4))}" height="${PITCH}" rx="4" fill="transparent"/>`
       + frame(ux, uy, U, color, h || 'unknown', uid)
       + `<text x="${f1(lx)}" y="${f1(uy - 2)}" font-size="12.5" font-weight="600" style="fill:${titleFill}">${esc(clip(`#${t.id} ${t.title || 'untitled'}`, titleChars))}</text>`
-      + `<text x="${f1(lx)}" y="${f1(uy + 12)}" font-size="12" style="fill:${metaFill}">${esc(clip(meta, metaChars))}</text>`
+      + `<text x="${f1(lx)}" y="${f1(uy + 12)}" font-size="12" style="fill:${metaFill}">${esc(meta.length > metaChars + 24 ? clip(meta, metaChars + 24) : meta)}</text>`
       + '</g>';
   }
 
@@ -450,6 +510,7 @@
     const { esc } = host();
     const sw = s || {};
     const o = opts || {};
+    const W = Math.max(MIN_W, Math.min(1600, Math.round(num(o.width)) || MIN_W));
     const maxUnits = Math.max(1, Math.min(MAX_UNITS, Math.round(num(o.maxUnits)) || MAX_UNITS));
     const sup = supplyInfo(sw);
     const ranked = rankUnits(sup.tasks);
@@ -509,13 +570,13 @@
 
     // Hatchery: the team's base. Supply lives in the tooltip and the Supply disclosure, not a badge.
     const hxTip = [`Hatchery · ${name}`, `Supply ${sup.used}/${sup.cap}${sup.level === 'full' ? ' (at cap)' : sup.level === 'warn' ? ' (nearing cap)' : ''}`,
-      `${counts.working} working · ${counts.blocked} blocked · ${counts.pr_open} PR open · ${counts.queued} larvae · ${counts.done} done`].join('\n');
+      broodParts(counts).map(([, n, l]) => `${n} ${l}`).join(' · ') || 'no tasks'].join('\n');
     out.push(`<g class="z-node hatchery${sup.level ? ' ' + sup.level : ''}"><title>${esc(hxTip)}</title>`
       + frame(HX, cy, S, sup.level === 'full' ? C.bloodFg : sup.level === 'warn' ? C.amber : C.edge, 'hatchery', uid)
       + nodeLabels(HX, cy + LABEL_DY, 'Hatchery', clip(name, 18), C.mut)
       + '</g>');
 
-    units.forEach((u, i) => out.push(renderUnit(u, UX, top + i * PITCH, uid)));
+    units.forEach((u, i) => out.push(renderUnit(u, UX, top + i * PITCH, uid, W)));
 
     if (n === 0) {
       out.push('<g class="z-empty">'
@@ -527,8 +588,7 @@
 
     if (hiddenUnits.length) {
       const hc = broodCounts(hiddenUnits.map(u => u.t));
-      const breakdown = [['done', 'done'], ['queued', 'larvae'], ['pr_open', 'PR open'], ['blocked', 'blocked'], ['working', 'working']]
-        .filter(([k]) => hc[k]).map(([k, l]) => `${hc[k]} ${l}`).join(', ');
+      const breakdown = broodParts(hc).map(([, n, l]) => `${n} ${l}`).join(', ');
       // Done/dropped rank last, so overflow is usually finished work; say "more" when it is not.
       const label = `+${hiddenUnits.length} ${hc.done === hiddenUnits.length ? 'archived' : 'more'}`;
       out.push(`<g class="z-archived"><title>${esc(`${hiddenUnits.length} lower-priority task${hiddenUnits.length === 1 ? '' : 's'} not plotted (${breakdown}). See the Spawning Pool.`)}</title>`

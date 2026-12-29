@@ -126,13 +126,23 @@
         <div class="txt" style="white-space:pre-wrap">${esc(task.result_summary)}</div></details>` : ''}`;
   }
 
+  function isPrefixOf(title, detail) {
+    const norm = v => String(v ?? '').replace(/\s+/g, ' ').trim();
+    const head = norm(title).replace(/(?:…|\.\.\.)$/, '').trim();
+    return head.length > 0 && norm(detail).startsWith(head);
+  }
+
   function stream(data, tab, esc) {
     if (tab === 'raw') return `<pre class="z-raw-log" title="${esc(data.log_path)}">${esc(data.log || '')}</pre>`;
-    const events = (data.events || []).map(event => `<div class="z-ev ${esc(event.kind)}">
+    const events = (data.events || []).map(event => {
+      // A summary that only shortens the visible detail (command, message) would say the same thing twice.
+      const repeat = Boolean(event.detail) && isPrefixOf(event.title, event.detail);
+      return `<div class="z-ev ${esc(event.kind)}">
       <span class="z-ev-kind">${esc(event.kind)}</span>
-      <div class="z-ev-text">${esc(event.title)}
-        ${event.detail ? `<div class="z-ev-detail" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(event.detail)}</div>` : ''}
-      </div></div>`).join('');
+      <div class="z-ev-text">${repeat ? '' : esc(event.title)}
+        ${event.detail ? `<div class="z-ev-detail${repeat ? ' only' : ''}" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(event.detail)}</div>` : ''}
+      </div></div>`;
+    }).join('');
     return `<div class="z-stream">${events || '<div class="hint">No stream events yet.</div>'}</div>`;
   }
 
