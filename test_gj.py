@@ -3685,6 +3685,9 @@ ok(html().includes('#4313 worded') && !html().includes('symbols'), 'Pool rows as
 data.swarms[0].tasks[1].live.doing = 'exec: await eval(load("s"))({ **x** })';
 render();
 ok(html().includes('<span class="z-doing">exec tool call</span>') && !html().includes('await eval'), 'noisy tool dumps reduce to a short activity label');
+data.swarms[0].tasks[1].live.doing = '```json\n[ { "file": "site/js/app.js", "line": 7 } ]\n```';
+render();
+ok(html().includes('<span class="z-doing">json output</span>') && !html().includes('"file"'), 'fenced structured dumps reduce to a short activity label');
 data.swarms[0].tasks[1].live.doing = '';
 render();
 ok(html().includes('data-evo-open="7" title="Manual Ops Gate #7: Verify cache drained">Gate #7</button>'), 'blocked task links to its local gate');

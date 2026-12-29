@@ -559,6 +559,8 @@
     if (!text) return '';
     const tool = /^([A-Za-z][\w.-]{0,30})\s*[:(]\s*(.*)$/.exec(text);
     if (tool && /[{}();=<>$]|=>|\bawait\b|\beval\b|\bfunction\b/.test(tool[2])) return `${tool[1]} tool call`;
+    const dump = /^(json|xml|yaml|yml|html)\s*[\[{<]/i.exec(text);
+    if (dump) return `${dump[1].toLowerCase()} output`;
     if (/^[\[{(<]/.test(text) || (text.match(/[{}();=<>$]/g) || []).length > 6) return 'tool call';
     return text.length > 90 ? text.slice(0, 89).trimEnd() + '…' : text;
   }

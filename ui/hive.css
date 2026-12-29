@@ -270,10 +270,10 @@ body.view-hive:has(#drawer.on) .hive .z-portrait-box .z-still-twin { display: bl
 .hive { padding: 16px; scrollbar-width: thin; }
 .hive.on { display: block; }
 .z-shell {
-  max-width: 1648px;
+  max-width: 1960px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) 320px;
+  grid-template-columns: 212px minmax(0, 1fr) clamp(404px, 31vw, 600px);
   gap: 16px;
   align-items: start;
 }
@@ -594,9 +594,8 @@ body.view-hive .z-node:focus-visible { outline: none; }
 .z-rep-unread { color: var(--z-amber); font-weight: 600; }
 .z-rep-scope { display: inline-flex; gap: 2px; }
 .hive .z-rep-scope-lbl { margin: 2px 0 6px; font-size: 12px; line-height: 16px; color: var(--z-faint); }
-.z-rep-filters { display: flex; flex-wrap: wrap; gap: 0; margin: 6px 0 4px; }
-.z-rep-filters .z-pill { padding: 0 5px; min-width: 32px; }
-.hive .panel.z-reports, .hive .panel.z-telemetry { padding-left: 12px; padding-right: 12px; }
+.z-rep-filters { display: flex; flex-wrap: wrap; gap: 2px; margin: 6px 0 6px; }
+.z-rep-filters .z-pill { padding: 0 8px; min-width: 32px; }
 .hive .z-rep-note { margin: 4px 0; font-size: 12px; color: var(--z-amber); }
 .hive .rep { border-top: 1px solid var(--z-border); }
 .hive .rephead {
@@ -612,7 +611,11 @@ body.view-hive .z-node:focus-visible { outline: none; }
 .z-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--z-amber); }
 .z-rep-preview { display: block; margin-top: 2px; font-size: 13px; line-height: 18px; color: var(--z-mut); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hive .rep.unread .z-rep-preview { color: var(--z-fg); }
-.hive .rep .md { padding: 0 4px 6px; font-size: 14px; line-height: 21px; }
+.hive .rep .md { padding: 2px 4px 8px; font-size: 13.5px; line-height: 20px; }
+.hive .rep .md p { margin: 6px 0; }
+.hive .rep .md ul, .hive .rep .md ol { margin: 4px 0; padding-left: 16px; }
+.hive .rep .md ul ul, .hive .rep .md ul ol, .hive .rep .md ol ul, .hive .rep .md ol ol { padding-left: 14px; }
+.hive .rep .md li { margin: 4px 0; }
 .hive .rep .dacts { padding: 0 4px 8px; }
 .z-rep-archive { border-top: 1px solid var(--z-border); padding-top: 2px; }
 
