@@ -7326,12 +7326,21 @@ console.log('OPS_UI_OK');
         self.assertIn("resume exemption", str(wk1.exception))
         gj.hive_decision_reply(conn, g_now["id"], "rejected", ops_action="skip", expected_revision=g_now["revision"])
 
-        g_tpre = gj.hive_ops_gate_open(conn, "ops-r2", "Task pre_merge", "Hold", "echo 1", ops_timing="pre_merge",
+        # task+now -> task+pre_merge is rejected (would introduce resume exemption);
+        # task+pre_merge -> swarm+pre_merge is allowed (both exempt owning task pre-merge; swarm strictly tightens other tasks).
+        g_tnow = gj.hive_ops_gate_open(conn, "ops-r2", "Task now", "Hold", "echo 1", ops_timing="now",
                                        gate_scope="task", task_id=t_blk["id"])
         with self.assertRaises(ValueError) as wk2:
-            gj.hive_decision_update(conn, g_tpre["id"], gate_scope="swarm", expected_revision=g_tpre["revision"])
+            gj.hive_decision_update(conn, g_tnow["id"], ops_timing="pre_merge", expected_revision=g_tnow["revision"])
         self.assertIn("resume exemption", str(wk2.exception))
-        gj.hive_decision_reply(conn, g_tpre["id"], "rejected", ops_action="skip", expected_revision=g_tpre["revision"])
+        gj.hive_decision_reply(conn, g_tnow["id"], "rejected", ops_action="skip", expected_revision=g_tnow["revision"])
+
+        g_tpre = gj.hive_ops_gate_open(conn, "ops-r2", "Task pre_merge", "Hold", "echo 1", ops_timing="pre_merge",
+                                       gate_scope="task", task_id=t_blk["id"])
+        g_tpre_sw = gj.hive_decision_update(conn, g_tpre["id"], gate_scope="swarm", expected_revision=g_tpre["revision"])
+        self.assertEqual(g_tpre_sw["gate_scope"], "swarm")
+        gj.hive_decision_reply(conn, g_tpre["id"], "rejected", ops_action="skip",
+                               expected_revision=g_tpre_sw["revision"], expected_proposal_rev=g_tpre_sw["proposal_rev"])
 
         # 3. post_merge resume checks explicit source_refs URL (including /files?w=1#diff) and unlinked tasks stay blocked
         g_unlinked = gj.hive_ops_gate_open(conn, "ops-r2", "Unlinked post_merge", "Run after merge", "echo 1",
@@ -9706,6 +9715,311 @@ sandbox.window.HiveUI.evolution.open(110, host).then(() => {
             r = subprocess.run(["node", "-e", script, str(ui_dir)], capture_output=True, text=True, check=False)
             self.assertEqual(r.returncode, 0, f"stdout={r.stdout}\nstderr={r.stderr}")
             self.assertIn("ROUND9_UI_OK", r.stdout)
+
+    def test_hive_friction_blackboard_inbox_and_pr_wakes(self):
+        import argparse
+        import contextlib
+        import io
+        import sqlite3
+        import subprocess
+
+        conn = gj.db()
+        gj.ensure_hive_schema(conn)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/org/app.git"],
+                       cwd=self.repo, check=True, capture_output=True)
+        sw = gj.hive_swarm_create(conn, "sw-fx", "Friction & verification swarm",
+                                  repo_root=str(self.repo), overlord_session="ov-fx")
+
+        # 1. swarm-wait wakes on PR MERGED, CHANGES_REQUESTED, CONFLICTING, checks='fail' (both sync_prs & direct SQL)
+        #    and ignores routine OPEN->OPEN timestamp bumps.
+        e1 = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, session_id, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Multi PR wake', 'review', 'human', ?, 'codex', 'sess-fx-1', 'org/app', 'feat/fx1', ?, ?, ?)",
+            (gj.now() + 3600, str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        u1 = "https://github.com/org/app/pull/910"
+        u2 = "https://github.com/org/app/pull/911"
+        gj.add_pr(conn, e1, u1)
+        gj.add_pr(conn, e1, u2)
+        conn.execute("UPDATE prs SET state = 'OPEN', checks = 'pass', mergeable = 'MERGEABLE', review = '' WHERE effort_id = ?", (e1,))
+        t1 = gj.hive_task_create(conn, "sw-fx", "PR wake task", status="pr_open", harness="codex", assignee="drone-fx")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e1, t1["id"]))
+        conn.commit()
+
+        orig_fetch = gj.fetch_pr
+        self.addCleanup(setattr, gj, "fetch_pr", orig_fetch)
+
+        # Routine OPEN->OPEN metadata update must NOT wake swarm-wait
+        rev0 = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+        gj.fetch_pr = lambda u: (u, {
+            "state": "OPEN", "title": "Updated title", "isDraft": False, "reviewDecision": "",
+            "mergeable": "MERGEABLE", "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+            "updatedAt": "2026-12-29T10:00:00Z", "closedAt": None, "autoMergeRequest": None,
+        })
+        gj.sync_prs(conn, [u1])
+        with self.assertRaises(SystemExit) as no_wake:
+            with contextlib.redirect_stdout(io.StringIO()):
+                gj.cmd_swarm_wait(argparse.Namespace(
+                    swarm="sw-fx", since_rev=rev0, since=None, timeout=-1, interval=0.01, sync_interval=0,
+                ))
+        self.assertEqual(no_wake.exception.code, 2)
+
+        # CHANGES_REQUESTED wakes swarm-wait (--since-rev & --since)
+        rev_cr = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+        ts_cr = gj.now() - 0.01
+        gj.fetch_pr = lambda u: (u, {
+            "state": "OPEN", "title": "Updated title", "isDraft": False, "reviewDecision": "CHANGES_REQUESTED",
+            "mergeable": "MERGEABLE", "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+            "updatedAt": "2026-12-29T10:05:00Z", "closedAt": None, "autoMergeRequest": None,
+        })
+        gj.sync_prs(conn, [u1])
+        buf_cr = io.StringIO()
+        with contextlib.redirect_stdout(buf_cr):
+            gj.cmd_swarm_wait(argparse.Namespace(
+                swarm="sw-fx", since_rev=rev_cr, since=None, timeout=-1, interval=0.01, sync_interval=0,
+            ))
+        self.assertIn("pr #910 [OPEN · changes_requested]", buf_cr.getvalue())
+        buf_cr_ts = io.StringIO()
+        with contextlib.redirect_stdout(buf_cr_ts):
+            gj.cmd_swarm_wait(argparse.Namespace(
+                swarm="sw-fx", since_rev=None, since=ts_cr, timeout=-1, interval=0.01, sync_interval=0,
+            ))
+        self.assertIn("pr #910 [OPEN · changes_requested]", buf_cr_ts.getvalue())
+
+        # CONFLICTING + checks='fail' wakes swarm-wait
+        rev_cf = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+        gj.fetch_pr = lambda u: (u, {
+            "state": "OPEN", "title": "Updated title", "isDraft": False, "reviewDecision": "CHANGES_REQUESTED",
+            "mergeable": "CONFLICTING", "statusCheckRollup": [{"name": "ci", "conclusion": "FAILURE"}],
+            "updatedAt": "2026-12-29T10:06:00Z", "closedAt": None, "autoMergeRequest": None,
+        })
+        gj.sync_prs(conn, [u1])
+        buf_cf = io.StringIO()
+        with contextlib.redirect_stdout(buf_cf):
+            gj.cmd_swarm_wait(argparse.Namespace(
+                swarm="sw-fx", since_rev=rev_cf, since=None, timeout=-1, interval=0.01, sync_interval=0,
+            ))
+        self.assertIn("conflicting", buf_cf.getvalue())
+        self.assertIn("checks_fail", buf_cf.getvalue())
+
+        # MERGED on u1 wakes swarm-wait even when u2 is still OPEN (auto_close does NOT fire)
+        rev_m1 = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+        gj.fetch_pr = lambda u: (u, {
+            "state": "MERGED", "title": "Updated title", "isDraft": False, "reviewDecision": "APPROVED",
+            "mergeable": "UNKNOWN", "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+            "updatedAt": "2026-12-29T10:10:00Z", "closedAt": "2026-12-29T10:10:00Z", "autoMergeRequest": None,
+        })
+        gj.sync_prs(conn, [u1])
+        self.assertEqual(gj.auto_close(conn), [])
+        buf_m1 = io.StringIO()
+        with contextlib.redirect_stdout(buf_m1):
+            gj.cmd_swarm_wait(argparse.Namespace(
+                swarm="sw-fx", since_rev=rev_m1, since=None, timeout=-1, interval=0.01, sync_interval=0,
+            ))
+        self.assertIn("pr #910 [MERGED]", buf_m1.getvalue())
+
+        # Direct SQL UPDATE prs SET state='MERGED' on u2 fires trg_hive_prs_upd_wait_seq and wakes swarm-wait
+        rev_m2 = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+        conn.execute("UPDATE prs SET state = 'MERGED' WHERE url = ?", (u2,))
+        conn.commit()
+        buf_m2 = io.StringIO()
+        with contextlib.redirect_stdout(buf_m2):
+            gj.cmd_swarm_wait(argparse.Namespace(
+                swarm="sw-fx", since_rev=rev_m2, since=None, timeout=-1, interval=0.01, sync_interval=0,
+            ))
+        self.assertIn("pr #911 [MERGED]", buf_m2.getvalue())
+
+        # Periodic sync_interval inside cmd_swarm_wait pulls live PR merge and wakes
+        e_sync = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, session_id, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Live sync PR', 'review', 'human', ?, 'codex', 'sess-fx-2', 'org/app', 'feat/fx2', ?, ?, ?)",
+            (gj.now() - 10, str(self.repo), gj.now() - 10, gj.now() - 10),
+        ).lastrowid
+        u_sync = "https://github.com/org/app/pull/912"
+        gj.add_pr(conn, e_sync, u_sync)
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE url = ?", (u_sync,))
+        t_sync = gj.hive_task_create(conn, "sw-fx", "Sync poll task", status="pr_open", harness="codex", assignee="drone-sync")
+        conn.execute("UPDATE hive_tasks SET effort_id = ? WHERE id = ?", (e_sync, t_sync["id"]))
+        conn.commit()
+        rev_sp = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+        gj.fetch_pr = lambda u: (u, {
+            "state": "MERGED", "title": "Merged via poll", "isDraft": False, "reviewDecision": "APPROVED",
+            "mergeable": "UNKNOWN", "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+            "updatedAt": "2026-12-29T10:20:00Z", "closedAt": "2026-12-29T10:20:00Z", "autoMergeRequest": None,
+        })
+        buf_sp = io.StringIO()
+        with contextlib.redirect_stdout(buf_sp):
+            gj.cmd_swarm_wait(argparse.Namespace(
+                swarm="sw-fx", since_rev=rev_sp, since=None, timeout=0.05, interval=0.01, sync_interval=0.005,
+            ))
+        self.assertIn("pr #912 [MERGED]", buf_sp.getvalue())
+
+        # 2. Structured Swarm Blackboard (hive_notes): CRUD, validation, MCP tools, SQL protection, hive_status, drone_brief
+        n1 = gj.hive_note_set(conn, "sw-fx", "Metrics-Contract", "extract_schema_pass_duration_seconds{mode}", author="overlord")
+        self.assertEqual(n1["key"], "metrics-contract")
+        n2 = gj.hive_note_set(conn, "sw-fx", "stack-order", "master <- #4246 <- #4252", author="overlord", task_id=t1["id"])
+        self.assertEqual([n["key"] for n in gj.hive_notes_list(conn, "sw-fx")], ["metrics-contract", "stack-order"])
+        # Upsert updates existing key in place
+        n1_upd = gj.hive_note_set(conn, "sw-fx", "metrics-contract", "extract_schema_pass_duration_seconds{mode,reason}")
+        self.assertEqual(n1_upd["id"], n1["id"])
+        self.assertIn("reason", n1_upd["body"])
+        with self.assertRaises(ValueError):
+            gj.hive_note_set(conn, "sw-fx", "bad key with spaces!", "nope")
+        # MCP note_set + notes_list + SQL write protection on hive_notes
+        r_set = gj.mcp_handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "note_set", "arguments": {"swarm": "sw-fx", "key": "prod-baseline", "body": "260.1s upload->fastmap"},
+        }})
+        self.assertFalse(r_set["result"]["isError"])
+        r_list = gj.mcp_handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "notes_list", "arguments": {"swarm": "sw-fx"},
+        }})
+        self.assertFalse(r_list["result"]["isError"])
+        notes_mcp = json.loads(r_list["result"]["content"][0]["text"])
+        self.assertEqual([n["key"] for n in notes_mcp], ["metrics-contract", "prod-baseline", "stack-order"])
+        r_sql_deny = gj.mcp_handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "sql", "arguments": {"query": "DELETE FROM hive_notes"},
+        }})
+        self.assertTrue(r_sql_deny["result"]["isError"])
+
+        # hive_status includes swarm notes; drone_brief injects blackboard + Claude foreground rule
+        st_fx = gj.hive_status_data(conn, swarm_ref="sw-fx")
+        self.assertEqual([n["key"] for n in st_fx["swarms"][0]["notes"]], ["metrics-contract", "prod-baseline", "stack-order"])
+        brief_cl = gj.drone_brief(
+            sw, {"id": 99, "assignee": "drone-cl", "harness": "claude", "worktree": "/tmp/wt", "branch": "hive/x"},
+            "Build slice.", notes=st_fx["swarms"][0]["notes"],
+        )
+        self.assertIn("Swarm Blackboard", brief_cl)
+        self.assertIn("[stack-order]: master <- #4246 <- #4252", brief_cl)
+        self.assertIn("run_in_background: true", brief_cl)
+        brief_cx = gj.drone_brief(
+            sw, {"id": 100, "assignee": "drone-cx", "harness": "codex", "worktree": "/tmp/wt", "branch": "hive/y"},
+            "Build slice.", notes=(),
+        )
+        self.assertNotIn("Swarm Blackboard", brief_cx)
+        self.assertNotIn("Headless Claude rule", brief_cx)
+
+        # Delete via empty body & CLI hive-note / hive-notes
+        del_res = gj.hive_note_set(conn, "sw-fx", "prod-baseline", "")
+        self.assertTrue(del_res["deleted"])
+        self.assertEqual([n["key"] for n in gj.hive_notes_list(conn, "sw-fx")], ["metrics-contract", "stack-order"])
+
+        # Upgrade compatibility: 5-table legacy Hive DB without hive_notes stays initialized and migrates cleanly
+        conn.execute("DROP TABLE hive_notes")
+        conn.commit()
+        self.assertTrue(gj.hive_tables_exist(conn))
+        self.assertFalse(gj.hive_notes_table_exists(conn))
+        self.assertEqual(gj.hive_status_data(conn, swarm_ref="sw-fx")["swarms"][0]["notes"], [])
+        self.assertEqual(gj.hive_notes_list(conn, "sw-fx"), [])
+        self.assertNotIn("hive_notes", [t["name"] for t in gj.sql_schema(conn)["hive"]])
+        gj.ensure_hive_schema(conn)
+        self.assertTrue(gj.hive_notes_table_exists(conn))
+
+        # 3. Overlord -> running Drone redirect inbox (META_REDIRECT / QUEEN_FIX)
+        #    Surfaces on gj stage, gj pr, task_update, hive-inbox, and interrupts ci-wait / codex-wait with exit 4.
+        #    BLOCKED / DESIGN / to_agent='overlord' signals do NOT trigger Drone inbox.
+        gj.hive_signal_post(conn, "sw-fx", "drone-fx", "overlord", "BLOCKED", "waiting on creds", task_id=t1["id"])
+        gj.hive_signal_post(conn, "sw-fx", "queen", "overlord", "QUEEN_FIX", "fixed CI flake", task_id=t1["id"])
+        self.assertEqual(gj.pending_task_directives(conn, task_id=t1["id"]), [])
+
+        sig_dir = gj.hive_signal_post(
+            conn, "sw-fx", "overlord", "drone-fx", "META_REDIRECT",
+            "Fold docs update into this PR and skip remote_test.py", task_id=t1["id"],
+        )
+        dirs = gj.pending_task_directives(conn, effort_id=e1)
+        self.assertEqual([d["id"] for d in dirs], [sig_dir["id"]])
+
+        # task_update returns pending_directives when present
+        upd_t1 = gj.hive_task_update(conn, t1["id"], result_summary="in progress check")
+        self.assertEqual([d["id"] for d in upd_t1["pending_directives"]], [sig_dir["id"]])
+
+        # cmd_stage prints [HIVE DIRECTIVE] banner
+        buf_st = io.StringIO()
+        with contextlib.redirect_stdout(buf_st):
+            gj.cmd_stage(argparse.Namespace(stage="verify", note="local ok", id=e1))
+        self.assertIn("[HIVE DIRECTIVE", buf_st.getvalue())
+        self.assertIn("Fold docs update into this PR", buf_st.getvalue())
+
+        # cmd_hive_inbox prints JSON + text
+        buf_in = io.StringIO()
+        with contextlib.redirect_stdout(buf_in):
+            gj.cmd_hive_inbox(argparse.Namespace(task_id=t1["id"], json=True))
+        self.assertEqual(len(json.loads(buf_in.getvalue())["pending_directives"]), 1)
+
+        # cmd_ci_wait and cmd_codex_wait exit 4 immediately when META_REDIRECT is pending
+        buf_ci = io.StringIO()
+        with self.assertRaises(SystemExit) as ci_red:
+            with contextlib.redirect_stdout(buf_ci):
+                gj.cmd_ci_wait(argparse.Namespace(pr=u1, timeout=1, interval=0.01, id=None))
+        self.assertEqual(ci_red.exception.code, 4)
+        self.assertIn("[HIVE DIRECTIVE", buf_ci.getvalue())
+
+        buf_cx = io.StringIO()
+        with self.assertRaises(SystemExit) as cx_red:
+            with contextlib.redirect_stdout(buf_cx):
+                gj.cmd_codex_wait(argparse.Namespace(pr=u1, request=False, timeout=1, interval=0.01, id=None))
+        self.assertEqual(cx_red.exception.code, 4)
+        self.assertIn("[HIVE DIRECTIVE", buf_cx.getvalue())
+
+        # Resolving the directive clears the inbox cleanly
+        gj.hive_signal_resolve(conn, sig_dir["id"], resolution="Applied redirect")
+        self.assertEqual(gj.pending_task_directives(conn, task_id=t1["id"]), [])
+        upd_t1_clean = gj.hive_task_update(conn, t1["id"], result_summary="redirect applied")
+        self.assertNotIn("pending_directives", upd_t1_clean)
+
+        # 4. gate_scope='task' + ops_timing='post_merge' allows resume_drone while PR is freshly OPEN,
+        #    and fails closed once MERGED or when GitHub lookup fails (Task #33 / PR #4134 fix).
+        wt_t = self.tmp / "wt-fx-task-scope"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-b", "feat/fx-task", str(wt_t), "HEAD"],
+                       check=True, capture_output=True)
+        e_ts = conn.execute(
+            "INSERT INTO efforts(title, status, stage, stage_at, agent, repo, branch, cwd, created_at, updated_at) "
+            "VALUES ('Task scope PR', 'review', 'human', ?, 'codex', 'org/app', 'feat/fx-task', ?, ?, ?)",
+            (gj.now(), str(self.repo), gj.now(), gj.now()),
+        ).lastrowid
+        u_ts = "https://github.com/org/app/pull/920"
+        gj.add_pr(conn, e_ts, u_ts)
+        conn.execute("UPDATE prs SET state = 'OPEN' WHERE url = ?", (u_ts,))
+        t_ts = gj.hive_task_create(conn, "sw-fx", "Task-scope post_merge", status="pr_open", harness="codex",
+                                   worktree=str(wt_t), branch="feat/fx-task", session_id="sid-fx-ts")
+        conn.execute("UPDATE hive_tasks SET effort_id = ?, repo_root = ? WHERE id = ?",
+                     (e_ts, str(self.repo), t_ts["id"]))
+        conn.commit()
+        g_ts = gj.hive_ops_gate_open(conn, "sw-fx", "Post-merge task gate", "Cleanup after merge", "echo clean",
+                                     ops_timing="post_merge", gate_scope="task", pr_number=920, task_id=t_ts["id"])
+        # Freshly confirmed OPEN -> resume allowed!
+        gj.fetch_pr = lambda u: (u, {"state": "OPEN", "closedAt": None})
+        fresh_ts = gj._refresh_post_merge_gate_prs(conn, sw["id"], t_ts["id"])
+        self.assertEqual(fresh_ts, {u_ts: "OPEN"})
+        self.assertEqual(
+            gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_ts["id"], is_resume=True, fresh_open_urls=fresh_ts),
+            [],
+        )
+        # Lookup failure -> fails closed!
+        gj.fetch_pr = lambda u: (u, None)
+        fresh_fail = gj._refresh_post_merge_gate_prs(conn, sw["id"], t_ts["id"])
+        self.assertEqual(
+            [g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_ts["id"], is_resume=True, fresh_open_urls=fresh_fail)],
+            [g_ts["id"]],
+        )
+        # MERGED -> blocks resume until post-merge ops complete!
+        gj.fetch_pr = lambda u: (u, {"state": "MERGED", "closedAt": "2026-12-29T11:00:00Z"})
+        fresh_m = gj._refresh_post_merge_gate_prs(conn, sw["id"], t_ts["id"])
+        self.assertEqual(
+            [g["id"] for g in gj._blocking_ops_gates_tx(conn, sw["id"], task_id=t_ts["id"], is_resume=True, fresh_open_urls=fresh_m)],
+            [g_ts["id"]],
+        )
+        gj.hive_decision_reply(conn, g_ts["id"], "rejected", ops_action="skip", expected_revision=g_ts["revision"])
+
+        # 5. Skills contain Pre-Handoff Gate, anti-blocking, and headless Claude foreground rules
+        root = Path(gj.__file__).resolve().parent
+        ov_md = (root / "skills/overlord/SKILL.md").read_text(encoding="utf-8")
+        dr_md = (root / "skills/drone/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Mandatory Pre-Handoff Gate", ov_md)
+        self.assertIn("gh stack link", ov_md)
+        self.assertIn("infra/gcp/gke", ov_md)
+        self.assertIn("run_in_background: true", dr_md)
+        self.assertIn("notes_list", dr_md)
+        self.assertIn("infra/gcp/gke", dr_md)
 
 
 if __name__ == "__main__":

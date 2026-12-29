@@ -138,7 +138,10 @@ gj decide DECISION_ID STATUS [--reply ..] [--ops-action authorize|complete|skip|
 gj ops-verify DECISION_ID --auth-seq SEQ [--json]           # pre-execution hash check & verified snapshot
 gj ops-complete DECISION_ID --auth-seq SEQ --evidence TEXT  # complete verified authorized ops gate
 gj decision-wait DECISION_ID [--timeout 1440]  # zero-token wait for Overmind decision reply
-gj swarm-wait SWARM [--since-rev REV] [--timeout 120]  # zero-token wait for Drone/signal/decision event
+gj swarm-wait SWARM [--since-rev REV] [--sync-interval 60] [--timeout 120]  # zero-token wait for Drone/PR/signal/decision event
+gj hive-note SWARM KEY [BODY|-|--delete]       # pin, update, or clear a Swarm Blackboard contract/fact
+gj hive-notes SWARM [--json]                   # list pinned Swarm Blackboard notes
+gj hive-inbox [--task-id N] [--json]           # check pending Overlord/Queen directives for a Drone task
 gj summary daily|weekly [--digest]   # --digest prints Claude's input without calling it
 gj history [--id N]                  # stages, Codex/CI rounds, tokens, and pushback for an effort
 gj scan [--force]                    # read transcripts now (--force: even sessions still running)
