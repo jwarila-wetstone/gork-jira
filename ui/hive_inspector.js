@@ -76,14 +76,27 @@
   const STATUS_WORD = { __proto__: null, claimed: ['claimed', ''], in_progress: ['in progress', ''], blocked: ['blocked', 'bad'],
     done: ['done', 'ok'], dropped: ['dropped', ''], pr_open: ['PR follow-up', 'merged'], proposed: ['proposed', 'warn'], queued: ['queued', ''] };
 
+  function judgeFlagMeta(j, includeStale = true) {
+    if (!j || !j.verdict) return null;
+    const v = String(j.verdict).toLowerCase();
+    if (v === 'pending') return ['Judging', 'warn'];
+    if (includeStale && j.stale) return ['Judge stale', 'warn'];
+    if (v === 'pass') return ['Judge pass', 'ok'];
+    if (v === 'fail') return ['Judge fail', 'bad'];
+    if (v === 'inconclusive') return ['Judge inconclusive', 'warn'];
+    return [v, ''];
+  }
+
   function header(task, esc) {
     const live = liveStateOf(task);
     const [word, cls] = STATUS_WORD[task.status] || [task.status || 'unknown', ''];
+    const jf = judgeFlagMeta(task.latest_judgement);
     return `${portrait(task, esc)}
       <div class="z-insp-title-wrap" style="flex:1;min-width:0;overflow-wrap:anywhere">
         <span class="title">#${esc(task.id)} ${esc(task.title)}</span>
         <div class="z-insp-state">
           <span class="z-flag ${cls}">${esc(word)}</span>
+          ${jf ? `<span class="z-flag ${jf[1]}">${esc(jf[0])}</span>` : ''}
           ${task.live?.pid_alive ? '<span class="z-live-badge">Live</span>' : ''}
           ${live === 'stalled' ? '<span class="z-flag warn">stalled</span>' : live === 'working' ? '<span class="z-flag ok">working</span>' : ''}
           <span>${task.live?.pid_alive ? 'Elapsed' : 'Runtime'} <span data-runtime></span></span>
@@ -109,13 +122,57 @@
       </div>` : ''}`;
   }
 
+  function judgeSection(task, esc) {
+    const list = Array.isArray(task.judgements) ? task.judgements : [];
+    if (!list.length) return '';
+    const autoOpen = Boolean(task.latest_judgement && task.latest_judgement.verdict === 'fail');
+    const sevCls = sev => (sev === 'blocker' ? 'bad' : sev === 'major' ? 'warn' : '');
+    const cards = list.map(j => {
+      const jf = judgeFlagMeta(j, false) || [j.verdict || 'pending', ''];
+      const sha7 = j.head_sha ? String(j.head_sha).slice(0, 7) : '';
+      const checks = j.checks && typeof j.checks === 'object' ? Object.entries(j.checks) : [];
+      const findings = Array.isArray(j.findings) ? j.findings : [];
+      const checkHtml = checks.length
+        ? `<div class="z-judge-checks">${checks.map(([k, v]) => `<span><b>${esc(k)}</b>: ${esc(v)}</span>`).join('')}</div>`
+        : '';
+      const findHtml = findings.length
+        ? `<ul class="z-judge-findings">${findings.map(f => {
+            const s = String(f.severity || '').toLowerCase();
+            const meta = [f.category, f.file].filter(Boolean).map(x => `<code>${esc(x)}</code>`).join(' ');
+            const ev = f.evidence ? `<div class="txt">${esc(f.evidence)}</div>` : '';
+            return `<li><span class="z-flag ${sevCls(s)}">${esc(s || 'finding')}</span>${meta ? ' ' + meta : ''} ${esc(f.detail || '')}${ev}</li>`;
+          }).join('')}</ul>`
+        : '';
+      const evHtml = j.evidence_md ? `<pre class="z-judge-ev">${esc(j.evidence_md)}</pre>` : '';
+      return `<div class="z-judge-card">
+        <div class="z-judge-head">
+          <b>Round ${esc(j.round || 1)}</b>
+          <span class="z-flag ${jf[1]}">${esc(jf[0])}</span>
+          ${sha7 ? `<code>${esc(sha7)}</code>` : ''}
+          ${j.judge_agent ? `<span>${esc(j.judge_agent)}</span>` : ''}
+          ${j.stale && j.verdict !== 'pending' ? '<span class="z-flag warn">HEAD moved</span>' : ''}
+        </div>
+        ${j.summary ? `<div class="txt">${esc(j.summary)}</div>` : ''}
+        ${checkHtml}
+        ${findHtml}
+        ${evHtml}
+      </div>`;
+    }).join('');
+    return `<details class="z-insp-section" data-sec="judge"${autoOpen ? ' open' : ''}><summary>Judge verdicts (${esc(list.length)})</summary>
+        <div class="z-judge-list">${cards}</div></details>`;
+  }
+
   // Full branch / worktree, session, resume command, model, brief and past result: labeled disclosures.
   function sections(task, esc) {
     const spec = task.spec || 'No brief provided.';
     const kv = (k, v) => (v ? `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>` : '');
     const label = icon('label', task.harness) || task.harness || '';
-    return `<details class="z-insp-section" data-sec="session"><summary>Session &amp; workspace</summary>
-        <dl class="z-insp-kv">${kv('Caste', [label, task.harness && label.indexOf(task.harness) < 0 ? task.harness : ''].filter(Boolean).join(' · '))}${kv('Model', task.model)}
+    const roleVal = task.task_kind === 'judge'
+      ? ('Judge' + (task.subject_task_id ? ` · subject #${task.subject_task_id}` : ''))
+      : '';
+    return `${judgeSection(task, esc)}
+      <details class="z-insp-section" data-sec="session"><summary>Session &amp; workspace</summary>
+        <dl class="z-insp-kv">${kv('Role', roleVal)}${kv('Caste', [label, task.harness && label.indexOf(task.harness) < 0 ? task.harness : ''].filter(Boolean).join(' · '))}${kv('Model', task.model)}
           ${kv('Branch', task.branch || '—')}${kv('Worktree', task.worktree || '—')}${kv('Session', task.session_id)}</dl>
         ${task.resume ? `<div class="cmd"><code>${esc(task.resume)}</code>
           <button class="btn sm z-cmd-btn" data-hive-act="copy" data-v="${esc(task.resume)}">Copy resume</button></div>` : ''}

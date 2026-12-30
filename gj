@@ -134,12 +134,13 @@ CORE_TABLE_ORDER = ("efforts", "prs", "events", "usage", "said", "summaries", "s
 CORE_TABLES = frozenset(CORE_TABLE_ORDER)
 CORE_INDEXES = frozenset({"efforts_session", "events_effort", "said_effort"})
 HIVE_CORE_TABLE_ORDER = ("hive_swarms", "hive_tasks", "hive_signals", "hive_decisions", "hive_reports")
-HIVE_TABLE_ORDER = HIVE_CORE_TABLE_ORDER + ("hive_notes",)
+HIVE_TABLE_ORDER = HIVE_CORE_TABLE_ORDER + ("hive_notes", "hive_judgements")
 HIVE_TABLES = frozenset(HIVE_TABLE_ORDER)
 HIVE_INDEXES = frozenset({
     "idx_hive_tasks_swarm_status", "idx_hive_signals_open",
     "idx_hive_decisions_open", "idx_hive_reports_recent",
     "idx_hive_notes_swarm",
+    "idx_hive_judgements_task", "idx_hive_judgements_swarm_wait",
 })
 PROTECTED_TABLES = CORE_TABLES | HIVE_TABLES
 PROTECTED_INDEXES = CORE_INDEXES | HIVE_INDEXES
@@ -2873,6 +2874,10 @@ def cmd_sql(args):
 
 HIVE_SWARM_STATUSES = ("active", "paused", "done")
 HIVE_TASK_STATUSES = ("proposed", "queued", "claimed", "in_progress", "pr_open", "blocked", "done", "dropped")
+HIVE_TASK_KINDS = ("build", "judge")
+HIVE_JUDGEMENT_VERDICTS = ("pending", "pass", "fail", "inconclusive")
+HIVE_FINAL_VERDICTS = ("pass", "fail", "inconclusive")
+HIVE_FINDING_SEVERITIES = ("blocker", "major", "minor")
 HIVE_ACTIVE_STATUSES = ("claimed", "in_progress")
 HIVE_LAUNCHABLE_STATUSES = ("proposed", "queued", "blocked")
 HIVE_HARNESSES = ("", "gemini", "codex", "claude")
@@ -2908,6 +2913,7 @@ HIVE_STRIP_ENV = (
     "CODEX_THREAD_ID", "CODEX_SESSION_ID",
     "GROK_SESSION_ID",
     "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID",
+    "GJ_JUDGEMENT_ID", "GJ_SUBJECT_TASK_ID",
 )
 
 HIVE_SCHEMA_STMTS = (
@@ -2956,6 +2962,12 @@ HIVE_SCHEMA_STMTS = (
         result_summary    TEXT NOT NULL DEFAULT '',
         blocker           TEXT NOT NULL DEFAULT '',
         blocked_by_ops_gate_id INTEGER REFERENCES hive_decisions(id) ON DELETE SET NULL,
+        task_kind         TEXT NOT NULL DEFAULT 'build' CHECK(task_kind IN ('build', 'judge')),
+        subject_task_id   INTEGER REFERENCES hive_tasks(id) ON DELETE SET NULL,
+        judge_harness     TEXT NOT NULL DEFAULT '' CHECK(judge_harness IN ('', 'codex', 'claude')),
+        judge_model       TEXT NOT NULL DEFAULT '',
+        judge_rubric      TEXT NOT NULL DEFAULT '',
+        keep_worktree     INTEGER NOT NULL DEFAULT 0,
         exit_code         INTEGER,
         created_at        REAL NOT NULL,
         started_at        REAL NOT NULL DEFAULT 0,
@@ -3044,8 +3056,31 @@ HIVE_SCHEMA_STMTS = (
         UNIQUE(swarm_id, key)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_hive_notes_swarm ON hive_notes(swarm_id, updated_at DESC)",
+    """CREATE TABLE IF NOT EXISTS hive_judgements (
+        id                INTEGER PRIMARY KEY,
+        swarm_id          INTEGER NOT NULL REFERENCES hive_swarms(id) ON DELETE CASCADE,
+        task_id           INTEGER NOT NULL REFERENCES hive_tasks(id) ON DELETE CASCADE,
+        judge_task_id     INTEGER REFERENCES hive_tasks(id) ON DELETE SET NULL,
+        round             INTEGER NOT NULL DEFAULT 1,
+        head_sha          TEXT NOT NULL DEFAULT '',
+        base_ref          TEXT NOT NULL DEFAULT '',
+        verdict           TEXT NOT NULL DEFAULT 'pending'
+                          CHECK(verdict IN ('pending','pass','fail','inconclusive')),
+        summary           TEXT NOT NULL DEFAULT '',
+        findings_json     TEXT NOT NULL DEFAULT '[]',
+        evidence_md       TEXT NOT NULL DEFAULT '',
+        checks_json       TEXT NOT NULL DEFAULT '{}',
+        rubric            TEXT NOT NULL DEFAULT '',
+        judge_agent       TEXT NOT NULL DEFAULT '',
+        created_at        REAL NOT NULL,
+        completed_at      REAL,
+        wait_seq          INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_hive_judgements_task ON hive_judgements(task_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_hive_judgements_swarm_wait ON hive_judgements(swarm_id, wait_seq)",
 )
-HIVE_NOTES_STMTS = HIVE_SCHEMA_STMTS[-2:]
+HIVE_NOTES_STMTS = HIVE_SCHEMA_STMTS[-5:-3]
+HIVE_JUDGEMENTS_STMTS = HIVE_SCHEMA_STMTS[-3:]
 
 HIVE_PR_TRIGGER_NAME = "trg_hive_prs_upd_rev"
 HIVE_PR_TRIGGER_STMT = """CREATE TRIGGER trg_hive_prs_upd_rev
@@ -3247,6 +3282,33 @@ HIVE_TRIGGERS = (
     BEGIN
         UPDATE hive_swarms SET activity_rev = COALESCE(activity_rev, 1) + 1 WHERE id = NEW.swarm_id;
     END"""),
+    ("trg_hive_judgements_ins_seq", "hive_judgements", """CREATE TRIGGER trg_hive_judgements_ins_seq
+    AFTER INSERT ON hive_judgements
+    WHEN COALESCE(NEW.wait_seq, 0) <= 0
+     AND NEW.verdict IN ('pass', 'fail', 'inconclusive')
+    BEGIN
+        UPDATE hive_swarms SET activity_rev = COALESCE(activity_rev, 1) + 1 WHERE id = NEW.swarm_id;
+        UPDATE hive_judgements
+        SET wait_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
+        WHERE id = NEW.id;
+    END"""),
+    ("trg_hive_judgements_upd_seq", "hive_judgements", """CREATE TRIGGER trg_hive_judgements_upd_seq
+    AFTER UPDATE ON hive_judgements
+    WHEN COALESCE(NEW.wait_seq, 0) = COALESCE(OLD.wait_seq, 0)
+     AND NEW.verdict IN ('pass', 'fail', 'inconclusive')
+     AND (
+         NEW.verdict != OLD.verdict
+         OR COALESCE(NEW.summary, '') != COALESCE(OLD.summary, '')
+         OR COALESCE(NEW.completed_at, 0) != COALESCE(OLD.completed_at, 0)
+     )
+    BEGIN
+        UPDATE hive_swarms
+        SET activity_rev = MAX(COALESCE(activity_rev, 1), COALESCE(NEW.wait_seq, 0)) + 1
+        WHERE id = NEW.swarm_id;
+        UPDATE hive_judgements
+        SET wait_seq = COALESCE((SELECT activity_rev FROM hive_swarms WHERE id = NEW.swarm_id), 1)
+        WHERE id = NEW.id;
+    END"""),
 )
 HIVE_TRIGGER_NAMES = tuple(name for name, _, _ in HIVE_TRIGGERS)
 HIVE_TRIGGER_STMTS = tuple(sql for _, _, sql in HIVE_TRIGGERS)
@@ -3263,6 +3325,12 @@ def hive_tables_exist(conn):
 def hive_notes_table_exists(conn):
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hive_notes'"
+    ).fetchone() is not None
+
+
+def hive_judgements_table_exists(conn):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hive_judgements'"
     ).fetchone() is not None
 
 
@@ -3339,6 +3407,12 @@ def ensure_hive_schema(conn):
                 ("repo_root", "TEXT NOT NULL DEFAULT ''"),
                 ("wait_seq", "INTEGER NOT NULL DEFAULT 0"),
                 ("blocked_by_ops_gate_id", "INTEGER REFERENCES hive_decisions(id) ON DELETE SET NULL"),
+                ("task_kind", "TEXT NOT NULL DEFAULT 'build'"),
+                ("subject_task_id", "INTEGER REFERENCES hive_tasks(id) ON DELETE SET NULL"),
+                ("judge_harness", "TEXT NOT NULL DEFAULT ''"),
+                ("judge_model", "TEXT NOT NULL DEFAULT ''"),
+                ("judge_rubric", "TEXT NOT NULL DEFAULT ''"),
+                ("keep_worktree", "INTEGER NOT NULL DEFAULT 0"),
             )),
             ("hive_signals", (
                 ("event_seq", "INTEGER NOT NULL DEFAULT 0"),
@@ -3396,6 +3470,7 @@ def ensure_hive_schema(conn):
 
         missing = _missing_cols()
         missing_notes = not hive_notes_table_exists(conn)
+        missing_judgements = not hive_judgements_table_exists(conn)
         outdated_trgs = _outdated_triggers(conn, _wanted_hive_triggers())
         need_backfill = False
         if not missing:
@@ -3428,13 +3503,20 @@ def ensure_hive_schema(conn):
                     "SELECT 1 FROM hive_decisions WHERE COALESCE(kind, 'design') = 'ops' "
                     "AND COALESCE(ops_state, '') = 'completed' AND COALESCE(completed_seq, 0) = 0 LIMIT 1"
                 ).fetchone() is not None
+                or (not missing_judgements and conn.execute(
+                    "SELECT 1 FROM hive_judgements WHERE COALESCE(wait_seq, 0) = 0 "
+                    "AND verdict IN ('pass', 'fail', 'inconclusive') LIMIT 1"
+                ).fetchone() is not None)
             )
-        if missing or missing_notes or outdated_trgs or need_backfill:
+        if missing or missing_notes or missing_judgements or outdated_trgs or need_backfill:
             with _ImmediateTx(conn):
                 for tbl, c, decl in _missing_cols():
                     conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, c, decl))
                 if not hive_notes_table_exists(conn):
                     for stmt in HIVE_NOTES_STMTS:
+                        conn.execute(stmt)
+                if not hive_judgements_table_exists(conn):
+                    for stmt in HIVE_JUDGEMENTS_STMTS:
                         conn.execute(stmt)
                 conn.execute(
                     "UPDATE hive_swarms SET last_report_activity_rev = 1 "
@@ -3477,6 +3559,12 @@ def ensure_hive_schema(conn):
                     "completed_at = COALESCE(completed_at, updated_at, decided_at, created_at) "
                     "WHERE COALESCE(kind, 'design') = 'ops' AND COALESCE(ops_state, '') = 'completed' "
                     "AND COALESCE(completed_seq, 0) = 0"
+                )
+                conn.execute(
+                    "UPDATE hive_judgements SET wait_seq = "
+                    "COALESCE((SELECT COALESCE(activity_rev, 1) FROM hive_swarms WHERE id = hive_judgements.swarm_id), 1), "
+                    "completed_at = COALESCE(completed_at, created_at) "
+                    "WHERE COALESCE(wait_seq, 0) = 0 AND verdict IN ('pass', 'fail', 'inconclusive')"
                 )
                 _sync_triggers(conn, _wanted_hive_triggers())
         return
@@ -3801,7 +3889,27 @@ def tail_drone_log(log_path, max_bytes=32768):
     return _tail_drone_log_meta(log_path, max_bytes)[0]
 
 
-def _reap_dead_drones_tx(conn, swarm_id=None):
+def _finalize_pending_judgement_tx(conn, judge_task_id, summary, evidence_md="", rev=None, ts=None):
+    if not hive_judgements_table_exists(conn):
+        return False
+    jrow = conn.execute(
+        "SELECT id, swarm_id FROM hive_judgements WHERE judge_task_id = ? AND verdict = 'pending' ORDER BY id DESC LIMIT 1",
+        (int(judge_task_id),),
+    ).fetchone()
+    if not jrow:
+        return False
+    t = now() if ts is None else ts
+    wrev = _bump_swarm_activity(conn, jrow["swarm_id"]) if rev is None else rev
+    clean_sum = clip(summary, 1000) or "judge exited without recording verdict"
+    conn.execute(
+        "UPDATE hive_judgements SET verdict = 'inconclusive', summary = ?, evidence_md = ?, "
+        "completed_at = ?, wait_seq = ? WHERE id = ? AND verdict = 'pending'",
+        (clean_sum, evidence_md or "", t, wrev, jrow["id"]),
+    )
+    return True
+
+
+def _reap_dead_drones_tx(conn, swarm_id=None, cleanup_wts=None):
     """Reap confirmed-dead supervised tasks and abandoned launch reservations inside a write tx."""
     q = ("SELECT * FROM hive_tasks WHERE harness IN ('codex', 'claude') "
          "AND (pid IS NOT NULL OR launch_token != '')")
@@ -3811,8 +3919,27 @@ def _reap_dead_drones_tx(conn, swarm_id=None):
         params.append(swarm_id)
     rows = conn.execute(q, params).fetchall()
     reaped = 0
+
+    def _note_judge_cleanup(r):
+        if cleanup_wts is None:
+            return
+        if "task_kind" not in r.keys() or (r["task_kind"] or "build") != "judge":
+            return
+        if int(r["keep_worktree"] or 0):
+            return
+        wt = (r["worktree"] or "").strip()
+        if not wt:
+            return
+        rr = (r["repo_root"] or "").strip()
+        if not rr:
+            swr = conn.execute("SELECT repo_root FROM hive_swarms WHERE id = ?", (r["swarm_id"],)).fetchone()
+            rr = (swr["repo_root"] or "").strip() if swr else ""
+        if rr:
+            cleanup_wts.append((rr, wt))
+
     for r in rows:
         t = now()
+        is_judge = ("task_kind" in r.keys() and (r["task_kind"] or "build") == "judge")
         if r["pid"] is not None:
             state = supervisor_pid_state(r["pid"], r["id"], r["launch_token"])
             if state != "dead":
@@ -3833,6 +3960,9 @@ def _reap_dead_drones_tx(conn, swarm_id=None):
                         "WHERE id = ? AND pid = ? AND launch_token = ?",
                         (msg, t, rev, t, r["id"], r["pid"], r["launch_token"]))
                     if cur.rowcount == 1:
+                        if is_judge:
+                            _finalize_pending_judgement_tx(conn, r["id"], msg, rev=rev, ts=t)
+                            _note_judge_cleanup(r)
                         existing = conn.execute(
                             "SELECT 1 FROM hive_signals WHERE task_id = ? AND kind = 'BLOCKED' AND resolved_at IS NULL LIMIT 1",
                             (r["id"],)).fetchone()
@@ -3861,6 +3991,9 @@ def _reap_dead_drones_tx(conn, swarm_id=None):
                             "WHERE id = ? AND pid = ? AND launch_token = ?",
                             (t, r["id"], r["pid"], r["launch_token"]))
                     if cur.rowcount == 1:
+                        if is_judge:
+                            _finalize_pending_judgement_tx(conn, r["id"], msg, rev=rev, ts=t)
+                            _note_judge_cleanup(r)
                         reaped += 1
         elif r["launch_token"]:
             # Pending reservation without a supervisor PID yet: reclaim only if launcher process died.
@@ -3881,6 +4014,9 @@ def _reap_dead_drones_tx(conn, swarm_id=None):
                     "WHERE id = ? AND pid IS NULL AND launch_token = ?",
                     (msg, t, rev, t, r["id"], r["launch_token"]))
                 if cur.rowcount == 1:
+                    if is_judge:
+                        _finalize_pending_judgement_tx(conn, r["id"], msg, rev=rev, ts=t)
+                        _note_judge_cleanup(r)
                     reaped += 1
     return reaped
 
@@ -3888,8 +4024,13 @@ def _reap_dead_drones_tx(conn, swarm_id=None):
 def reap_dead_drones(conn, swarm_id=None):
     if not hive_tables_exist(conn):
         return 0
+    cleanup_wts = []
     with _ImmediateTx(conn):
-        return _reap_dead_drones_tx(conn, swarm_id=swarm_id)
+        reaped = _reap_dead_drones_tx(conn, swarm_id=swarm_id, cleanup_wts=cleanup_wts)
+    if cleanup_wts and os.environ.get("GJ_KEEP_JUDGE_WORKTREE", "").strip().lower() not in ("1", "true", "yes"):
+        for rr, wt in cleanup_wts:
+            _cleanup_judge_worktree(rr, wt)
+    return reaped
 
 
 def _active_supply_tx(conn, swarm_id, exclude_task_id=None):
@@ -4618,12 +4759,18 @@ def hive_task_update(conn, task_id, **fields):
     allowed = {
         "title", "spec", "status", "harness", "model", "assignee", "session_id",
         "worktree", "branch", "effort_id", "priority", "result_summary", "blocker",
+        "judge_harness", "judge_model", "judge_rubric",
     }
     updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
     if "status" in updates and updates["status"] not in HIVE_TASK_STATUSES:
         raise ValueError("status must be one of: %s" % ", ".join(HIVE_TASK_STATUSES))
     if "harness" in updates and updates["harness"] not in HIVE_HARNESSES:
         raise ValueError("harness must be one of: %s" % ", ".join(h or "(empty)" for h in HIVE_HARNESSES))
+    if "judge_harness" in updates:
+        jh = (updates["judge_harness"] or "").strip().lower()
+        if jh not in ("", "codex", "claude"):
+            raise ValueError("judge_harness must be '', 'codex', or 'claude'")
+        updates["judge_harness"] = jh
     with _ImmediateTx(conn):
         row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
         if not row:
@@ -7102,7 +7249,7 @@ def hive_report_ack(conn, report_id):
     return dict(conn.execute("SELECT * FROM hive_reports WHERE id = ?", (int(report_id),)).fetchone())
 
 
-def _drone_env(task_id, swarm_name):
+def _drone_env(task_id, swarm_name, judgement_id=None, subject_task_id=None):
     env = {k: v for k, v in os.environ.items() if k not in HIVE_STRIP_ENV}
     extra = [str(HOME / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
     cur = env.get("PATH", "")
@@ -7114,6 +7261,10 @@ def _drone_env(task_id, swarm_name):
     env["GJ_DB"] = str(_abs_db_path())
     env["GJ_TASK_ID"] = str(task_id)
     env["GJ_SWARM"] = swarm_name
+    if judgement_id is not None:
+        env["GJ_JUDGEMENT_ID"] = str(int(judgement_id))
+    if subject_task_id is not None:
+        env["GJ_SUBJECT_TASK_ID"] = str(int(subject_task_id))
     return env
 
 
@@ -7184,7 +7335,7 @@ def _git_primary_checkout(any_path):
     return os.path.realpath(top) if top else os.path.realpath(any_path)
 
 
-def verify_worktree(repo_root, worktree, expected_branch=""):
+def verify_worktree(repo_root, worktree, expected_branch="", allow_detached=False, expected_sha=""):
     """Verify `worktree` is a linked git worktree root belonging to `repo_root` (never the primary checkout)."""
     if not repo_root:
         raise ValueError("repo_root is required to verify worktree")
@@ -7211,7 +7362,73 @@ def verify_worktree(repo_root, worktree, expected_branch=""):
     if expected_branch and cur_branch != expected_branch:
         raise ValueError("worktree %s is on branch %r, expected %r"
                          % (wt_real, cur_branch or "(detached HEAD)", expected_branch))
+    if not allow_detached and not cur_branch:
+        raise ValueError("worktree %s is on detached HEAD" % wt_real)
+    if expected_sha:
+        cur_sha = run(["git", "rev-parse", "HEAD"], cwd=wt_real) or ""
+        want_sha = run(["git", "rev-parse", "--verify", expected_sha + "^{commit}"], cwd=primary) or expected_sha
+        if not cur_sha or cur_sha != want_sha:
+            raise ValueError("worktree %s is at commit %r, expected %r" % (wt_real, cur_sha or "(none)", want_sha))
     return wt_real, cur_branch
+
+
+def ensure_judge_worktree(repo_root, slug, commit_sha):
+    """Create an isolated detached git worktree pinned to `commit_sha` under `<primary>-worktrees/<slug>`."""
+    if not repo_root:
+        raise ValueError("repo_root is required to create judge worktree")
+    repo_real = os.path.realpath(repo_root)
+    if not os.path.isdir(repo_real) or run(["git", "rev-parse", "--git-dir"], cwd=repo_real) is None:
+        raise ValueError("repo_root is not a git repository: %s" % repo_root)
+    primary = _git_primary_checkout(repo_real)
+    sha_in = (commit_sha or "").strip()
+    if not sha_in:
+        raise ValueError("commit_sha is required to create judge worktree")
+    resolved = run(["git", "rev-parse", "--verify", sha_in + "^{commit}"], cwd=primary)
+    if not resolved:
+        raise ValueError("commit %r does not exist in repository %s" % (sha_in, primary))
+    clean_slug = _sanitize_slug(slug, fallback="judge-%d" % int(now()))
+    wt_root = Path(primary).parent / (Path(primary).name + "-worktrees")
+    root_real = _canonical_path(str(wt_root))
+    wt_abs = _canonical_path(str(wt_root / clean_slug))
+    if wt_abs == primary or wt_abs.startswith(primary + os.sep):
+        raise ValueError("refusing to create judge worktree inside primary checkout %s" % primary)
+    if not wt_abs.startswith(root_real + os.sep):
+        raise ValueError("judge worktree path %s escapes %s" % (wt_abs, root_real))
+    if os.path.exists(wt_abs):
+        raise ValueError("judge worktree path already exists: %s" % wt_abs)
+    wt_root.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run(
+        ["git", "worktree", "add", "--detach", wt_abs, resolved],
+        cwd=primary, capture_output=True, text=True, timeout=60,
+    )
+    if p.returncode != 0:
+        raise ValueError("git worktree add --detach failed: %s" % clip(p.stderr or p.stdout, 300))
+    wt_verified, _ = verify_worktree(primary, wt_abs, allow_detached=True, expected_sha=resolved)
+    return wt_verified, resolved
+
+
+def _cleanup_judge_worktree(repo_root, wt_path):
+    """Safely remove an ephemeral detached judge worktree belonging to `repo_root`."""
+    if not repo_root or not wt_path:
+        return False
+    try:
+        repo_real = os.path.realpath(repo_root)
+        if not os.path.isdir(repo_real) or run(["git", "rev-parse", "--git-dir"], cwd=repo_real) is None:
+            return False
+        primary = _git_primary_checkout(repo_real)
+        wt_real = os.path.realpath(wt_path)
+        if not os.path.isdir(wt_real):
+            return False
+        _, cur_branch = verify_worktree(primary, wt_real, allow_detached=True)
+        if cur_branch:
+            return False
+        p = subprocess.run(
+            ["git", "worktree", "remove", "--force", wt_real],
+            cwd=primary, capture_output=True, text=True, timeout=30,
+        )
+        return p.returncode == 0
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
 
 
 def ensure_worktree(repo_root, slug, branch="", worktree="", base_ref=""):
@@ -7254,17 +7471,35 @@ def ensure_worktree(repo_root, slug, branch="", worktree="", base_ref=""):
 
 
 def build_drone_cmd(harness, bin_path, worktree, session_id, last_msg_path, model="", resume=False,
-                    repo_git_dir=""):
+                    repo_git_dir="", role="build"):
+    if role not in HIVE_TASK_KINDS:
+        raise ValueError("role must be one of: %s" % ", ".join(HIVE_TASK_KINDS))
     if harness == "claude":
         perm_mode = os.environ.get("GJ_CLAUDE_PERMISSION_MODE", "acceptEdits")
+        if role == "judge":
+            allowed_tools = "Bash,Read,Glob,Grep,mcp__gj__*"
+            disallowed_tools = (
+                "Edit,Write,MultiEdit,NotebookEdit,"
+                "Bash(git commit*),Bash(git push*),Bash(gh pr merge*),Bash(gh pr edit*),"
+                "Bash(gj ops-verify*),Bash(gj ops-complete*),"
+                "mcp__gj__ops_gate_verify,mcp__gj__ops_gate_complete,"
+                "mcp__gj__spawn_drone,mcp__gj__resume_drone,mcp__gj__kill_drone"
+            )
+        else:
+            allowed_tools = "Bash,Edit,Write,Read,Glob,Grep,Agent,mcp__gj__*"
+            disallowed_tools = (
+                "Bash(gh pr merge*),Bash(git push --force*),Bash(git push -f*),"
+                "Bash(gj ops-verify*),Bash(gj ops-complete*),Bash(gj judge-verdict*),"
+                "mcp__gj__ops_gate_verify,mcp__gj__ops_gate_complete,mcp__gj__judge_verdict"
+            )
         cmd = [
             bin_path, "-p",
             "--output-format", "stream-json",
             "--verbose",
             "--permission-mode", perm_mode,
             "--permission-prompts", "none",
-            "--allowedTools", "Bash,Edit,Write,Read,Glob,Grep,Agent,mcp__gj__*",
-            "--disallowedTools", "Bash(gh pr merge*),Bash(git push --force*),Bash(git push -f*),Bash(gj ops-verify*),Bash(gj ops-complete*),mcp__gj__ops_gate_verify,mcp__gj__ops_gate_complete",
+            "--allowedTools", allowed_tools,
+            "--disallowedTools", disallowed_tools,
         ]
         if repo_git_dir:
             cmd += ["--add-dir", repo_git_dir]
@@ -7277,7 +7512,10 @@ def build_drone_cmd(harness, bin_path, worktree, session_id, last_msg_path, mode
         return cmd
 
     if harness == "codex":
-        sandbox = os.environ.get("GJ_CODEX_SANDBOX", "").strip()
+        sandbox = (
+            (os.environ.get("GJ_JUDGE_CODEX_SANDBOX", "").strip() if role == "judge" else "")
+            or os.environ.get("GJ_CODEX_SANDBOX", "").strip()
+        )
         cmd = [bin_path, "exec", "-C", worktree]
         if sandbox:
             cmd += ["-s", sandbox]
@@ -7335,6 +7573,64 @@ def drone_brief(swarm, task, spec, notes=()):
     )
 
 
+def judge_brief(swarm, subject_task, judge_task, judgement, notes=(), pr_urls=()):
+    """Fresh-context adversarial brief for an independent Judge. Intentionally withholds builder rationale."""
+    claude_bg = (
+        "- Headless Claude rule: NEVER pass `run_in_background: true` for verification commands — run them in the foreground.\n"
+        if judge_task.get("harness") == "claude" else ""
+    )
+    board_block = ""
+    if notes:
+        board_lines = ["Swarm Blackboard (pinned contracts & facts — re-check via `notes_list` if needed):"]
+        for n in notes:
+            board_lines.append("- [%s]: %s" % (n["key"], clip(n["body"], 500)))
+        board_block = "\n".join(board_lines) + "\n\n"
+    pr_block = ""
+    clean_prs = [u for u in (pr_urls or ()) if (u or "").strip()]
+    if clean_prs:
+        pr_block = "Linked PR(s):\n" + "\n".join("- %s" % u for u in clean_prs) + "\n\n"
+    rubric_txt = (judgement.get("rubric") or "").strip()
+    rubric_block = ("Custom Rubric:\n%s\n\n" % rubric_txt) if rubric_txt else ""
+    base_ref = (judgement.get("base_ref") or "origin/master").strip()
+    head_sha = (judgement.get("head_sha") or "").strip()
+    diff_range = "%s..%s" % (base_ref, head_sha) if head_sha else base_ref
+    return (
+        "Hive Judge Task #%d | Judgement #%d (round %d) | Subject Task #%d: %s | Swarm: %s\n"
+        "Detached Read-Only Worktree: %s\n"
+        "Exact Diff Range: %s\n\n"
+        "Protocol (independent adversarial verifier — non-negotiable):\n"
+        "- Fresh-context verification: the builder's summary and rationale are intentionally withheld. "
+        "Verify strictly from the original specification, pinned Swarm Blackboard, actual git diff (`git diff %s`), "
+        "and real read-only commands/tests.\n"
+        "- READ-ONLY: NEVER edit tracked files, commit, push, edit PRs, or merge PRs. "
+        "Do not spawn, resume, or kill Drones.\n"
+        "%s"
+        "- Run concrete read-only verification commands (unit/integration tests, diff inspection, real-API/read-only parity checks where applicable) "
+        "and capture exact commands and observed outputs for `evidence_md`.\n"
+        "- Evaluate every item of the 5-point Pre-Handoff Gate and record results in `checks`:\n"
+        "  1. `diff_seams`: Inspect every changed line on high-risk seams (cloud/prod paths, IAM/Terraform/K8s/Argo, migrations/schemas/grants, cross-service contracts, and EVERY deleted test or fallback).\n"
+        "  2. `live_verify`: Confirm concrete real-boundary / production-scale verification where applicable (reject synthetic counts alone or 'verified post-merge').\n"
+        "  3. `merge_order`: Confirm arbitrary-merge-order safety or proper native PR stacking (`gh stack link`).\n"
+        "  4. `roi`: Check diff size vs measured value (flag bloated >250-line optimizations or dead complexity).\n"
+        "  5. `human_copy`: Verify PR title/body/commits/code use plain technical English with zero Hive/Swarm/decision/task jargon.\n"
+        "- Record your final structured verdict via gj MCP `judge_verdict`:\n"
+        "  `judge_verdict(judgement_id=%d, verdict='pass'|'fail'|'inconclusive', summary='...', evidence_md='...', findings=[...], checks='{...}')`\n"
+        "  (CLI fallback: `gj judge-verdict --judgement-id %d --verdict ... --summary ... --evidence ... [--findings JSON] [--checks JSON]`).\n"
+        "- Anti-rubber-stamp rules:\n"
+        "  * `pass` REQUIRES non-empty `evidence_md` with concrete commands and observed output.\n"
+        "  * `fail` REQUIRES non-empty `evidence_md` AND a non-empty `findings` array (each item: `severity` in 'blocker'|'major'|'minor', non-empty `detail`, optional `category`, `file`, `evidence`).\n"
+        "  * Exit cleanly after calling `judge_verdict`.\n\n"
+        "%s%s%sOriginal Subject Specification (Task #%d):\n%s\n"
+    ) % (
+        judge_task["id"], judgement["id"], int(judgement.get("round") or 1),
+        subject_task["id"], subject_task.get("title") or "", swarm["name"],
+        judge_task["worktree"], diff_range, diff_range, claude_bg,
+        judgement["id"], judgement["id"],
+        pr_block, board_block, rubric_block,
+        subject_task["id"], (subject_task.get("spec") or "").strip(),
+    )
+
+
 def _launch_supervisor(task_id, launch_token, env):
     r = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "_supervise", str(task_id),
@@ -7357,11 +7653,14 @@ def _rollback_reservation(conn, tid, token, prev_row, err_msg, ops_gate_id=None)
                     "UPDATE hive_tasks SET title = ?, spec = ?, status = ?, harness = ?, model = ?, "
                     "assignee = ?, session_id = ?, pid = NULL, launch_token = '', launcher_pid = NULL, "
                     "launch_prompt = '', launch_resume = 0, kill_reason = '', repo_root = ?, log_path = ?, "
-                    "worktree = ?, branch = ?, exit_code = ?, started_at = ?, finished_at = ?, "
+                    "worktree = ?, branch = ?, judge_harness = ?, judge_model = ?, judge_rubric = ?, "
+                    "exit_code = ?, started_at = ?, finished_at = ?, "
                     "blocker = ?, blocked_by_ops_gate_id = ?, wait_seq = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
                     (prev_row["title"], prev_row["spec"], prev_row["status"], prev_row["harness"],
                      prev_row["model"], prev_row["assignee"], prev_row["session_id"],
                      prev_row["repo_root"], prev_row["log_path"], prev_row["worktree"], prev_row["branch"],
+                     prev_row.get("judge_harness") or "", prev_row.get("judge_model") or "",
+                     prev_row.get("judge_rubric") or "",
                      prev_row["exit_code"], prev_row["started_at"], prev_row["finished_at"],
                      clip(err_msg, 400) if prev_row["status"] == "blocked" else prev_row["blocker"],
                      ops_gate_id if (prev_row["status"] == "blocked" and ops_gate_id is not None) else prev_row.get("blocked_by_ops_gate_id"),
@@ -7402,10 +7701,16 @@ def _default_worktree_path(primary, swarm_name, tid, slug_base):
 
 
 def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="", branch="",
-                     worktree="", repo_root="", task_id=None, base_ref=""):
+                     worktree="", repo_root="", task_id=None, base_ref="",
+                     judge_harness="", judge_model="", judge_rubric=""):
     ensure_hive_schema(conn)
     harness = (harness or "").strip().lower()
     find_harness_bin(harness)   # rejects gemini + unknown harnesses before mutating state
+    clean_jh = (judge_harness or "").strip().lower()
+    if clean_jh not in ("", "codex", "claude"):
+        raise ValueError("judge_harness must be '', 'codex', or 'claude'")
+    clean_jm = (judge_model or "").strip()
+    clean_jr = (judge_rubric or "").strip()
     if not (spec or "").strip():
         raise ValueError("spec (drone brief) is required")
 
@@ -7446,6 +7751,8 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
                 raise ValueError("no task #%s" % task_id)
             if existing["swarm_id"] != sw["id"]:
                 raise ValueError("task #%s belongs to another swarm, not %r" % (task_id, sw["name"]))
+            if "task_kind" in existing.keys() and (existing["task_kind"] or "build") == "judge":
+                raise ValueError("cannot spawn builder on judge task #%s" % task_id)
             if existing["launch_token"]:
                 raise ValueError("task #%s already has an active or pending drone launch" % task_id)
             if existing["status"] not in HIVE_LAUNCHABLE_STATUSES:
@@ -7459,6 +7766,9 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
             eff_branch = eff_branch or existing["branch"] or ""
             eff_model = model or existing["model"] or ""
             eff_assignee = assignee or existing["assignee"] or slug_base
+            eff_jh = clean_jh or (existing["judge_harness"] if "judge_harness" in existing.keys() else "") or ""
+            eff_jm = clean_jm or (existing["judge_model"] if "judge_model" in existing.keys() else "") or ""
+            eff_jr = clean_jr or (existing["judge_rubric"] if "judge_rubric" in existing.keys() else "") or ""
             slug_base = _sanitize_slug(eff_assignee)
             if not wt_target and existing["worktree"]:
                 wt_target = _canonical_path(existing["worktree"])
@@ -7473,18 +7783,20 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
             conn.execute(
                 "UPDATE hive_tasks SET title = ?, spec = ?, status = 'in_progress', harness = ?, model = ?, "
                 "assignee = ?, session_id = ?, pid = NULL, launch_token = ?, launcher_pid = ?, "
-                "launch_resume = 0, kill_reason = '', repo_root = ?, worktree = ?, branch = ?, blocker = '', "
+                "launch_resume = 0, kill_reason = '', repo_root = ?, worktree = ?, branch = ?, "
+                "judge_harness = ?, judge_model = ?, judge_rubric = ?, blocker = '', "
                 "blocked_by_ops_gate_id = NULL, exit_code = NULL, started_at = ?, finished_at = 0, updated_at = ? WHERE id = ?",
                 (title or existing["title"], spec, harness, eff_model, eff_assignee,
-                 sid, token, my_pid, primary, wt_target, eff_branch, t, t, tid))
+                 sid, token, my_pid, primary, wt_target, eff_branch, eff_jh, eff_jm, eff_jr, t, t, tid))
         else:
             _bump_swarm_activity(conn, sw["id"])
             tid = conn.execute(
                 "INSERT INTO hive_tasks(swarm_id, title, spec, status, harness, model, assignee, session_id, "
-                "launch_token, launcher_pid, launch_resume, repo_root, worktree, branch, created_at, started_at, updated_at) "
-                "VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
+                "launch_token, launcher_pid, launch_resume, repo_root, worktree, branch, "
+                "judge_harness, judge_model, judge_rubric, created_at, started_at, updated_at) "
+                "VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (sw["id"], title or slug_base, spec, harness, model or "", assignee or slug_base,
-                 sid, token, my_pid, primary, wt_target, eff_branch, t, t, t)).lastrowid
+                 sid, token, my_pid, primary, wt_target, eff_branch, clean_jh, clean_jm, clean_jr, t, t, t)).lastrowid
             if not wt_target:
                 wt_target, wt_slug = _default_worktree_path(primary, sw["name"], tid, slug_base)
                 owner = _worktree_owner_tx(conn, wt_target, exclude_task_id=tid)
@@ -7529,6 +7841,438 @@ def hive_spawn_drone(conn, swarm_ref, title, spec, harness, assignee="", model="
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid,)).fetchone())
 
 
+def _worktree_head_sha(wt, cache=None):
+    wt_s = (wt or "").strip()
+    if not wt_s or not os.path.isdir(wt_s):
+        return ""
+    if cache is not None and wt_s in cache:
+        return cache[wt_s]
+    sha = run(["git", "rev-parse", "HEAD"], cwd=wt_s) or ""
+    if cache is not None:
+        cache[wt_s] = sha
+    return sha
+
+
+def _norm_judge_findings(findings):
+    if findings is None or findings == "":
+        return []
+    if isinstance(findings, str):
+        try:
+            parsed = json.loads(findings)
+        except ValueError as ex:
+            raise ValueError("findings must be a valid JSON array: %s" % ex)
+    elif isinstance(findings, list):
+        parsed = findings
+    else:
+        raise ValueError("findings must be a list of finding objects")
+    if not isinstance(parsed, list):
+        raise ValueError("findings must be a list of finding objects")
+    out = []
+    for i, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise ValueError("finding #%d must be an object" % (i + 1))
+        sev = str(item.get("severity") or "").strip().lower()
+        if sev not in HIVE_FINDING_SEVERITIES:
+            raise ValueError("finding #%d severity must be one of: %s" % (i + 1, ", ".join(HIVE_FINDING_SEVERITIES)))
+        detail = str(item.get("detail") or "").strip()
+        if not detail:
+            raise ValueError("finding #%d requires non-empty detail" % (i + 1))
+        out.append({
+            "severity": sev,
+            "category": str(item.get("category") or "").strip(),
+            "file": str(item.get("file") or "").strip(),
+            "detail": detail,
+            "evidence": str(item.get("evidence") or "").strip(),
+        })
+    return out
+
+
+def _norm_judge_checks(checks):
+    if checks is None or checks == "":
+        return {}
+    if isinstance(checks, str):
+        try:
+            parsed = json.loads(checks)
+        except ValueError as ex:
+            raise ValueError("checks must be a valid JSON object: %s" % ex)
+    elif isinstance(checks, dict):
+        parsed = checks
+    else:
+        raise ValueError("checks must be a JSON object")
+    if not isinstance(parsed, dict):
+        raise ValueError("checks must be a JSON object")
+    out = {}
+    for k, v in parsed.items():
+        ks = str(k or "").strip()
+        if not ks:
+            continue
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[ks] = v
+        else:
+            out[ks] = str(v)
+    return out
+
+
+def _parse_judgement_row(row, stale=False, subject_title=None, swarm_name=None):
+    d = dict(row)
+    d["findings"] = _parse_json_list(d.get("findings_json"))
+    try:
+        chk = json.loads(d.get("checks_json") or "{}")
+        d["checks"] = chk if isinstance(chk, dict) else {}
+    except (ValueError, TypeError):
+        d["checks"] = {}
+    d["stale"] = bool(stale)
+    if subject_title is not None:
+        d["subject_title"] = subject_title
+    if swarm_name is not None:
+        d["swarm_name"] = swarm_name
+    return d
+
+
+def hive_spawn_judge(conn, task_id, harness, model="", rubric="", base_ref="", head_sha="",
+                     assignee="", keep_worktree=False):
+    """Hatch an independent fresh-context Judge in an isolated detached worktree pinned to subject HEAD."""
+    ensure_hive_schema(conn)
+    if isinstance(task_id, bool):
+        raise ValueError("task_id must be a positive integer")
+    tid_subj = _require_pos_int(int(task_id), "task_id")
+    harness = (harness or "").strip().lower()
+    if not harness:
+        raise ValueError("harness is required ('codex' or 'claude')")
+    find_harness_bin(harness)   # rejects gemini + unknown harnesses explicitly
+
+    t = now()
+    token = uuid.uuid4().hex
+    sid = str(uuid.uuid4()) if harness == "claude" else ""
+    my_pid = os.getpid()
+    keep_wt_int = 1 if bool(keep_worktree) else 0
+
+    with _ImmediateTx(conn):
+        subj_row = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid_subj,)).fetchone()
+        if not subj_row:
+            raise ValueError("no task #%d" % tid_subj)
+        subj = dict(subj_row)
+        if (subj.get("task_kind") or "build") == "judge":
+            raise ValueError("cannot judge judge task #%d" % tid_subj)
+        sw = dict(conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (subj["swarm_id"],)).fetchone())
+        _reap_dead_drones_tx(conn, sw["id"])
+        pending_j = conn.execute(
+            "SELECT id FROM hive_judgements WHERE task_id = ? AND verdict = 'pending' LIMIT 1",
+            (tid_subj,),
+        ).fetchone()
+        if pending_j:
+            raise ValueError("task #%d already has pending judgement #%d" % (tid_subj, pending_j["id"]))
+        _assert_not_ops_blocked_tx(conn, sw, task_id=tid_subj)
+        cur = _active_supply_tx(conn, sw["id"])
+        if cur >= sw["max_supply"]:
+            raise ValueError("swarm %r at supply cap (%d/%d)" % (sw["name"], cur, sw["max_supply"]))
+
+        repo = (subj.get("repo_root") or sw.get("repo_root")
+                or (subj["worktree"] if subj.get("worktree") and os.path.isdir(subj["worktree"]) else ""))
+        if not repo:
+            raise ValueError("repo_root is required on task #%d or swarm %r" % (tid_subj, sw["name"]))
+        repo_real = os.path.realpath(repo)
+        if not os.path.isdir(repo_real) or run(["git", "rev-parse", "--git-dir"], cwd=repo_real) is None:
+            raise ValueError("repo_root is not a git repository: %s" % repo)
+        primary = _git_primary_checkout(repo_real)
+
+        explicit_sha = (head_sha or "").strip()
+        if explicit_sha:
+            resolved_sha = run(["git", "rev-parse", "--verify", explicit_sha + "^{commit}"], cwd=primary)
+            if not resolved_sha:
+                raise ValueError("commit %r does not exist in repository %s" % (explicit_sha, primary))
+        else:
+            subj_wt = (subj.get("worktree") or "").strip()
+            if not subj_wt or not os.path.isdir(subj_wt):
+                raise ValueError("task #%d has no worktree; pass head_sha explicitly" % tid_subj)
+            st_p = subprocess.run(
+                ["git", "status", "--porcelain"], cwd=subj_wt,
+                capture_output=True, text=True, timeout=15,
+            )
+            if st_p.returncode != 0:
+                raise ValueError("git status failed in worktree %s: %s" % (subj_wt, clip(st_p.stderr, 200)))
+            if st_p.stdout.strip():
+                raise ValueError(
+                    "subject worktree %s has uncommitted changes; commit or stash before judging (or pass head_sha explicitly)"
+                    % subj_wt
+                )
+            resolved_sha = run(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=subj_wt)
+            if not resolved_sha:
+                raise ValueError("could not resolve HEAD in worktree %s" % subj_wt)
+
+        eff_base = (base_ref or "").strip()
+        if not eff_base:
+            for cand in ("origin/master", "origin/main", "master", "main"):
+                if run(["git", "rev-parse", "--verify", cand + "^{commit}"], cwd=primary) is not None:
+                    eff_base = cand
+                    break
+        if not eff_base:
+            parent_sha = run(["git", "rev-parse", "--verify", resolved_sha + "~1^{commit}"], cwd=primary)
+            eff_base = parent_sha or resolved_sha
+
+        max_round = conn.execute(
+            "SELECT COALESCE(MAX(round), 0) FROM hive_judgements WHERE task_id = ?",
+            (tid_subj,),
+        ).fetchone()[0]
+        next_round = int(max_round) + 1
+        eff_assignee = (assignee or "").strip() or ("judge-t%d-r%d" % (tid_subj, next_round))
+        eff_rubric = (rubric or "").strip() or (subj.get("judge_rubric") or "").strip()
+        eff_model = (model or "").strip()
+        if not eff_model and harness == (subj.get("judge_harness") or "").strip().lower():
+            eff_model = (subj.get("judge_model") or "").strip()
+        judge_title = "Judge #%d r%d: %s" % (tid_subj, next_round, clip(subj["title"], 70))
+        judge_agent = "%s:%s" % (harness, eff_assignee)
+
+        _bump_swarm_activity(conn, sw["id"])
+        jtid = conn.execute(
+            "INSERT INTO hive_tasks(swarm_id, title, spec, status, harness, model, assignee, session_id, "
+            "launch_token, launcher_pid, launch_resume, repo_root, worktree, branch, "
+            "task_kind, subject_task_id, keep_worktree, created_at, started_at, updated_at) "
+            "VALUES (?, ?, '', 'in_progress', ?, ?, ?, ?, ?, ?, 0, ?, '', '', 'judge', ?, ?, ?, ?, ?)",
+            (sw["id"], judge_title, harness, eff_model, eff_assignee, sid, token, my_pid,
+             primary, tid_subj, keep_wt_int, t, t, t),
+        ).lastrowid
+        jid = conn.execute(
+            "INSERT INTO hive_judgements(swarm_id, task_id, judge_task_id, round, head_sha, base_ref, "
+            "verdict, rubric, judge_agent, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+            (sw["id"], tid_subj, jtid, next_round, resolved_sha, eff_base, eff_rubric, judge_agent, t),
+        ).lastrowid
+
+    wt = ""
+    try:
+        wt_slug = _sanitize_slug("%s-judge-t%d-r%d-%s" % (_sanitize_slug(sw["name"], "swarm"), tid_subj, next_round, token[:6]))
+        wt, verified_sha = ensure_judge_worktree(primary, wt_slug, resolved_sha)
+        log_path = str(drones_dir() / ("task-%d.jsonl" % jtid))
+        with _ImmediateTx(conn):
+            _assert_not_ops_blocked_tx(conn, sw, task_id=tid_subj)
+            owner = _worktree_owner_tx(conn, wt, exclude_task_id=jtid)
+            if owner is not None:
+                raise ValueError("worktree %s is already occupied by active task #%d" % (wt, owner))
+            sw_notes = [dict(r) for r in conn.execute(
+                "SELECT key, body, author, updated_at FROM hive_notes WHERE swarm_id = ? ORDER BY key ASC",
+                (sw["id"],),
+            )] if hive_notes_table_exists(conn) else []
+            pr_urls = []
+            if subj.get("effort_id"):
+                pr_urls = [r["url"] for r in conn.execute(
+                    "SELECT url FROM prs WHERE effort_id = ? ORDER BY number", (subj["effort_id"],)
+                )]
+            jtask_preview = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (jtid,)).fetchone())
+            jtask_preview["worktree"] = wt
+            jrow_preview = dict(conn.execute("SELECT * FROM hive_judgements WHERE id = ?", (jid,)).fetchone())
+            jrow_preview["head_sha"] = verified_sha
+            prompt_text = judge_brief(sw, subj, jtask_preview, jrow_preview, notes=sw_notes, pr_urls=pr_urls)
+            cur_u = conn.execute(
+                "UPDATE hive_tasks SET spec = ?, worktree = ?, log_path = ?, launch_prompt = ?, updated_at = ? "
+                "WHERE id = ? AND launch_token = ?",
+                (prompt_text, wt, log_path, prompt_text, now(), jtid, token),
+            )
+            if cur_u.rowcount != 1:
+                raise ValueError("judge task #%d reservation was superseded before launch" % jtid)
+        env = _drone_env(jtid, sw["name"], judgement_id=jid, subject_task_id=tid_subj)
+        pid = _launch_supervisor(jtid, token, env)
+        with _ImmediateTx(conn):
+            conn.execute(
+                "UPDATE hive_tasks SET pid = COALESCE(pid, ?), launcher_pid = NULL, updated_at = ? "
+                "WHERE id = ? AND launch_token = ?",
+                (pid, now(), jtid, token),
+            )
+    except Exception:
+        if wt:
+            _cleanup_judge_worktree(primary, wt)
+        with _ImmediateTx(conn):
+            conn.execute("DELETE FROM hive_judgements WHERE id = ? AND verdict = 'pending'", (jid,))
+            cur_del = conn.execute("DELETE FROM hive_tasks WHERE id = ? AND launch_token = ?", (jtid, token))
+            if cur_del.rowcount > 0:
+                _bump_swarm_activity(conn, sw["id"])
+        raise
+
+    jrow_out = conn.execute("SELECT * FROM hive_judgements WHERE id = ?", (jid,)).fetchone()
+    jtask_out = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (jtid,)).fetchone()
+    return {
+        "judgement": _parse_judgement_row(jrow_out, stale=False, subject_title=subj["title"], swarm_name=sw["name"]),
+        "judge_task": dict(jtask_out),
+    }
+
+
+def hive_judge_verdict(conn, verdict, summary, judgement_id=None, task_id=None,
+                       evidence_md="", findings=None, checks=None, head_sha="", judge_agent=""):
+    """Record a structured Judge verdict with hard anti-rubber-stamp and self-grading guards."""
+    ensure_hive_schema(conn)
+    clean_verdict = (verdict or "").strip().lower()
+    if clean_verdict not in HIVE_FINAL_VERDICTS:
+        raise ValueError("verdict must be one of: %s" % ", ".join(HIVE_FINAL_VERDICTS))
+    clean_summary = (summary or "").strip()
+    if not clean_summary:
+        raise ValueError("summary is required")
+    clean_evidence = (evidence_md or "").strip()
+    norm_findings = _norm_judge_findings(findings)
+    norm_checks = _norm_judge_checks(checks)
+
+    if clean_verdict == "pass" and not clean_evidence:
+        raise ValueError("verdict='pass' requires non-empty evidence_md (concrete commands and observed output)")
+    if clean_verdict == "fail":
+        if not clean_evidence:
+            raise ValueError("verdict='fail' requires non-empty evidence_md (concrete commands and observed output)")
+        if not norm_findings:
+            raise ValueError("verdict='fail' requires a non-empty structured findings list")
+
+    jid = None
+    if judgement_id is not None:
+        if isinstance(judgement_id, bool):
+            raise ValueError("judgement_id must be a positive integer")
+        jid = _require_pos_int(int(judgement_id), "judgement_id")
+    else:
+        env_jid = os.environ.get("GJ_JUDGEMENT_ID", "").strip()
+        env_subj = os.environ.get("GJ_SUBJECT_TASK_ID", "").strip()
+        if env_jid.isdigit() and (
+            task_id is None
+            or (not isinstance(task_id, bool) and env_subj.isdigit() and int(env_subj) == int(task_id))
+        ):
+            jid = int(env_jid)
+    if task_id is not None and isinstance(task_id, bool):
+        raise ValueError("task_id must be a positive integer")
+
+    env_tid = os.environ.get("GJ_TASK_ID", "").strip()
+    caller_sid = _trusted_caller_session()
+
+    with _ImmediateTx(conn):
+        if jid is not None:
+            jrow = conn.execute("SELECT * FROM hive_judgements WHERE id = ?", (jid,)).fetchone()
+            if not jrow:
+                raise ValueError("no judgement #%d" % jid)
+            if jrow["verdict"] != "pending":
+                raise ValueError("judgement #%d is already finalized (%s); cannot overwrite" % (jid, jrow["verdict"]))
+            if task_id is not None and int(task_id) != int(jrow["task_id"]):
+                raise ValueError("judgement #%d belongs to task #%d, not #%s" % (jid, jrow["task_id"], task_id))
+            subj = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (jrow["task_id"],)).fetchone()
+            if not subj:
+                raise ValueError("subject task #%d no longer exists" % jrow["task_id"])
+            if env_tid.isdigit() and int(env_tid) == int(subj["id"]):
+                raise ValueError("self-grading forbidden: builder task #%d cannot grade its own work" % subj["id"])
+            if jrow["judge_task_id"] is not None and env_tid.isdigit() and int(env_tid) != int(jrow["judge_task_id"]):
+                raise ValueError(
+                    "task #%s cannot record verdict for judgement #%d owned by judge task #%d"
+                    % (env_tid, jid, jrow["judge_task_id"])
+                )
+            subj_sid = (subj["session_id"] or "").strip()
+            if caller_sid and subj_sid and caller_sid == subj_sid:
+                raise ValueError("self-grading forbidden: caller session matches builder task #%d session" % subj["id"])
+
+            t = now()
+            rev = _bump_swarm_activity(conn, subj["swarm_id"])
+            eff_sha = (head_sha or "").strip() or (jrow["head_sha"] or "")
+            eff_agent = (judge_agent or "").strip() or (jrow["judge_agent"] or "")
+            cur = conn.execute(
+                "UPDATE hive_judgements SET verdict = ?, summary = ?, findings_json = ?, evidence_md = ?, "
+                "checks_json = ?, head_sha = ?, judge_agent = ?, completed_at = ?, wait_seq = ? "
+                "WHERE id = ? AND verdict = 'pending'",
+                (clean_verdict, clean_summary, json.dumps(norm_findings, ensure_ascii=False), clean_evidence,
+                 json.dumps(norm_checks, ensure_ascii=False), eff_sha, eff_agent, t, rev, jid),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("judgement #%d was already finalized concurrently" % jid)
+            if jrow["judge_task_id"] is not None:
+                res_txt = "[%s] %s" % (clean_verdict.upper(), clip(clean_summary, 1000))
+                conn.execute(
+                    "UPDATE hive_tasks SET result_summary = ?, updated_at = ? WHERE id = ?",
+                    (res_txt, t, jrow["judge_task_id"]),
+                )
+            final_jid = jid
+        else:
+            if task_id is None:
+                raise ValueError("judgement_id or task_id is required")
+            tid = _require_pos_int(int(task_id), "task_id")
+            subj = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid,)).fetchone()
+            if not subj:
+                raise ValueError("no task #%d" % tid)
+            if (subj["task_kind"] if "task_kind" in subj.keys() else "build") == "judge":
+                raise ValueError("cannot record judgement on judge task #%d" % tid)
+            if env_tid.isdigit() and int(env_tid) == int(subj["id"]):
+                raise ValueError("self-grading forbidden: builder task #%d cannot grade its own work" % subj["id"])
+            subj_sid = (subj["session_id"] or "").strip()
+            if caller_sid and subj_sid and caller_sid == subj_sid:
+                raise ValueError("self-grading forbidden: caller session matches builder task #%d session" % subj["id"])
+
+            t = now()
+            rev = _bump_swarm_activity(conn, subj["swarm_id"])
+            eff_sha = (head_sha or "").strip()
+            if not eff_sha and subj["worktree"] and os.path.isdir(subj["worktree"]):
+                eff_sha = run(["git", "rev-parse", "HEAD"], cwd=subj["worktree"]) or ""
+            max_round = conn.execute(
+                "SELECT COALESCE(MAX(round), 0) FROM hive_judgements WHERE task_id = ?", (tid,)
+            ).fetchone()[0]
+            next_round = int(max_round) + 1
+            eff_agent = (judge_agent or "").strip()
+            if not eff_agent:
+                ag, _ = detect_agent()
+                eff_agent = ag or "judge"
+            final_jid = conn.execute(
+                "INSERT INTO hive_judgements(swarm_id, task_id, judge_task_id, round, head_sha, base_ref, "
+                "verdict, summary, findings_json, evidence_md, checks_json, rubric, judge_agent, "
+                "created_at, completed_at, wait_seq) "
+                "VALUES (?, ?, NULL, ?, ?, '', ?, ?, ?, ?, ?, '', ?, ?, ?, ?)",
+                (subj["swarm_id"], tid, next_round, eff_sha, clean_verdict, clean_summary,
+                 json.dumps(norm_findings, ensure_ascii=False), clean_evidence,
+                 json.dumps(norm_checks, ensure_ascii=False), eff_agent, t, t, rev),
+            ).lastrowid
+
+        row_out = conn.execute(
+            "SELECT j.*, t.title AS subject_title, t.worktree AS subject_worktree, w.name AS swarm_name "
+            "FROM hive_judgements j JOIN hive_tasks t ON t.id = j.task_id JOIN hive_swarms w ON w.id = j.swarm_id "
+            "WHERE j.id = ?",
+            (final_jid,),
+        ).fetchone()
+    cur_head = _worktree_head_sha(row_out["subject_worktree"])
+    stale = bool(cur_head and row_out["head_sha"] and cur_head != row_out["head_sha"])
+    out = _parse_judgement_row(row_out, stale=stale, subject_title=row_out["subject_title"], swarm_name=row_out["swarm_name"])
+    out.pop("subject_worktree", None)
+    return out
+
+
+def hive_judgements_list(conn, swarm_ref=None, task_id=None, limit=50):
+    """List judgements (newest-first) enriched with subject_title, swarm_name, parsed findings/checks, and stale flag."""
+    if isinstance(limit, bool):
+        raise ValueError("limit must be a positive integer")
+    if task_id is not None and isinstance(task_id, bool):
+        raise ValueError("task_id must be a positive integer")
+    lim = _require_pos_int(int(limit), "limit") if limit is not None else 50
+    lim = min(lim, 500)
+    with _ReadTx(conn):
+        if not hive_tables_exist(conn):
+            if swarm_ref is not None and str(swarm_ref).strip():
+                raise ValueError("no swarm named %r" % swarm_ref)
+            return []
+        sw = hive_get_swarm(conn, swarm_ref) if (swarm_ref is not None and str(swarm_ref).strip()) else None
+        if not hive_judgements_table_exists(conn):
+            return []
+        where, params = [], []
+        if sw is not None:
+            where.append("j.swarm_id = ?")
+            params.append(sw["id"])
+        if task_id is not None:
+            where.append("j.task_id = ?")
+            params.append(_require_pos_int(int(task_id), "task_id"))
+        sql = (
+            "SELECT j.*, t.title AS subject_title, t.worktree AS subject_worktree, w.name AS swarm_name "
+            "FROM hive_judgements j JOIN hive_tasks t ON t.id = j.task_id JOIN hive_swarms w ON w.id = j.swarm_id "
+            + ("WHERE " + " AND ".join(where) + " " if where else "")
+            + "ORDER BY j.id DESC LIMIT ?"
+        )
+        params.append(lim)
+        rows = conn.execute(sql, params).fetchall()
+    head_cache = {}
+    out = []
+    for r in rows:
+        cur_head = _worktree_head_sha(r["subject_worktree"], head_cache)
+        stale = bool(cur_head and r["head_sha"] and cur_head != r["head_sha"])
+        item = _parse_judgement_row(r, stale=stale, subject_title=r["subject_title"], swarm_name=r["swarm_name"])
+        item.pop("subject_worktree", None)
+        out.append(item)
+    return out
+
+
 def hive_resume_drone(conn, task_id, prompt, model=""):
     ensure_hive_schema(conn)
     if not (prompt or "").strip():
@@ -7546,6 +8290,8 @@ def hive_resume_drone(conn, task_id, prompt, model=""):
         if not row:
             raise ValueError("no task #%s" % task_id)
         task = dict(row)
+        if (task.get("task_kind") or "build") == "judge":
+            raise ValueError("cannot resume judge task #%s; run spawn_judge for a fresh round instead" % task_id)
         harness = task["harness"]
         find_harness_bin(harness)
         if not task["session_id"]:
@@ -7643,6 +8389,7 @@ def hive_kill_drone(conn, task_id, reason="killed by overlord"):
     if supervisor_pid_state(pid, int(task_id), token) in ("owned", "orphaned_pg"):
         raise ValueError("task #%s drone process group %s did not exit after SIGKILL" % (task_id, pid))
     t = now()
+    cleanup_judge_wt = None
     with _ImmediateTx(conn):
         if conn.execute("SELECT 1 FROM hive_tasks WHERE id = ? AND launch_token = ?", (int(task_id), token)).fetchone():
             rev = _bump_swarm_activity(conn, row["swarm_id"])
@@ -7651,11 +8398,24 @@ def hive_kill_drone(conn, task_id, reason="killed by overlord"):
                 "kill_reason = '', status = 'dropped', blocker = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
                 "WHERE id = ? AND launch_token = ?",
                 (clean_reason, t, rev, t, int(task_id), token))
+            if "task_kind" in row.keys() and (row["task_kind"] or "build") == "judge":
+                _finalize_pending_judgement_tx(
+                    conn, int(task_id), "judge killed before recording verdict: %s" % clean_reason, rev=rev, ts=t
+                )
+                if not int(row["keep_worktree"] or 0) and (row["worktree"] or "").strip():
+                    rr = (row["repo_root"] or "").strip()
+                    if not rr:
+                        swr = conn.execute("SELECT repo_root FROM hive_swarms WHERE id = ?", (row["swarm_id"],)).fetchone()
+                        rr = (swr["repo_root"] or "").strip() if swr else ""
+                    if rr:
+                        cleanup_judge_wt = (rr, row["worktree"])
         else:
             latest = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone()
             if latest and latest["status"] not in ("dropped",):
                 raise ValueError("task #%s finished with status %r before kill took effect"
                                  % (task_id, latest["status"]))
+    if cleanup_judge_wt and os.environ.get("GJ_KEEP_JUDGE_WORKTREE", "").strip().lower() not in ("1", "true", "yes"):
+        _cleanup_judge_worktree(cleanup_judge_wt[0], cleanup_judge_wt[1])
     return dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (int(task_id),)).fetchone())
 
 
@@ -7679,10 +8439,48 @@ def _terminate_child(child):
             pass
 
 
+def _maybe_auto_judge(info, log_path):
+    """Best-effort opt-in auto-judge when a builder task finishes cleanly with judge_harness set."""
+    conn_j = None
+    try:
+        conn_j = db()
+        wt = (info.get("worktree") or "").strip()
+        cur_sha = _worktree_head_sha(wt)
+        if hive_judgements_table_exists(conn_j):
+            existing = conn_j.execute(
+                "SELECT id, verdict, head_sha FROM hive_judgements "
+                "WHERE task_id = ? AND (verdict = 'pending' OR (? != '' AND head_sha = ?)) LIMIT 1",
+                (info["task_id"], cur_sha, cur_sha),
+            ).fetchone()
+            if existing:
+                with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                    lf.write("\n--- auto-judge skipped: judgement #%d (%s) already covers current HEAD ---\n"
+                             % (existing["id"], existing["verdict"]))
+                return
+        res = hive_spawn_judge(
+            conn_j, info["task_id"], info["harness"],
+            model=info.get("model") or "", rubric=info.get("rubric") or "",
+        )
+        with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+            lf.write("\n--- auto-judge spawned: judgement #%d (judge task #%d, harness=%s) ---\n"
+                     % (res["judgement"]["id"], res["judge_task"]["id"], info["harness"]))
+    except Exception as ex:
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                lf.write("\n--- auto-judge skipped: %s ---\n" % clip(str(ex), 400))
+        except OSError:
+            pass
+    finally:
+        if conn_j is not None:
+            conn_j.close()
+
+
 def supervise_drone(task_id, token=""):
     if not token:
         return
     conn = db()
+    judge_head_sha = ""
+    early_cleanup = None
     try:
         pre = conn.execute(
             "SELECT swarm_id, launch_resume FROM hive_tasks WHERE id = ? AND launch_token = ?",
@@ -7700,8 +8498,17 @@ def supervise_drone(task_id, token=""):
                 return
             task = dict(row)
             sw = dict(conn.execute("SELECT * FROM hive_swarms WHERE id = ?", (task["swarm_id"],)).fetchone())
+            is_judge = (task.get("task_kind") or "build") == "judge"
+            if is_judge and hive_judgements_table_exists(conn):
+                jinfo = conn.execute(
+                    "SELECT head_sha FROM hive_judgements WHERE judge_task_id = ? ORDER BY id DESC LIMIT 1",
+                    (int(task_id),),
+                ).fetchone()
+                if jinfo:
+                    judge_head_sha = jinfo["head_sha"] or ""
+            gate_tid = task.get("subject_task_id") if (is_judge and task.get("subject_task_id")) else task["id"]
             blockers = _blocking_ops_gates_tx(
-                conn, sw["id"], task_id=task["id"], is_resume=bool(task["launch_resume"]),
+                conn, sw["id"], task_id=gate_tid, is_resume=bool(task["launch_resume"]),
                 fresh_open_urls=fresh_open_1,
             )
             if blockers:
@@ -7718,6 +8525,10 @@ def supervise_drone(task_id, token=""):
                     "blocker = ?, blocked_by_ops_gate_id = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
                     "WHERE id = ? AND launch_token = ?",
                     (msg, g["id"], t, rev, t, int(task_id), token))
+                if is_judge:
+                    _finalize_pending_judgement_tx(conn, int(task_id), "judge launch aborted: " + msg, rev=rev, ts=t)
+                    if not int(task.get("keep_worktree") or 0):
+                        early_cleanup = (task.get("repo_root") or sw["repo_root"], task.get("worktree") or "")
                 lp = Path(task["log_path"] or str(drones_dir() / ("task-%d.jsonl" % int(task_id))))
                 try:
                     lp.parent.mkdir(parents=True, exist_ok=True)
@@ -7732,8 +8543,12 @@ def supervise_drone(task_id, token=""):
                 (os.getpid(), now(), int(task_id), token))
     finally:
         conn.close()
+        if early_cleanup and os.environ.get("GJ_KEEP_JUDGE_WORKTREE", "").strip().lower() not in ("1", "true", "yes"):
+            _cleanup_judge_worktree(early_cleanup[0], early_cleanup[1])
 
     harness = task["harness"]
+    is_judge = (task.get("task_kind") or "build") == "judge"
+    eff_repo = task["repo_root"] or sw["repo_root"]
     log_path = Path(task["log_path"] or str(drones_dir() / ("task-%d.jsonl" % int(task_id))))
     last_msg_path = drones_dir() / ("task-%d-%s.last.txt" % (int(task_id), token[:12]))
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7763,25 +8578,33 @@ def supervise_drone(task_id, token=""):
     final_text = ""
     initial_summary = task["result_summary"]
     is_resume = bool(task["launch_resume"])
+    aborted_for_blocker = False
     try:
         bin_path = find_harness_bin(harness)
-        eff_repo = task["repo_root"] or sw["repo_root"]
-        wt, _ = verify_worktree(eff_repo, task["worktree"], expected_branch=task["branch"])
+        if is_judge:
+            wt, _ = verify_worktree(eff_repo, task["worktree"], allow_detached=True, expected_sha=judge_head_sha)
+        else:
+            wt, _ = verify_worktree(eff_repo, task["worktree"], expected_branch=task["branch"])
         repo_git_dir = _repo_git_dir(eff_repo, wt)
-        cmd = build_drone_cmd(harness, bin_path, wt, task["session_id"], last_msg_path,
-                              model=task["model"] or "", resume=is_resume, repo_git_dir=repo_git_dir)
+        if is_judge:
+            cmd = build_drone_cmd(harness, bin_path, wt, task["session_id"], last_msg_path,
+                                  model=task["model"] or "", resume=is_resume, repo_git_dir=repo_git_dir,
+                                  role="judge")
+        else:
+            cmd = build_drone_cmd(harness, bin_path, wt, task["session_id"], last_msg_path,
+                                  model=task["model"] or "", resume=is_resume, repo_git_dir=repo_git_dir)
         with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
             lf.write("\n--- %s %s (pid %d) ---\n" % (
-                "resume" if is_resume else "spawn",
+                "resume" if is_resume else ("judge" if is_judge else "spawn"),
                 datetime.now().isoformat(timespec="seconds"), os.getpid()))
             lf.flush()
             # Hold BEGIN IMMEDIATE across the final blocker re-check and Popen so no concurrent
             # ops_gate_open can commit between checking gates and spawning the child process.
             conn_go = db()
-            aborted_for_blocker = False
             aborted_for_term = False
             try:
                 fresh_open_2 = _refresh_post_merge_gate_prs(conn_go, sw["id"], task["id"]) if is_resume else None
+                gate_tid = task.get("subject_task_id") if (is_judge and task.get("subject_task_id")) else task["id"]
                 with _ImmediateTx(conn_go):
                     cur_row = conn_go.execute(
                         "SELECT * FROM hive_tasks WHERE id = ? AND launch_token = ?",
@@ -7790,7 +8613,7 @@ def supervise_drone(task_id, token=""):
                         aborted_for_term = True
                     else:
                         blockers = _blocking_ops_gates_tx(
-                            conn_go, sw["id"], task_id=task["id"], is_resume=is_resume,
+                            conn_go, sw["id"], task_id=gate_tid, is_resume=is_resume,
                             fresh_open_urls=fresh_open_2,
                         )
                         if blockers:
@@ -7807,6 +8630,10 @@ def supervise_drone(task_id, token=""):
                                 "blocker = ?, blocked_by_ops_gate_id = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
                                 "WHERE id = ? AND launch_token = ?",
                                 (msg, g["id"], t_ab, rev_ab, t_ab, int(task_id), token))
+                            if is_judge:
+                                _finalize_pending_judgement_tx(
+                                    conn_go, int(task_id), "judge launch aborted: " + msg, rev=rev_ab, ts=t_ab
+                                )
                             lf.write("\n--- launch aborted: %s ---\n" % msg)
                             lf.flush()
                             aborted_for_blocker = True
@@ -7863,6 +8690,12 @@ def supervise_drone(task_id, token=""):
                         pass
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
+        if aborted_for_blocker and is_judge:
+            keep_wt_ab = bool(int(task.get("keep_worktree") or 0)) or (
+                os.environ.get("GJ_KEEP_JUDGE_WORKTREE", "").strip().lower() in ("1", "true", "yes")
+            )
+            if not keep_wt_ab:
+                _cleanup_judge_worktree(eff_repo, task.get("worktree") or "")
 
     if not final_text and last_msg_path.exists():
         try:
@@ -7875,6 +8708,12 @@ def supervise_drone(task_id, token=""):
         except OSError:
             pass
 
+    auto_judge_info = None
+    keep_wt_env = os.environ.get("GJ_KEEP_JUDGE_WORKTREE", "").strip().lower() in ("1", "true", "yes")
+    keep_wt_final = bool(int(task.get("keep_worktree") or 0))
+    wt_for_cleanup = task.get("worktree") or ""
+    if is_judge and not keep_wt_final and not keep_wt_env and wt_for_cleanup:
+        _cleanup_judge_worktree(eff_repo, wt_for_cleanup)
     conn = db()
     try:
         with _ImmediateTx(conn):
@@ -7887,6 +8726,10 @@ def supervise_drone(task_id, token=""):
             summary = row["result_summary"]
             blocker = row["blocker"]
             new_status = cur_status
+            if "keep_worktree" in row.keys():
+                keep_wt_final = bool(int(row["keep_worktree"] or 0))
+            if row["worktree"]:
+                wt_for_cleanup = row["worktree"]
             if terminated or row["kill_reason"]:
                 new_status = "dropped"
                 blocker = row["kill_reason"] or blocker or "terminated by signal"
@@ -7897,6 +8740,13 @@ def supervise_drone(task_id, token=""):
                     "status = ?, blocker = ?, finished_at = CASE WHEN finished_at = 0 THEN ? ELSE finished_at END, "
                     "wait_seq = ?, updated_at = ? WHERE id = ? AND launch_token = ?",
                     (rc, new_status, blocker, t, rev, t, int(task_id), token))
+                if is_judge:
+                    _finalize_pending_judgement_tx(
+                        conn, int(task_id),
+                        "judge terminated before recording verdict: %s" % blocker,
+                        evidence_md=tail_drone_log(str(log_path), 4096),
+                        rev=rev, ts=t,
+                    )
                 return
             rev = _bump_swarm_activity(conn, row["swarm_id"])
             if cur_status in ("claimed", "in_progress", "pr_open"):
@@ -7932,14 +8782,38 @@ def supervise_drone(task_id, token=""):
                         "INSERT INTO hive_signals(swarm_id, task_id, from_agent, to_agent, kind, body, event_seq, created_at) "
                         "VALUES (?, ?, ?, 'overlord', 'BLOCKED', ?, ?, ?)",
                         (row["swarm_id"], row["id"], row["assignee"] or row["harness"], blocker, rev, t))
+            if is_judge:
+                tail_ev = tail_drone_log(str(log_path), 4096)
+                fallback_sum = (
+                    "judge exited %d without recording verdict: %s"
+                    % (rc, clip(final_text or tail_ev or "see log", 400))
+                )
+                _finalize_pending_judgement_tx(
+                    conn, int(task_id), fallback_sum, evidence_md=tail_ev, rev=rev, ts=t
+                )
             conn.execute(
                 "UPDATE hive_tasks SET pid = NULL, launch_token = '', launcher_pid = NULL, "
                 "launch_prompt = '', kill_reason = '', exit_code = ?, status = ?, "
                 "result_summary = ?, blocker = ?, finished_at = ?, wait_seq = ?, updated_at = ? "
                 "WHERE id = ? AND launch_token = ?",
                 (rc, new_status, summary, blocker, t, rev, t, int(task_id), token))
+            if not is_judge and rc == 0 and new_status in ("pr_open", "done"):
+                jh = (row["judge_harness"] if "judge_harness" in row.keys() else "") or ""
+                if jh.strip() in HIVE_SPAWN_HARNESSES:
+                    auto_judge_info = {
+                        "task_id": row["id"],
+                        "harness": jh.strip(),
+                        "model": (row["judge_model"] if "judge_model" in row.keys() else "") or "",
+                        "rubric": (row["judge_rubric"] if "judge_rubric" in row.keys() else "") or "",
+                        "worktree": row["worktree"] or "",
+                    }
     finally:
         conn.close()
+        if is_judge and not keep_wt_final and not keep_wt_env:
+            _cleanup_judge_worktree(eff_repo, wt_for_cleanup)
+
+    if auto_judge_info is not None:
+        _maybe_auto_judge(auto_judge_info, log_path)
 
 
 def task_liveness(task):
@@ -8218,7 +9092,8 @@ def _hive_status_data_tx(conn, swarm_ref=None):
         return {
             "now": wait_watermark, "initialized": False,
             "summary": {"total_supply": 0, "max_supply": 0, "open_ops_gates": 0, "open_decisions": 0,
-                        "open_signals": 0, "unread_reports": 0, "merge_gate_prs": 0},
+                        "open_signals": 0, "unread_reports": 0, "merge_gate_prs": 0,
+                        "pending_judgements": 0, "failed_judgements": 0},
             "swarms": [], "open_ops_gates": [], "recent_ops_gates": [],
             "open_decisions": [], "recent_decisions": [],
             "open_signals": [], "reports": [], "ci_failures": [],
@@ -8267,6 +9142,33 @@ def _hive_status_data_tx(conn, swarm_ref=None):
             eid = evr["effort_id"]
             effort_activity_by_id[eid] = max(effort_activity_by_id.get(eid, 0.0), float(evr["max_at"] or 0))
 
+    judgements_by_task = {}
+    judgement_activity_by_swarm = {}
+    pending_judgements = 0
+    if swarm_ids and hive_judgements_table_exists(conn):
+        ph = ",".join("?" * len(swarm_ids))
+        head_cache = {}
+        wt_by_task = {t["id"]: (t.get("worktree") or "") for t in raw_tasks}
+        title_by_task = {t["id"]: (t.get("title") or "") for t in raw_tasks}
+        for jr in conn.execute(
+            "SELECT * FROM hive_judgements WHERE swarm_id IN (%s) ORDER BY id DESC" % ph,
+            swarm_ids,
+        ):
+            jtid = jr["task_id"]
+            sw_name = (swarms_by_id.get(jr["swarm_id"]) or {}).get("name") or ""
+            cur_head = _worktree_head_sha(wt_by_task.get(jtid, ""), head_cache)
+            stale = bool(cur_head and jr["head_sha"] and cur_head != jr["head_sha"])
+            jd = _parse_judgement_row(
+                jr, stale=stale, subject_title=title_by_task.get(jtid, ""), swarm_name=sw_name,
+            )
+            judgements_by_task.setdefault(jtid, []).append(jd)
+            if jd["verdict"] == "pending":
+                pending_judgements += 1
+            j_ts = max(float(jd.get("created_at") or 0), float(jd.get("completed_at") or 0))
+            judgement_activity_by_swarm[jr["swarm_id"]] = max(
+                judgement_activity_by_swarm.get(jr["swarm_id"], 0.0), j_ts
+            )
+
     for t in raw_tasks:
         _reconcile_task_status(t, effort_status_by_id.get(t.get("effort_id")))
         need_live = (
@@ -8282,7 +9184,16 @@ def _hive_status_data_tx(conn, swarm_ref=None):
         t["prs"] = prs_by_effort.get(t["effort_id"], []) if t.get("effort_id") else []
         t["resume"] = resume_cmd({"agent": t["harness"], "session_id": t["session_id"],
                                   "cwd": t["worktree"]}) if t["harness"] and t["session_id"] else ""
+        t_judgements = judgements_by_task.get(t["id"], [])
+        t["judgements"] = t_judgements
+        t["latest_judgement"] = t_judgements[0] if t_judgements else None
         tasks_by_swarm.setdefault(t["swarm_id"], []).append(t)
+
+    failed_judgements = sum(
+        1 for t in raw_tasks
+        if t["status"] != "dropped"
+        and (t.get("latest_judgement") or {}).get("verdict") == "fail"
+    )
 
     sigs_by_swarm, all_open_sigs = {}, []
     sig_activity_by_swarm = {}
@@ -8476,6 +9387,7 @@ def _hive_status_data_tx(conn, swarm_ref=None):
             float(s.get("updated_at") or 0),
             sig_activity_by_swarm.get(s["id"], 0.0),
             dec_activity_by_swarm.get(s["id"], 0.0),
+            judgement_activity_by_swarm.get(s["id"], 0.0),
         )
         for task in stasks:
             last_activity = max(
@@ -8554,6 +9466,16 @@ def _hive_status_data_tx(conn, swarm_ref=None):
                 any_pr_needs_agent = True
             for p in gate_prs:
                 human_gate_pr_urls.add(p.get("url") or (p.get("repo"), p.get("number")))
+        any_pending_judgement = any(
+            j.get("verdict") == "pending"
+            for t in stasks
+            for j in (t.get("judgements") or ())
+        )
+        unhandled_fail_judgements = [
+            t for t in stasks
+            if t["status"] not in ("done", "dropped")
+            and (t.get("latest_judgement") or {}).get("verdict") == "fail"
+        ]
         overlord_has_work = bool(
             active > 0
             or overlord_blocked_tasks
@@ -8562,6 +9484,8 @@ def _hive_status_data_tx(conn, swarm_ref=None):
             or decs_need_ol
             or ops_need_ol
             or any_pr_needs_agent
+            or any_pending_judgement
+            or unhandled_fail_judgements
         )
         overmind_blocker = bool(
             decs_awaiting_om
@@ -8685,6 +9609,8 @@ def _hive_status_data_tx(conn, swarm_ref=None):
             "open_signals": len(all_open_sigs),
             "unread_reports": int(unread_reports),
             "merge_gate_prs": int(merge_gate),
+            "pending_judgements": int(pending_judgements),
+            "failed_judgements": int(failed_judgements),
         },
         "swarms": swarms,
         "open_ops_gates": all_open_ops,
@@ -8858,6 +9784,8 @@ def cmd_swarm_wait(args):
             last_pr_sync = now()
         with _ReadTx(conn):
             pr_events = []
+            judgements = []
+            has_judgements = hive_judgements_table_exists(conn)
             if since_rev is not None:
                 tasks = [dict(r) for r in conn.execute(
                     "SELECT * FROM hive_tasks WHERE swarm_id = ? AND wait_seq > ? "
@@ -8884,6 +9812,14 @@ def cmd_swarm_wait(args):
                         "FROM prs p JOIN hive_tasks t ON t.effort_id = p.effort_id "
                         "WHERE t.swarm_id = ? AND COALESCE(p.wait_seq, 0) > ? "
                         "ORDER BY p.wait_seq ASC, p.number ASC",
+                        (sw["id"], since_rev))]
+                if has_judgements:
+                    judgements = [dict(r) for r in conn.execute(
+                        "SELECT j.*, t.title AS subject_title FROM hive_judgements j "
+                        "JOIN hive_tasks t ON t.id = j.task_id "
+                        "WHERE j.swarm_id = ? AND j.verdict IN ('pass', 'fail', 'inconclusive') "
+                        "AND COALESCE(j.wait_seq, 0) > ? "
+                        "ORDER BY j.wait_seq ASC, j.id ASC",
                         (sw["id"], since_rev))]
             else:
                 tasks = [dict(r) for r in conn.execute(
@@ -8921,7 +9857,15 @@ def cmd_swarm_wait(args):
                         "WHERE t.swarm_id = ? AND COALESCE(p.wait_at, 0) > ? "
                         "ORDER BY p.wait_at ASC, p.number ASC",
                         (sw["id"], since))]
-        if tasks or sigs or decs or pr_events:
+                if has_judgements:
+                    judgements = [dict(r) for r in conn.execute(
+                        "SELECT j.*, t.title AS subject_title FROM hive_judgements j "
+                        "JOIN hive_tasks t ON t.id = j.task_id "
+                        "WHERE j.swarm_id = ? AND j.verdict IN ('pass', 'fail', 'inconclusive') "
+                        "AND j.completed_at IS NOT NULL AND j.completed_at > ? "
+                        "ORDER BY j.completed_at ASC, j.id ASC",
+                        (sw["id"], since))]
+        if tasks or sigs or decs or pr_events or judgements:
             cur = active_supply(conn, sw["id"])
             print("Swarm %s (%d/%d supply) — events since %s:" % (sw["name"], cur, sw["max_supply"], cursor_desc))
             for t in tasks:
@@ -8929,6 +9873,26 @@ def cmd_swarm_wait(args):
                 print("- task #%d [%s] %s (%s/%s)%s" % (
                     t["id"], t["status"], t["title"], t["harness"] or "-", t["assignee"] or "-",
                     (": " + clip(detail, 240)) if detail else ""))
+            for j in judgements:
+                v_up = (j.get("verdict") or "").upper()
+                sha7 = (j.get("head_sha") or "")[:7]
+                jbits = [v_up, "r%d" % int(j.get("round") or 1)]
+                if sha7:
+                    jbits.append(sha7)
+                if j.get("verdict") == "fail":
+                    flist = _parse_json_list(j.get("findings_json"))
+                    n_blk = sum(1 for f in flist if isinstance(f, dict) and f.get("severity") == "blocker")
+                    n_maj = sum(1 for f in flist if isinstance(f, dict) and f.get("severity") == "major")
+                    cnts = []
+                    if n_blk:
+                        cnts.append("%d blocker%s" % (n_blk, "" if n_blk == 1 else "s"))
+                    if n_maj:
+                        cnts.append("%d major" % n_maj)
+                    if cnts:
+                        jbits.append(", ".join(cnts))
+                print("- judge #%d [%s] task #%d (%s): %s" % (
+                    j["id"], " · ".join(jbits), j["task_id"], clip(j.get("subject_title") or "", 60),
+                    clip(j.get("summary") or "", 240)))
             for pe in pr_events:
                 tags = [pe["state"] or "?"]
                 if pe.get("review") == "CHANGES_REQUESTED":
@@ -9025,9 +9989,15 @@ def cmd_hive(args):
                 g.get("gate_scope") or "none", g["title"]))
         for t in s["tasks"]:
             live = t["live"]
-            print("  #%-4d %-11s %-6s %-14s %s%s" % (
+            lj = t.get("latest_judgement")
+            jtag = ""
+            if lj:
+                jstate = "stale" if (lj.get("stale") and lj.get("verdict") != "pending") else (lj.get("verdict") or "")
+                if jstate:
+                    jtag = "  [judge:%s]" % jstate
+            print("  #%-4d %-11s %-6s %-14s %s%s%s" % (
                 t["id"], t["status"], t["harness"] or "-", clip(t["assignee"] or "-", 14),
-                clip(t["title"], 60),
+                clip(t["title"], 60), jtag,
                 ("  · " + clip(live["doing"], 60)) if live.get("state") == "working" and live.get("doing") else ""))
         for sig in s["open_signals"]:
             print("  ! signal #%d [%s] %s->%s: %s" % (
@@ -9099,10 +10069,65 @@ def cmd_spawn(args):
             assignee=args.assignee or "", model=args.model or "",
             branch=args.branch or "", worktree=args.worktree or "",
             repo_root=args.repo_root or "", task_id=args.task_id, base_ref=args.base_ref or "",
+            judge_harness=getattr(args, "judge_harness", "") or "",
+            judge_model=getattr(args, "judge_model", "") or "",
+            judge_rubric=getattr(args, "judge_rubric", "") or "",
         )
     except ValueError as ex:
         sys.exit("gj: %s" % ex)
     print(json.dumps(task, indent=2, default=str))
+
+
+def cmd_spawn_judge(args):
+    conn = db()
+    rubric = sys.stdin.read() if args.rubric == "-" else (args.rubric or "")
+    try:
+        res = hive_spawn_judge(
+            conn, args.task_id, args.harness,
+            model=args.model or "", rubric=rubric,
+            base_ref=args.base_ref or "", head_sha=args.head_sha or "",
+            assignee=args.assignee or "", keep_worktree=bool(args.keep_worktree),
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    print(json.dumps(res, indent=2, default=str))
+
+
+def cmd_judge_verdict(args):
+    conn = db()
+    evidence = sys.stdin.read() if args.evidence == "-" else (args.evidence or "")
+    try:
+        res = hive_judge_verdict(
+            conn, args.verdict, args.summary,
+            judgement_id=args.judgement_id, task_id=args.task_id,
+            evidence_md=evidence, findings=args.findings, checks=args.checks,
+            head_sha=args.head_sha or "", judge_agent=args.judge_agent or "",
+        )
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    print(json.dumps(res, indent=2, default=str))
+
+
+def cmd_judgements(args):
+    conn = db()
+    try:
+        rows = hive_judgements_list(conn, swarm_ref=args.swarm, task_id=args.task_id, limit=args.limit)
+    except ValueError as ex:
+        sys.exit("gj: %s" % ex)
+    if args.json:
+        print(json.dumps(rows, indent=2, default=str))
+        return
+    if not rows:
+        print("gj: no judgements recorded")
+        return
+    for j in rows:
+        sha7 = (j.get("head_sha") or "")[:7] or "-"
+        stale_tag = " [stale]" if j.get("stale") else ""
+        print("#%-4d %-12s r%-2d %-7s task #%-4d (%s)%s %s" % (
+            j["id"], j["verdict"], int(j.get("round") or 1), sha7,
+            j["task_id"], clip(j.get("subject_title") or "-", 36), stale_tag,
+            clip(j.get("summary") or "", 80),
+        ))
 
 
 def cmd_resume_drone(args):
@@ -9208,8 +10233,8 @@ MCP_INSTRUCTIONS = (
     "you have full DDL/DML/FTS5/views/triggers freedom on custom tables. "
     "When linking rows to efforts(id), use plain effort_id INTEGER or ON DELETE SET NULL / ON DELETE CASCADE. "
     "For Zerg Swarm coordination, use the Hive tools (hive_status, swarm_create, task_create, task_update, "
-    "spawn_drone [codex/claude only; never gemini], resume_drone, kill_drone, signal_post, signal_resolve, "
-    "note_set, notes_list, decision_open, report_post)."
+    "spawn_drone [codex/claude only; never gemini], resume_drone, kill_drone, spawn_judge, judge_verdict, "
+    "judge_list, signal_post, signal_resolve, note_set, notes_list, decision_open, report_post)."
 )
 MCP_TOOLS = [
     {
@@ -9418,6 +10443,9 @@ MCP_TOOLS = [
                 "priority": {"type": "integer"},
                 "result_summary": {"type": "string"},
                 "blocker": {"type": "string"},
+                "judge_harness": {"type": "string", "enum": ["", "codex", "claude"], "description": "Optional auto-judge harness on clean builder completion."},
+                "judge_model": {"type": "string", "description": "Optional model override for auto-judge."},
+                "judge_rubric": {"type": "string", "description": "Optional custom Judge rubric."},
             },
             "required": ["task_id"],
             "additionalProperties": False,
@@ -9449,6 +10477,9 @@ MCP_TOOLS = [
                 "repo_root": {"type": "string", "description": "Primary git repo path (defaults to swarm.repo_root)."},
                 "base_ref": {"type": "string", "description": "Base git ref for new worktree (default: origin/master)."},
                 "task_id": {"type": "integer", "description": "Optional existing queued task ID to attach and launch."},
+                "judge_harness": {"type": "string", "enum": ["", "codex", "claude"], "description": "Optional harness for opt-in auto-judge when this builder exits cleanly."},
+                "judge_model": {"type": "string", "description": "Optional model override for the auto-judge."},
+                "judge_rubric": {"type": "string", "description": "Optional custom rubric for the auto-judge."},
             },
             "required": ["swarm", "title", "spec", "harness"],
             "additionalProperties": False,
@@ -9495,6 +10526,100 @@ MCP_TOOLS = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "spawn_judge",
+        "description": (
+            "Hatch an independent fresh-context codex or claude Judge in an isolated detached git worktree "
+            "pinned to the subject task's committed HEAD. Withholds the builder's rationale and verifies "
+            "against the original spec, Swarm Blackboard, git diff, and real read-only checks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "integer", "description": "Subject builder task ID to judge."},
+                "harness": {"type": "string", "enum": list(HIVE_SPAWN_HARNESSES), "description": "Explicit Judge harness ('codex' or 'claude'; never gemini)."},
+                "model": {"type": "string", "description": "Optional codex/claude model override."},
+                "rubric": {"type": "string", "description": "Optional custom evaluation rubric appended to the 5-point Pre-Handoff Gate."},
+                "base_ref": {"type": "string", "description": "Base git ref for the diff range (auto-detected if omitted)."},
+                "head_sha": {"type": "string", "description": "Explicit commit SHA to judge (defaults to subject worktree HEAD; fails if worktree is dirty)."},
+                "assignee": {"type": "string", "description": "Optional Judge name (default: judge-t<task_id>-r<round>)."},
+                "keep_worktree": {"type": "boolean", "description": "Keep detached judge worktree after exit for forensics (default: false)."},
+            },
+            "required": ["task_id", "harness"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "judge_verdict",
+        "description": (
+            "Record a structured Judge verdict ('pass', 'fail', or 'inconclusive') with concrete verification "
+            "evidence and findings. Completes an existing pending judgement (via judgement_id or $GJ_JUDGEMENT_ID) "
+            "or creates a standalone verdict for a native fresh subagent Judge (via task_id). Enforces anti-rubber-stamp "
+            "and self-grading guards."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "judgement_id": {"type": "integer", "description": "Pending judgement ID (defaults to $GJ_JUDGEMENT_ID when set)."},
+                "task_id": {"type": "integer", "description": "Subject builder task ID (required for standalone subagent Judges without a pending judgement)."},
+                "verdict": {"type": "string", "enum": list(HIVE_FINAL_VERDICTS), "description": "Final verdict: 'pass', 'fail', or 'inconclusive'."},
+                "summary": {"type": "string", "description": "Concise factual summary of the verdict."},
+                "evidence_md": {"type": "string", "description": "Concrete commands run and observed outputs (required for 'pass' and 'fail')."},
+                "findings": {
+                    "type": "array",
+                    "description": "Structured findings (required non-empty for 'fail').",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "severity": {"type": "string", "enum": list(HIVE_FINDING_SEVERITIES)},
+                            "category": {"type": "string"},
+                            "file": {"type": "string"},
+                            "detail": {"type": "string"},
+                            "evidence": {"type": "string"},
+                        },
+                        "required": ["severity", "detail"],
+                        "additionalProperties": False,
+                    },
+                },
+                "checks": {"type": "string", "description": "Optional JSON-encoded object of Pre-Handoff Gate check statuses (e.g. '{\"diff_seams\":\"pass\",\"live_verify\":\"pass\"}')."},
+                "head_sha": {"type": "string", "description": "Commit SHA evaluated (defaults to pending judgement head_sha or subject worktree HEAD)."},
+                "judge_agent": {"type": "string", "description": "Judge agent identifier (e.g. 'gemini:judge-1', 'codex:judge-t4-r1')."},
+            },
+            "required": ["verdict", "summary"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "judge_list",
+        "description": "List recorded Judge verdicts (newest-first) with parsed findings, checks, and stale-HEAD flags.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm": {"type": "string", "description": "Optional Swarm name or id filter."},
+                "task_id": {"type": "integer", "description": "Optional subject task ID filter."},
+                "limit": {"type": "integer", "description": "Max rows to return (default 50, max 500)."},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
             "idempotentHint": True,
             "openWorldHint": False,
         },
@@ -9866,6 +10991,7 @@ MCP_TOOL_NAMES = frozenset(t["name"] for t in MCP_TOOLS)
 HIVE_MCP_TOOLS = frozenset({
     "hive_status", "swarm_create", "task_create", "task_update",
     "spawn_drone", "resume_drone", "kill_drone",
+    "spawn_judge", "judge_verdict", "judge_list",
     "signal_post", "signal_resolve", "decision_open", "decision_update",
     "ops_gate_open", "ops_gate_verify", "ops_gate_complete", "report_post",
     "note_set", "notes_list",
@@ -9908,6 +11034,9 @@ def _mcp_hive_call(name, args):
                 model=args.get("model", ""), branch=args.get("branch", ""),
                 worktree=args.get("worktree", ""), repo_root=args.get("repo_root", ""),
                 task_id=args.get("task_id"), base_ref=args.get("base_ref", ""),
+                judge_harness=args.get("judge_harness", ""),
+                judge_model=args.get("judge_model", ""),
+                judge_rubric=args.get("judge_rubric", ""),
             )
         elif name == "resume_drone":
             if args.get("task_id") is None:
@@ -9918,6 +11047,31 @@ def _mcp_hive_call(name, args):
             if args.get("task_id") is None:
                 raise ValueError("task_id is required")
             res = hive_kill_drone(conn, args["task_id"], reason=args.get("reason", "killed by overlord"))
+        elif name == "spawn_judge":
+            if args.get("task_id") is None:
+                raise ValueError("task_id is required")
+            keep_wt = args.get("keep_worktree", False)
+            if not isinstance(keep_wt, bool):
+                raise ValueError("keep_worktree must be a boolean")
+            res = hive_spawn_judge(
+                conn, args["task_id"], args.get("harness", ""),
+                model=args.get("model", ""), rubric=args.get("rubric", ""),
+                base_ref=args.get("base_ref", ""), head_sha=args.get("head_sha", ""),
+                assignee=args.get("assignee", ""), keep_worktree=keep_wt,
+            )
+        elif name == "judge_verdict":
+            res = hive_judge_verdict(
+                conn, args.get("verdict", ""), args.get("summary", ""),
+                judgement_id=args.get("judgement_id"), task_id=args.get("task_id"),
+                evidence_md=args.get("evidence_md", ""), findings=args.get("findings"),
+                checks=args.get("checks"), head_sha=args.get("head_sha", ""),
+                judge_agent=args.get("judge_agent", ""),
+            )
+        elif name == "judge_list":
+            res = hive_judgements_list(
+                conn, swarm_ref=args.get("swarm"), task_id=args.get("task_id"),
+                limit=args.get("limit", 50),
+            )
         elif name == "signal_post":
             res = hive_signal_post(
                 conn, args.get("swarm"), args.get("from_agent"), args.get("to_agent"),
@@ -11223,6 +12377,11 @@ class Handler(BaseHTTPRequestHandler):
                 "id", "swarm_id", "swarm_name", "title", "spec", "status", "harness", "model", "assignee",
                 "worktree", "branch", "session_id", "exit_code", "result_summary", "blocker",
                 "created_at", "started_at", "finished_at", "updated_at")}
+            for opt_k, opt_def in (
+                ("task_kind", "build"), ("subject_task_id", None),
+                ("judge_harness", ""), ("judge_model", ""), ("judge_rubric", ""), ("keep_worktree", 0),
+            ):
+                task[opt_k] = full_row.get(opt_k, opt_def)
             task["live"] = live
             task["prs"] = []
             if row["effort_id"]:
@@ -11231,6 +12390,35 @@ class Handler(BaseHTTPRequestHandler):
                 _attach_ops_gates_to_prs(conn, task["prs"])
             task["resume"] = resume_cmd({"agent": row["harness"], "session_id": row["session_id"],
                                          "cwd": row["worktree"]}) if row["harness"] and row["session_id"] else ""
+            task["judgements"] = []
+            task["latest_judgement"] = None
+            if hive_judgements_table_exists(conn):
+                if task["task_kind"] == "judge":
+                    jrows = conn.execute(
+                        "SELECT j.*, t.title AS subject_title, t.worktree AS subject_worktree "
+                        "FROM hive_judgements j JOIN hive_tasks t ON t.id = j.task_id "
+                        "WHERE j.judge_task_id = ? ORDER BY j.id DESC",
+                        (row["id"],),
+                    ).fetchall()
+                else:
+                    jrows = conn.execute(
+                        "SELECT j.*, t.title AS subject_title, t.worktree AS subject_worktree "
+                        "FROM hive_judgements j JOIN hive_tasks t ON t.id = j.task_id "
+                        "WHERE j.task_id = ? ORDER BY j.id DESC",
+                        (row["id"],),
+                    ).fetchall()
+                head_cache = {}
+                jlist = []
+                for jr in jrows:
+                    cur_head = _worktree_head_sha(jr["subject_worktree"], head_cache)
+                    stale = bool(cur_head and jr["head_sha"] and cur_head != jr["head_sha"])
+                    jd = _parse_judgement_row(
+                        jr, stale=stale, subject_title=jr["subject_title"], swarm_name=row["swarm_name"],
+                    )
+                    jd.pop("subject_worktree", None)
+                    jlist.append(jd)
+                task["judgements"] = jlist
+                task["latest_judgement"] = jlist[0] if jlist else None
             raw_log, truncated_head = _tail_drone_log_meta(row["log_path"], 65536)
             self.send(200, json.dumps({
                 "id": row["id"], "title": row["title"], "log_path": row["log_path"], "log": raw_log,
@@ -11537,9 +12725,10 @@ hand off durable state:
 
 ### Hive multi-agent coordination (Zerg roles)
 
-When operating inside a Swarm (Overlord, Drone/Zergling, Queen, or Defiler), load the matching skill
-(`overlord`, `drone`, `queen`, or `defiler`) and coordinate via `gj` MCP Hive tools (`hive_status`,
+When operating inside a Swarm (Overlord, Drone/Zergling, Judge, Queen, or Defiler), load the matching skill
+(`overlord`, `drone`, `judge`, `queen`, or `defiler`) and coordinate via `gj` MCP Hive tools (`hive_status`,
 `swarm_create`, `task_create`, `task_update`, `spawn_drone`, `resume_drone`, `kill_drone`,
+`spawn_judge`, `judge_verdict`, `judge_list`,
 `signal_post`, `signal_resolve`, `note_set`, `notes_list`, `decision_open`, `decision_update`,
 `ops_gate_open`, `ops_gate_complete`, `report_post`):
 
@@ -11575,13 +12764,14 @@ CODEX_RULES_HEADER = "# gj:managed\n"
 CODEX_SAFE_SUBCMDS = (
     "start", "stage", "pr", "status", "note", "edit", "ls", "sync",
     "codex-wait", "ci-wait", "merge-wait", "history", "scan", "sql",
-    "hive", "hive-note", "hive-notes", "hive-inbox", "decision-wait", "swarm-wait", "summary",
+    "hive", "hive-note", "hive-notes", "hive-inbox", "judge-verdict", "judgements",
+    "decision-wait", "swarm-wait", "summary",
 )
 CODEX_RULES_TEXT = (
     CODEX_RULES_HEADER
     + 'prefix_rule(pattern=["gj", %s], decision="allow")\n' % json.dumps(list(CODEX_SAFE_SUBCMDS))
     + 'prefix_rule(pattern=["gj", "_supervise"], decision="forbidden")\n'
-    + 'prefix_rule(pattern=["gj", ["mcp", "spawn", "resume-drone", "kill-drone", "decide", "serve", "service", "install"]], decision="prompt")\n'
+    + 'prefix_rule(pattern=["gj", ["mcp", "spawn", "spawn-judge", "resume-drone", "kill-drone", "decide", "serve", "service", "install"]], decision="prompt")\n'
 )
 
 
@@ -11696,7 +12886,7 @@ def codex_rules(uninstall):
 
 
 HIVE_SKILL_AGENTS = ("claude", "codex", "gemini")
-HIVE_SKILLS = ("overlord", "drone", "queen", "defiler")
+HIVE_SKILLS = ("overlord", "drone", "judge", "queen", "defiler")
 
 
 def skills_source_dir():
@@ -11925,7 +13115,40 @@ def main(argv=None):
     p.add_argument("--repo-root")
     p.add_argument("--base-ref")
     p.add_argument("--task-id", type=int)
+    p.add_argument("--judge-harness", choices=("", "codex", "claude"), default="")
+    p.add_argument("--judge-model", default="")
+    p.add_argument("--judge-rubric", default="")
     p.set_defaults(fn=cmd_spawn)
+
+    p = sub.add_parser("spawn-judge", help="hatch an independent fresh-context codex or claude Judge in a detached worktree")
+    p.add_argument("task_id", type=int, help="subject builder task ID")
+    p.add_argument("--harness", required=True, choices=HIVE_SPAWN_HARNESSES)
+    p.add_argument("--model", default="")
+    p.add_argument("--rubric", default="", help="optional custom rubric text, or '-' to read stdin")
+    p.add_argument("--base-ref", default="")
+    p.add_argument("--head-sha", default="")
+    p.add_argument("--assignee", default="")
+    p.add_argument("--keep-worktree", action="store_true", help="keep detached judge worktree after exit")
+    p.set_defaults(fn=cmd_spawn_judge)
+
+    p = sub.add_parser("judge-verdict", help="record a structured Judge verdict with evidence and findings")
+    p.add_argument("--judgement-id", type=int, default=None)
+    p.add_argument("--task-id", type=int, default=None)
+    p.add_argument("--verdict", required=True, choices=HIVE_FINAL_VERDICTS)
+    p.add_argument("--summary", required=True)
+    p.add_argument("--evidence", default="", help="verification evidence Markdown, or '-' to read stdin")
+    p.add_argument("--findings", default=None, help="JSON array of structured findings")
+    p.add_argument("--checks", default=None, help="JSON object of Pre-Handoff Gate checks")
+    p.add_argument("--head-sha", default="")
+    p.add_argument("--judge-agent", default="")
+    p.set_defaults(fn=cmd_judge_verdict)
+
+    p = sub.add_parser("judgements", help="list recorded Judge verdicts")
+    p.add_argument("--swarm", default=None)
+    p.add_argument("--task-id", type=int, default=None)
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_judgements)
 
     p = sub.add_parser("resume-drone", help="send a follow-up prompt to a finished codex/claude Drone")
     p.add_argument("task_id", type=int)

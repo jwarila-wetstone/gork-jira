@@ -1892,7 +1892,9 @@ class Hive(unittest.TestCase):
         self._saved_caller_env = {
             k: os.environ.pop(k, None)
             for k in (
-                "GJ_TASK_ID", "GJ_SWARM", "ANTIGRAVITY_CONVERSATION_ID",
+                "GJ_TASK_ID", "GJ_SWARM", "GJ_JUDGEMENT_ID", "GJ_SUBJECT_TASK_ID",
+                "GJ_KEEP_JUDGE_WORKTREE", "GJ_JUDGE_CODEX_SANDBOX",
+                "ANTIGRAVITY_CONVERSATION_ID",
                 "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GROK_SESSION_ID",
             )
         }
@@ -10020,6 +10022,814 @@ sandbox.window.HiveUI.evolution.open(110, host).then(() => {
         self.assertIn("run_in_background: true", dr_md)
         self.assertIn("notes_list", dr_md)
         self.assertIn("infra/gcp/gke", dr_md)
+
+    def test_judge_schema_migrations_authorizer_and_triggers(self):
+        import sqlite3
+        conn = gj.db()
+        try:
+            sw = gj.hive_swarm_create(conn, "sw-jschema", goal="judge schema", repo_root=str(self.repo))
+            t = gj.hive_task_create(conn, "sw-jschema", "Subject slice", harness="codex", status="done")
+
+            # Table, indexes, triggers, and new hive_tasks columns exist
+            self.assertTrue(gj.hive_judgements_table_exists(conn))
+            tcols = {r[1] for r in conn.execute("PRAGMA table_info(hive_tasks)")}
+            for col in ("task_kind", "subject_task_id", "judge_harness", "judge_model", "judge_rubric", "keep_worktree"):
+                self.assertIn(col, tcols)
+            idx_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("idx_hive_judgements_task", idx_names)
+            self.assertIn("idx_hive_judgements_swarm_wait", idx_names)
+            trg_names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+            self.assertIn("trg_hive_judgements_ins_seq", trg_names)
+            self.assertIn("trg_hive_judgements_upd_seq", trg_names)
+
+            # SQL authorizer blocks writes/DDL on hive_judgements and its indexes while allowing SELECT
+            sc = gj.sql_conn(readonly=False)
+            try:
+                for bad_sql in (
+                    f"INSERT INTO hive_judgements(swarm_id, task_id, created_at) VALUES ({sw['id']}, {t['id']}, 1)",
+                    "UPDATE hive_judgements SET verdict = 'pass'",
+                    "DELETE FROM hive_judgements",
+                    "DROP TABLE hive_judgements",
+                    "DROP INDEX idx_hive_judgements_task",
+                ):
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        gj.execute_sql(sc, bad_sql)
+                rows, _, _ = gj.execute_sql(sc, "SELECT COUNT(*) AS n FROM hive_judgements")
+                self.assertEqual(rows[0][1][0][0], 0)
+            finally:
+                sc.close()
+
+            # Direct SQL insert/update triggers set wait_seq and bump swarm activity_rev
+            rev0 = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+            jid_ins = conn.execute(
+                "INSERT INTO hive_judgements(swarm_id, task_id, round, head_sha, verdict, summary, evidence_md, created_at, completed_at) "
+                "VALUES (?, ?, 1, 'abc1234', 'pass', 'ok', 'pytest ok', 100.0, 101.0)",
+                (sw["id"], t["id"]),
+            ).lastrowid
+            conn.commit()
+            rev1 = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+            wseq1 = int(conn.execute("SELECT wait_seq FROM hive_judgements WHERE id = ?", (jid_ins,)).fetchone()[0])
+            self.assertGreater(rev1, rev0)
+            self.assertEqual(wseq1, rev1)
+
+            jid_pend = conn.execute(
+                "INSERT INTO hive_judgements(swarm_id, task_id, round, head_sha, verdict, created_at) "
+                "VALUES (?, ?, 2, 'def5678', 'pending', 102.0)",
+                (sw["id"], t["id"]),
+            ).lastrowid
+            conn.commit()
+            self.assertEqual(int(conn.execute("SELECT wait_seq FROM hive_judgements WHERE id = ?", (jid_pend,)).fetchone()[0]), 0)
+            conn.execute(
+                "UPDATE hive_judgements SET verdict = 'fail', summary = 'bug', completed_at = 103.0 WHERE id = ?",
+                (jid_pend,),
+            )
+            conn.commit()
+            rev2 = int(conn.execute("SELECT activity_rev FROM hive_swarms WHERE id = ?", (sw["id"],)).fetchone()[0])
+            wseq2 = int(conn.execute("SELECT wait_seq FROM hive_judgements WHERE id = ?", (jid_pend,)).fetchone()[0])
+            self.assertGreater(rev2, rev1)
+            self.assertEqual(wseq2, rev2)
+
+            # Legacy DB without hive_judgements stays readable read-only, then migrates cleanly & idempotently
+            conn.execute("DROP TABLE hive_judgements")
+            conn.commit()
+            self.assertTrue(gj.hive_tables_exist(conn))
+            self.assertFalse(gj.hive_judgements_table_exists(conn))
+            st_leg = gj.hive_status_data(conn, swarm_ref="sw-jschema")
+            self.assertIsNone(st_leg["swarms"][0]["tasks"][0]["latest_judgement"])
+            self.assertEqual(st_leg["swarms"][0]["tasks"][0]["judgements"], [])
+            self.assertEqual(st_leg["summary"]["pending_judgements"], 0)
+            self.assertEqual(st_leg["summary"]["failed_judgements"], 0)
+            self.assertEqual(gj.hive_judgements_list(conn, swarm_ref="sw-jschema"), [])
+            self.assertNotIn("hive_judgements", [tb["name"] for tb in gj.sql_schema(conn)["hive"]])
+
+            gj.ensure_hive_schema(conn)
+            gj.ensure_hive_schema(conn)  # idempotent
+            self.assertTrue(gj.hive_judgements_table_exists(conn))
+            self.assertIn("hive_judgements", [tb["name"] for tb in gj.sql_schema(conn)["hive"]])
+        finally:
+            conn.close()
+
+    def test_judge_cmd_brief_worktree_and_verdict_guards(self):
+        import subprocess
+        conn = gj.db()
+        try:
+            sw = gj.hive_swarm_create(conn, "sw-jguard", goal="verify guards", repo_root=str(self.repo), max_supply=3)
+            gj.hive_note_set(conn, "sw-jguard", "api-contract", "v2 response must include request_id")
+
+            # Create a subject worktree with a committed change
+            wt_subj, br_subj = gj.ensure_worktree(str(self.repo), "subj-guard", branch="hive/subj-guard")
+            (Path(wt_subj) / "feature.py").write_text("def run():\n    return 42\n")
+            self._git(wt_subj, "add", "feature.py")
+            self._git(wt_subj, "commit", "-m", "Add feature")
+            sha1 = self._git(wt_subj, "rev-parse", "HEAD")
+
+            t_subj = gj.hive_task_create(
+                conn, "sw-jguard", "Add feature", spec="Implement feature.py returning 42.",
+                harness="codex", status="done", worktree=wt_subj, branch=br_subj, session_id="builder-sess-123",
+            )
+            conn.execute("UPDATE hive_tasks SET repo_root = ?, result_summary = ? WHERE id = ?",
+                         (str(self.repo), "BUILDER_SECRET_RATIONALE_DO_NOT_LEAK", t_subj["id"]))
+            conn.commit()
+            t_subj = dict(conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (t_subj["id"],)).fetchone())
+
+            # 1. build_drone_cmd tool restrictions for judge vs build
+            cl_judge = gj.build_drone_cmd("claude", "/bin/claude", wt_subj, "sid-j", Path("/tmp/last"), role="judge")
+            allowed_j = cl_judge[cl_judge.index("--allowedTools") + 1]
+            disallowed_j = cl_judge[cl_judge.index("--disallowedTools") + 1]
+            self.assertEqual(allowed_j, "Bash,Read,Glob,Grep,mcp__gj__*")
+            for forbidden in (
+                "Edit", "Write", "MultiEdit", "NotebookEdit",
+                "Bash(git commit*)", "Bash(git push*)", "Bash(gh pr merge*)", "Bash(gh pr edit*)",
+                "Bash(gj ops-verify*)", "Bash(gj ops-complete*)",
+                "mcp__gj__ops_gate_verify", "mcp__gj__ops_gate_complete",
+                "mcp__gj__spawn_drone", "mcp__gj__resume_drone", "mcp__gj__kill_drone",
+            ):
+                self.assertIn(forbidden, disallowed_j)
+
+            cl_build = gj.build_drone_cmd("claude", "/bin/claude", wt_subj, "sid-b", Path("/tmp/last"), role="build")
+            disallowed_b = cl_build[cl_build.index("--disallowedTools") + 1]
+            self.assertIn("mcp__gj__judge_verdict", disallowed_b)
+            self.assertIn("Bash(gj judge-verdict*)", disallowed_b)
+
+            os.environ["GJ_JUDGE_CODEX_SANDBOX"] = "read-only"
+            cx_judge = gj.build_drone_cmd("codex", "/bin/codex", wt_subj, "", Path("/tmp/last"), role="judge")
+            self.assertIn("-s", cx_judge)
+            self.assertEqual(cx_judge[cx_judge.index("-s") + 1], "read-only")
+            os.environ.pop("GJ_JUDGE_CODEX_SANDBOX", None)
+            cx_judge_def = gj.build_drone_cmd("codex", "/bin/codex", wt_subj, "", Path("/tmp/last"), role="judge")
+            self.assertIn("--approve-for-me", cx_judge_def)
+
+            # 2. judge_brief withholds builder result_summary and includes spec, blackboard, diff range, PR, rubric, 5-point gate
+            notes = gj.hive_notes_list(conn, "sw-jguard")
+            brief = gj.judge_brief(
+                sw, t_subj,
+                {"id": 99, "harness": "claude", "worktree": "/tmp/detached-j"},
+                {"id": 7, "round": 1, "base_ref": "master", "head_sha": sha1, "rubric": "Verify return value == 42"},
+                notes=notes, pr_urls=["https://github.com/org/repo/pull/55"],
+            )
+            self.assertNotIn("BUILDER_SECRET_RATIONALE_DO_NOT_LEAK", brief)
+            self.assertIn("Implement feature.py returning 42.", brief)
+            self.assertIn("[api-contract]: v2 response must include request_id", brief)
+            self.assertIn(f"master..{sha1}", brief)
+            self.assertIn("https://github.com/org/repo/pull/55", brief)
+            self.assertIn("Verify return value == 42", brief)
+            for gate_key in ("diff_seams", "live_verify", "merge_order", "roi", "human_copy"):
+                self.assertIn(gate_key, brief)
+            self.assertIn("judgement_id=7", brief)
+            self.assertIn("run_in_background: true", brief)
+
+            # 3. ensure_judge_worktree + verify_worktree + _cleanup_judge_worktree
+            jwt, vsha = gj.ensure_judge_worktree(str(self.repo), "det-test-1", sha1)
+            self.assertEqual(vsha, sha1)
+            self.assertTrue(Path(jwt).is_dir())
+            self.assertEqual(self._git(jwt, "branch", "--show-current"), "")
+            self.assertEqual(self._git(jwt, "rev-parse", "HEAD"), sha1)
+            with self.assertRaises(ValueError):
+                gj.verify_worktree(str(self.repo), jwt, allow_detached=False)
+            gj.verify_worktree(str(self.repo), jwt, allow_detached=True, expected_sha=sha1)
+            with self.assertRaises(ValueError):
+                gj.verify_worktree(str(self.repo), jwt, allow_detached=True, expected_sha="0" * 40)
+            # Cleanup refuses non-detached builder worktree, removes detached judge worktree
+            self.assertFalse(gj._cleanup_judge_worktree(str(self.repo), wt_subj))
+            self.assertTrue(Path(wt_subj).is_dir())
+            self.assertTrue(gj._cleanup_judge_worktree(str(self.repo), jwt))
+            self.assertFalse(Path(jwt).exists())
+
+            # 4. hive_spawn_judge validation: dirty worktree rejected, gemini rejected, rollback cleans up worktree & rows
+            fake_cx = self._write_fake_bin("fake_j_cx", "import sys\nsys.exit(0)\n")
+            prev_cx = os.environ.get("GJ_CODEX_BIN")
+            os.environ["GJ_CODEX_BIN"] = fake_cx
+            self.addCleanup(lambda: os.environ.pop("GJ_CODEX_BIN", None) if prev_cx is None else os.environ.__setitem__("GJ_CODEX_BIN", prev_cx))
+
+            with self.assertRaises(ValueError):
+                gj.hive_spawn_judge(conn, t_subj["id"], "gemini")
+            with self.assertRaises(ValueError):
+                gj.hive_spawn_judge(conn, t_subj["id"], "")
+
+            (Path(wt_subj) / "dirty.tmp").write_text("uncommitted\n")
+            with self.assertRaises(ValueError) as dirty_err:
+                gj.hive_spawn_judge(conn, t_subj["id"], "codex")
+            self.assertIn("uncommitted changes", str(dirty_err.exception))
+            (Path(wt_subj) / "dirty.tmp").unlink()
+
+            # Rollback on _launch_supervisor failure removes detached worktree and deletes pending rows
+            orig_launch = gj._launch_supervisor
+            seen_wt = []
+
+            def boom_launch(tid, tok, env):
+                row = conn.execute("SELECT worktree FROM hive_tasks WHERE id = ?", (tid,)).fetchone()
+                seen_wt.append(row["worktree"])
+                raise ValueError("synthetic launch failure")
+
+            gj._launch_supervisor = boom_launch
+            try:
+                with self.assertRaises(ValueError):
+                    gj.hive_spawn_judge(conn, t_subj["id"], "codex")
+            finally:
+                gj._launch_supervisor = orig_launch
+            self.assertEqual(len(seen_wt), 1)
+            self.assertFalse(Path(seen_wt[0]).exists(), "detached worktree must be removed on spawn rollback")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM hive_judgements").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM hive_tasks WHERE task_kind = 'judge'").fetchone()[0], 0)
+
+            # 5. Anti-rubber-stamp & self-grading guards on hive_judge_verdict
+            # Builder self-grading via $GJ_TASK_ID
+            os.environ["GJ_TASK_ID"] = str(t_subj["id"])
+            with self.assertRaises(ValueError) as sg1:
+                gj.hive_judge_verdict(conn, "pass", "looks good", task_id=t_subj["id"], evidence_md="ran tests")
+            self.assertIn("self-grading forbidden", str(sg1.exception))
+            os.environ.pop("GJ_TASK_ID", None)
+
+            # Builder self-grading via matching session_id
+            os.environ["CODEX_THREAD_ID"] = "builder-sess-123"
+            with self.assertRaises(ValueError) as sg2:
+                gj.hive_judge_verdict(conn, "pass", "looks good", task_id=t_subj["id"], evidence_md="ran tests")
+            self.assertIn("self-grading forbidden", str(sg2.exception))
+            os.environ.pop("CODEX_THREAD_ID", None)
+
+            # Pass without evidence_md rejected
+            with self.assertRaises(ValueError):
+                gj.hive_judge_verdict(conn, "pass", "lgtm", task_id=t_subj["id"], evidence_md="")
+            # Fail without evidence_md or without findings rejected
+            with self.assertRaises(ValueError):
+                gj.hive_judge_verdict(conn, "fail", "broken", task_id=t_subj["id"], evidence_md="cmd", findings=[])
+            with self.assertRaises(ValueError):
+                gj.hive_judge_verdict(
+                    conn, "fail", "broken", task_id=t_subj["id"], evidence_md="",
+                    findings=[{"severity": "blocker", "detail": "missing null check"}],
+                )
+            with self.assertRaises(ValueError):
+                gj.hive_judge_verdict(
+                    conn, "fail", "broken", task_id=t_subj["id"], evidence_md="pytest failed",
+                    findings=[{"severity": "catastrophic", "detail": "bad sev"}],
+                )
+
+            # Valid standalone fail verdict (native fresh Gemini Judge path)
+            j_fail = gj.hive_judge_verdict(
+                conn, "fail", "Missing edge-case validation", task_id=t_subj["id"],
+                evidence_md="pytest tests/test_feature.py -> 1 failed",
+                findings=[
+                    {"severity": "blocker", "category": "diff_seams", "file": "feature.py:2", "detail": "No input check"},
+                    {"severity": "major", "category": "live_verify", "detail": "No parity check run"},
+                ],
+                checks=json.dumps({"diff_seams": "fail", "live_verify": "fail", "human_copy": "pass"}),
+                judge_agent="gemini:judge-1",
+            )
+            self.assertEqual(j_fail["round"], 1)
+            self.assertEqual(j_fail["head_sha"], sha1)
+            self.assertFalse(j_fail["stale"])
+            self.assertEqual(len(j_fail["findings"]), 2)
+            self.assertEqual(j_fail["checks"]["diff_seams"], "fail")
+
+            # Finalized verdict cannot be overwritten
+            with self.assertRaises(ValueError) as ow:
+                gj.hive_judge_verdict(
+                    conn, "pass", "trying to overwrite", judgement_id=j_fail["id"], evidence_md="pytest ok",
+                )
+            self.assertIn("already finalized", str(ow.exception))
+
+            # Commit a new commit on subject worktree -> previous judgement becomes stale=True!
+            (Path(wt_subj) / "feature.py").write_text("def run(x=1):\n    return 42 if x else 0\n")
+            self._git(wt_subj, "add", "feature.py")
+            self._git(wt_subj, "commit", "-m", "Add input guard")
+            sha2 = self._git(wt_subj, "rev-parse", "HEAD")
+            self.assertNotEqual(sha1, sha2)
+            listed = gj.hive_judgements_list(conn, task_id=t_subj["id"])
+            self.assertEqual(len(listed), 1)
+            self.assertTrue(listed[0]["stale"])
+
+            # Round 2 standalone pass on new HEAD clears stale on latest_judgement
+            j_pass = gj.hive_judge_verdict(
+                conn, "pass", "All 5 Pre-Handoff Gate checks verified", task_id=t_subj["id"],
+                evidence_md="python3 -c 'import feature; assert feature.run() == 42' -> exit 0",
+                checks={"diff_seams": "pass", "live_verify": "pass", "merge_order": "pass", "roi": "pass", "human_copy": "pass"},
+                judge_agent="gemini:judge-2",
+            )
+            self.assertEqual(j_pass["round"], 2)
+            self.assertEqual(j_pass["head_sha"], sha2)
+            self.assertFalse(j_pass["stale"])
+        finally:
+            conn.close()
+
+    def test_judge_supervisor_auto_finalize_cleanup_and_auto_judge(self):
+        import subprocess
+        conn = gj.db()
+        try:
+            sw = gj.hive_swarm_create(conn, "sw-jsup", goal="supervisor judge e2e", repo_root=str(self.repo), max_supply=4)
+            wt_subj, br_subj = gj.ensure_worktree(str(self.repo), "subj-sup", branch="hive/subj-sup")
+            (Path(wt_subj) / "mod.py").write_text("VALUE = 10\n")
+            self._git(wt_subj, "add", "mod.py")
+            self._git(wt_subj, "commit", "-m", "Add mod.py")
+            sha1 = self._git(wt_subj, "rev-parse", "HEAD")
+
+            t_subj = gj.hive_task_create(
+                conn, "sw-jsup", "Add mod", spec="Add mod.py with VALUE=10",
+                harness="codex", status="done", worktree=wt_subj, branch=br_subj,
+            )
+            conn.execute("UPDATE hive_tasks SET repo_root = ? WHERE id = ?", (str(self.repo), t_subj["id"]))
+            conn.commit()
+
+            def _wait_task_done(tid, timeout_s=15.0):
+                end = time.time() + timeout_s
+                while time.time() < end:
+                    r = conn.execute("SELECT * FROM hive_tasks WHERE id = ?", (tid,)).fetchone()
+                    if r and r["pid"] is None and r["launch_token"] == "":
+                        return dict(r)
+                    time.sleep(0.05)
+                self.fail(f"task #{tid} supervisor did not exit within {timeout_s}s")
+
+            # 1. Judge records verdict via CLI inside detached worktree -> verdict saved, worktree cleaned up
+            gj_script = str(HERE / "gj")
+            fake_pass = self._write_fake_bin(
+                "fake_judge_pass",
+                f"""import os, subprocess, sys
+sys.stdin.read()
+assert os.environ.get("GJ_JUDGEMENT_ID")
+assert os.environ.get("GJ_SUBJECT_TASK_ID") == {str(t_subj["id"])!r}
+p = subprocess.run([
+    sys.executable, {gj_script!r}, "judge-verdict",
+    "--verdict", "pass", "--summary", "Verified mod.py cleanly",
+    "--evidence", "python3 -c 'import mod; assert mod.VALUE == 10' -> exit 0",
+    "--checks", '{{"diff_seams":"pass","human_copy":"pass"}}',
+], capture_output=True, text=True)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr + p.stdout)
+    sys.exit(p.returncode)
+print('{{"type":"thread.started","thread_id":"j-pass-1"}}')
+""",
+            )
+            prev_cx = os.environ.get("GJ_CODEX_BIN")
+            os.environ["GJ_CODEX_BIN"] = fake_pass
+            self.addCleanup(lambda: os.environ.pop("GJ_CODEX_BIN", None) if prev_cx is None else os.environ.__setitem__("GJ_CODEX_BIN", prev_cx))
+
+            res1 = gj.hive_spawn_judge(conn, t_subj["id"], "codex", rubric="Check VALUE==10")
+            jtid1 = res1["judge_task"]["id"]
+            jid1 = res1["judgement"]["id"]
+            wt1 = res1["judge_task"]["worktree"]
+            self.assertEqual(res1["judgement"]["head_sha"], sha1)
+            self.assertEqual(res1["judge_task"]["task_kind"], "judge")
+            self.assertEqual(res1["judge_task"]["subject_task_id"], t_subj["id"])
+            # Duplicate pending judgement rejected while first is active (or test right after if quick; check resume ban too)
+            fin1 = _wait_task_done(jtid1)
+            self.assertEqual(fin1["status"], "done")
+            self.assertTrue(fin1["result_summary"].startswith("[PASS]"), fin1["result_summary"])
+            self.assertFalse(Path(wt1).exists(), "ephemeral judge worktree must be removed after judge exits")
+            jrow1 = dict(conn.execute("SELECT * FROM hive_judgements WHERE id = ?", (jid1,)).fetchone())
+            self.assertEqual(jrow1["verdict"], "pass")
+            self.assertGreater(int(jrow1["wait_seq"]), 0)
+            # Judge task cannot be resumed
+            with self.assertRaises(ValueError):
+                gj.hive_resume_drone(conn, jtid1, "re-check")
+
+            # 2. Silent judge exit without calling judge_verdict -> auto-finalized to 'inconclusive' + cleanup
+            fake_silent = self._write_fake_bin(
+                "fake_judge_silent",
+                "import sys\nsys.stdin.read()\nprint('silent judge output')\n",
+            )
+            os.environ["GJ_CODEX_BIN"] = fake_silent
+            res2 = gj.hive_spawn_judge(conn, t_subj["id"], "codex")
+            jtid2, jid2, wt2 = res2["judge_task"]["id"], res2["judgement"]["id"], res2["judge_task"]["worktree"]
+            _wait_task_done(jtid2)
+            self.assertFalse(Path(wt2).exists())
+            jrow2 = dict(conn.execute("SELECT * FROM hive_judgements WHERE id = ?", (jid2,)).fetchone())
+            self.assertEqual(jrow2["verdict"], "inconclusive")
+            self.assertIn("without recording verdict", jrow2["summary"])
+            self.assertIn("silent judge output", jrow2["evidence_md"])
+            self.assertGreater(int(jrow2["wait_seq"]), 0)
+
+            # 3. keep_worktree=True preserves detached worktree even on failing exit
+            fake_crash = self._write_fake_bin(
+                "fake_judge_crash",
+                "import sys\nsys.stdin.read()\nprint('judge exploded')\nsys.exit(2)\n",
+            )
+            os.environ["GJ_CODEX_BIN"] = fake_crash
+            res3 = gj.hive_spawn_judge(conn, t_subj["id"], "codex", keep_worktree=True)
+            jtid3, jid3, wt3 = res3["judge_task"]["id"], res3["judgement"]["id"], res3["judge_task"]["worktree"]
+            _wait_task_done(jtid3)
+            self.assertTrue(Path(wt3).exists(), "keep_worktree=True must retain judge worktree")
+            jrow3 = dict(conn.execute("SELECT * FROM hive_judgements WHERE id = ?", (jid3,)).fetchone())
+            self.assertEqual(jrow3["verdict"], "inconclusive")
+            gj._cleanup_judge_worktree(str(self.repo), wt3)
+
+            # 4. Opt-in auto-judge chaining when builder finishes cleanly with judge_harness='codex'
+            #    Use one fake binary that branches on GJ_JUDGEMENT_ID: builder commits a file; judge grades it PASS.
+            fake_auto = self._write_fake_bin(
+                "fake_auto_both",
+                f"""import os, pathlib, subprocess, sys
+sys.stdin.read()
+if os.environ.get("GJ_JUDGEMENT_ID"):
+    p = subprocess.run([
+        sys.executable, {gj_script!r}, "judge-verdict",
+        "--verdict", "pass", "--summary", "Auto-judge verified clean commit",
+        "--evidence", "checked auto.txt exists",
+    ], capture_output=True, text=True)
+    sys.exit(p.returncode)
+else:
+    pathlib.Path("auto.txt").write_text("built cleanly\\n")
+    subprocess.run(["git", "add", "auto.txt"], check=True)
+    subprocess.run(["git", "commit", "-m", "Add auto.txt"], check=True)
+    print('{{"type":"thread.started","thread_id":"b-auto-1"}}')
+""",
+            )
+            os.environ["GJ_CODEX_BIN"] = fake_auto
+            b_task = gj.hive_spawn_drone(
+                conn, "sw-jsup", "Auto-judged builder", "Create auto.txt", "codex",
+                assignee="drone-auto", judge_harness="codex", judge_rubric="Verify auto.txt",
+            )
+            self.assertEqual(b_task["judge_harness"], "codex")
+            self.assertEqual(b_task["judge_rubric"], "Verify auto.txt")
+            fin_b = _wait_task_done(b_task["id"])
+            self.assertEqual(fin_b["status"], "done")
+            # Wait for auto-spawned judge task to finish
+            deadline = time.time() + 15.0
+            j_auto = None
+            while time.time() < deadline:
+                jrows = gj.hive_judgements_list(conn, task_id=b_task["id"])
+                if jrows and jrows[0]["verdict"] == "pass":
+                    j_auto = jrows[0]
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(j_auto, "opt-in auto-judge did not complete with pass verdict")
+            self.assertEqual(j_auto["summary"], "Auto-judge verified clean commit")
+            self.assertEqual(j_auto["rubric"], "Verify auto.txt")
+            self.assertFalse(j_auto["stale"])
+        finally:
+            conn.close()
+
+    def test_judge_status_wait_mcp_api_cli_and_ui(self):
+        import argparse, contextlib, io, shutil, subprocess, threading, urllib.request
+        from http.server import ThreadingHTTPServer
+        conn = gj.db()
+        try:
+            sw = gj.hive_swarm_create(conn, "sw-jwire", goal="judge wiring", repo_root=str(self.repo), max_supply=4)
+            wt_w, br_w = gj.ensure_worktree(str(self.repo), "subj-wire", branch="hive/subj-wire")
+            (Path(wt_w) / "app.py").write_text("x = 1\n")
+            self._git(wt_w, "add", "app.py")
+            self._git(wt_w, "commit", "-m", "Add app.py")
+
+            # Link an open human-gate PR to test overlord_has_work & waiting_on_overmind interaction
+            e1 = conn.execute(
+                "INSERT INTO efforts(title, status, stage, stage_at, agent, session_id, repo, branch, cwd, created_at, updated_at) "
+                "VALUES ('App PR', 'review', 'human', ?, 'codex', 'sid-w1', 'org/app', ?, ?, ?, ?)",
+                (gj.now() - 20, br_w, wt_w, gj.now() - 20, gj.now() - 20),
+            ).lastrowid
+            u1 = "https://github.com/org/app/pull/701"
+            gj.add_pr(conn, e1, u1)
+            conn.execute("UPDATE prs SET state = 'OPEN', checks = 'pass', review = 'REVIEW_REQUIRED' WHERE url = ?", (u1,))
+            t1 = gj.hive_task_create(conn, "sw-jwire", "Ship app.py", status="pr_open", harness="codex",
+                                     assignee="drone-w", worktree=wt_w, branch=br_w)
+            conn.execute("UPDATE hive_tasks SET effort_id = ?, repo_root = ? WHERE id = ?", (e1, str(self.repo), t1["id"]))
+            conn.commit()
+
+            # Before fail judgement: parked waiting on Overmind at human PR gate
+            st0 = gj.hive_status_data(conn, swarm_ref="sw-jwire")
+            self.assertTrue(st0["swarms"][0]["report_gate"]["waiting_on_overmind"])
+
+            # Capture rev before recording FAIL via MCP judge_verdict
+            rev_before_fail = int(st0["swarms"][0]["activity_rev"])
+            ts_before_fail = gj.now()
+            r_fail = gj.mcp_handle({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {
+                "name": "judge_verdict",
+                "arguments": {
+                    "task_id": t1["id"],
+                    "verdict": "fail",
+                    "summary": "Dropped fallback path without live check",
+                    "evidence_md": "git diff master..HEAD shows removed fallback in app.py",
+                    "findings": [
+                        {"severity": "blocker", "category": "diff_seams", "file": "app.py:1", "detail": "Fallback removed"},
+                        {"severity": "major", "category": "live_verify", "detail": "No live check"},
+                    ],
+                    "checks": json.dumps({"diff_seams": "fail", "live_verify": "fail"}),
+                    "judge_agent": "gemini:judge-wire",
+                },
+            }})
+            self.assertFalse(r_fail["result"]["isError"], r_fail)
+            j_fail = json.loads(r_fail["result"]["content"][0]["text"])
+            self.assertEqual(j_fail["verdict"], "fail")
+
+            # hive_status_data reflects failed_judgements=1 and waiting_on_overmind=False (Overlord still has work!)
+            st1 = gj.hive_status_data(conn, swarm_ref="sw-jwire")
+            self.assertEqual(st1["summary"]["failed_judgements"], 1)
+            self.assertEqual(st1["summary"]["pending_judgements"], 0)
+            self.assertEqual(st1["swarms"][0]["tasks"][0]["latest_judgement"]["verdict"], "fail")
+            self.assertFalse(st1["swarms"][0]["report_gate"]["waiting_on_overmind"])
+
+            # cmd_swarm_wait wakes on finalized fail judgement (--since-rev and --since)
+            buf_w1 = io.StringIO()
+            with contextlib.redirect_stdout(buf_w1):
+                gj.cmd_swarm_wait(argparse.Namespace(
+                    swarm="sw-jwire", since_rev=rev_before_fail, since=None, timeout=-1, interval=0.01, sync_interval=0,
+                ))
+            out_w1 = buf_w1.getvalue()
+            self.assertIn(f"- judge #{j_fail['id']} [FAIL · r1 · ", out_w1)
+            self.assertIn("1 blocker, 1 major", out_w1)
+            self.assertIn("Dropped fallback path", out_w1)
+
+            buf_w2 = io.StringIO()
+            with contextlib.redirect_stdout(buf_w2):
+                gj.cmd_swarm_wait(argparse.Namespace(
+                    swarm="sw-jwire", since_rev=None, since=ts_before_fail - 1.0, timeout=-1, interval=0.01, sync_interval=0,
+                ))
+            self.assertIn(f"- judge #{j_fail['id']} [FAIL", buf_w2.getvalue())
+
+            # cmd_hive prints [judge:fail] tag; after advancing HEAD, prints [judge:stale]
+            buf_h1 = io.StringIO()
+            with contextlib.redirect_stdout(buf_h1):
+                gj.cmd_hive(argparse.Namespace(swarm="sw-jwire", json=False))
+            self.assertIn("[judge:fail]", buf_h1.getvalue())
+
+            (Path(wt_w) / "app.py").write_text("x = 2\n")
+            self._git(wt_w, "add", "app.py")
+            self._git(wt_w, "commit", "-m", "Restore fallback")
+            buf_h2 = io.StringIO()
+            with contextlib.redirect_stdout(buf_h2):
+                gj.cmd_hive(argparse.Namespace(swarm="sw-jwire", json=False))
+            self.assertIn("[judge:stale]", buf_h2.getvalue())
+
+            # Round 2 PASS via MCP -> waiting_on_overmind returns to True, judge_list returns newest-first
+            r_pass = gj.mcp_handle({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
+                "name": "judge_verdict",
+                "arguments": {
+                    "task_id": t1["id"],
+                    "verdict": "pass",
+                    "summary": "Fallback restored and verified",
+                    "evidence_md": "python3 app.py -> exit 0",
+                    "checks": json.dumps({"diff_seams": "pass", "live_verify": "pass"}),
+                    "judge_agent": "gemini:judge-wire-2",
+                },
+            }})
+            self.assertFalse(r_pass["result"]["isError"], r_pass)
+            r_list = gj.mcp_handle({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {
+                "name": "judge_list", "arguments": {"swarm": "sw-jwire", "task_id": t1["id"]},
+            }})
+            self.assertFalse(r_list["result"]["isError"], r_list)
+            jlist = json.loads(r_list["result"]["content"][0]["text"])
+            self.assertEqual([j["round"] for j in jlist], [2, 1])
+            self.assertEqual([j["verdict"] for j in jlist], ["pass", "fail"])
+            self.assertFalse(jlist[0]["stale"])
+            self.assertTrue(jlist[1]["stale"])
+
+            st2 = gj.hive_status_data(conn, swarm_ref="sw-jwire")
+            self.assertEqual(st2["summary"]["failed_judgements"], 0)
+            self.assertTrue(st2["swarms"][0]["report_gate"]["waiting_on_overmind"])
+
+            # HTTP /api/hive and /api/drone/log expose latest_judgement and judgements
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/hive?swarm=sw-jwire", timeout=5) as resp:
+                    api_hive = json.loads(resp.read().decode())
+                self.assertEqual(api_hive["swarms"][0]["tasks"][0]["latest_judgement"]["verdict"], "pass")
+                self.assertEqual(len(api_hive["swarms"][0]["tasks"][0]["judgements"]), 2)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/drone/log?id={t1['id']}", timeout=5) as resp:
+                    api_log = json.loads(resp.read().decode())
+                self.assertEqual(api_log["task"]["latest_judgement"]["verdict"], "pass")
+                self.assertEqual(len(api_log["task"]["judgements"]), 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Skills & install metadata include judge skill and Claude ML hard ban
+            self.assertIn("judge", gj.HIVE_SKILLS)
+            root = Path(gj.__file__).resolve().parent
+            j_md = (root / "skills/judge/SKILL.md").read_text(encoding="utf-8")
+            ov_md = (root / "skills/overlord/SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("judge_verdict", j_md)
+            self.assertIn("Claude ML hard ban", j_md)
+            self.assertIn("spawn_judge", ov_md)
+
+            # UI Node VM check: Spawning Pool badges + Drone Inspector Judge verdicts + XSS escaping
+            node = shutil.which("node")
+            if node:
+                ui_script = r"""
+const fs = require('fs'), vm = require('vm');
+const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
+const els = {}, hooks = {};
+const mkNode = () => ({
+  value: '', style: {}, innerHTML: '', hidden: false, scrollTop: 0, scrollHeight: 100, clientHeight: 100, disabled: false,
+  classes: new Set(),
+  get classList() { const c = this.classes; return { add(...a){a.forEach(x=>c.add(x));}, remove(...a){a.forEach(x=>c.delete(x));}, toggle(k,b){if(b)c.add(k);else c.delete(k);} }; },
+  setAttribute() {}, addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; }, contains() { return false; },
+});
+const elem = (id) => {
+  if (els[id]) return els[id];
+  const node = mkNode();
+  if (id === 'drawer') {
+    const parts = {
+      '.z-insp-head': mkNode(), '.z-insp-info': mkNode(), '.z-insp-notes': mkNode(),
+      '.z-insp-notice': mkNode(), '.z-insp-tabs': mkNode(), '.z-insp-log': mkNode(), '[data-runtime]': mkNode(),
+    };
+    parts['.z-insp-tabs'].parentElement = mkNode();
+    parts['.z-insp-log'].firstElementChild = mkNode();
+    const body = Object.assign(mkNode(), { querySelector: s => parts[s] || null });
+    node.querySelector = s => s === '.dbody' ? body : (parts[s] || null);
+    node.parts = parts;
+  }
+  return (els[id] = node);
+};
+const xss = '<img src=x onerror=alert(1)>';
+const sample = {
+  summary: { total_supply: 1, max_supply: 10, open_decisions: 0, open_signals: 0, merge_gate_prs: 0, unread_reports: 0, pending_judgements: 1, failed_judgements: 1 },
+  open_decisions: [], recent_decisions: [], open_ops_gates: [], recent_ops_gates: [], open_signals: [], reports: [], ci_failures: [],
+  swarms: [{
+    id: 1, name: 'judge-ui', active_supply: 1, max_supply: 10, status: 'active', open_signals: [], open_decisions: [], open_ops_gates: [],
+    tasks: [
+      { id: 1, title: 'Pass task', status: 'pr_open', harness: 'codex', updated_at: 100, latest_judgement: { id: 1, round: 1, verdict: 'pass', stale: false, head_sha: 'abcdef1234', summary: 'good' }, judgements: [] },
+      { id: 2, title: 'Fail task', status: 'pr_open', harness: 'codex', updated_at: 100, latest_judgement: { id: 2, round: 1, verdict: 'fail', stale: false, head_sha: '1234567890', summary: xss }, judgements: [] },
+      { id: 3, title: 'Pend task', status: 'in_progress', harness: 'claude', updated_at: 100, latest_judgement: { id: 3, round: 1, verdict: 'pending', stale: false, head_sha: 'aaaaaaa', summary: '' }, judgements: [] },
+      { id: 4, title: 'Stale task', status: 'pr_open', harness: 'codex', updated_at: 100, latest_judgement: { id: 4, round: 1, verdict: 'pass', stale: true, head_sha: 'bbbbbbb', summary: 'old' }, judgements: [] },
+    ],
+  }],
+};
+const logPayload = {
+  id: 2, title: 'Fail task', log_path: '/tmp/t2.jsonl', log: '', events: [],
+  task: {
+    id: 2, swarm_id: 1, swarm_name: 'judge-ui', title: 'Fail task', status: 'pr_open', harness: 'codex',
+    live: { pid_alive: false }, prs: [],
+    latest_judgement: { id: 2, round: 1, verdict: 'fail', stale: false, head_sha: '1234567890', summary: xss },
+    judgements: [{
+      id: 2, round: 1, verdict: 'fail', stale: false, head_sha: '1234567890', judge_agent: 'codex:' + xss,
+      summary: xss,
+      checks: { diff_seams: 'fail', custom: xss },
+      findings: [{ severity: 'blocker', category: 'diff_seams', file: 'a.py:' + xss, detail: 'Bad ' + xss, evidence: 'ev ' + xss }],
+      evidence_md: 'cmd ' + xss,
+    }],
+  },
+};
+const sandbox = {
+  console, AbortController,
+  document: { getElementById: elem, querySelector: () => null, querySelectorAll: () => [], addEventListener: (n, fn) => { (hooks[n] ||= []).push(fn); }, body: elem('body'), activeElement: null },
+  location: { hash: '#hive' }, history: { replaceState() {} }, setInterval() {}, clearInterval() {}, setTimeout() {},
+  fetch: async (url) => ({
+    ok: true, status: 200,
+    json: async () => url.includes('board') ? { efforts: [] } : url.includes('/api/drone/log') ? logPayload : sample,
+  }),
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
+  vm.runInContext(tag[1] ? fs.readFileSync(process.argv[2] + '/' + tag[1], 'utf8') : tag[2], sandbox);
+}
+(async () => {
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  const h = els.hive.innerHTML;
+  for (const lbl of ['Judge pass', 'Judge fail', 'Judging', 'Judge stale', 'judge failed']) {
+    if (!h.includes(lbl)) throw new Error('missing panel label ' + lbl + ' in: ' + h);
+  }
+  if (h.includes(xss)) throw new Error('XSS unescaped in panels HTML');
+  await sandbox.openDroneLog(2);
+  const notes = els.drawer.parts['.z-insp-notes'].innerHTML;
+  const head = els.drawer.parts['.z-insp-head'].innerHTML;
+  if (!head.includes('Judge fail')) throw new Error('missing inspector header judge badge: ' + head);
+  if (!notes.includes('Judge verdicts (1)')) throw new Error('missing inspector judge section: ' + notes);
+  if (!notes.includes('data-sec="judge" open')) throw new Error('fail judgement should auto-open inspector section: ' + notes);
+  if (!notes.includes('1234567') || !notes.includes('diff_seams')) throw new Error('missing sha/checks in inspector: ' + notes);
+  if (notes.includes(xss) || head.includes(xss)) throw new Error('XSS unescaped in inspector HTML');
+  if (!notes.includes('&lt;img src=x onerror=alert(1)&gt;')) throw new Error('escaped payload missing in inspector');
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+                p_ui = subprocess.run([node, "-e", ui_script, str(HERE / "gj"), str(HERE / "ui")],
+                                      capture_output=True, text=True, timeout=30)
+                self.assertEqual(p_ui.returncode, 0, p_ui.stderr + p_ui.stdout)
+                self.assertEqual(p_ui.stdout.strip(), "OK")
+        finally:
+            conn.close()
+
+    def test_judge_cli_and_mcp_stdio_smoke(self):
+        import subprocess, sys
+        gj_bin = str(HERE / "gj")
+        smoke_db = self.tmp / "smoke_cli_mcp.db"
+        smoke_repo = self.tmp / "smoke-repo"
+        smoke_repo.mkdir()
+        self._git(smoke_repo, "init", "-b", "master")
+        self._git(smoke_repo, "config", "user.email", "smoke@example.com")
+        self._git(smoke_repo, "config", "user.name", "Smoke")
+        (smoke_repo / "base.txt").write_text("base\n")
+        self._git(smoke_repo, "add", "base.txt")
+        self._git(smoke_repo, "commit", "-m", "initial")
+
+        wt_b = self.tmp / "smoke-repo-worktrees" / "builder-1"
+        wt_b.parent.mkdir(parents=True, exist_ok=True)
+        self._git(smoke_repo, "worktree", "add", "-b", "hive/builder-1", str(wt_b), "HEAD")
+        (wt_b / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        self._git(wt_b, "add", "calc.py")
+        self._git(wt_b, "commit", "-m", "Add calc.py")
+        head_sha = self._git(wt_b, "rev-parse", "HEAD")
+
+        fake_codex = self._write_fake_bin(
+            "fake_smoke_judge",
+            f"""import os, subprocess, sys
+sys.stdin.read()
+assert os.environ.get("GJ_JUDGEMENT_ID")
+p = subprocess.run([
+    sys.executable, {gj_bin!r}, "judge-verdict",
+    "--verdict", "fail",
+    "--summary", "Missing type check in calc.add",
+    "--evidence", "python3 -c 'import calc; assert calc.add(2, 3) == 5' -> exit 0",
+    "--findings", '[{{"severity":"major","category":"spec","file":"calc.py:1","detail":"Add input validation"}}]',
+    "--checks", '{{"diff_seams":"pass","live_verify":"pass","human_copy":"pass"}}',
+], capture_output=True, text=True)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr + p.stdout)
+    sys.exit(p.returncode)
+print('{{"type":"thread.started","thread_id":"smoke-j1"}}')
+""",
+        )
+
+        env = {k: v for k, v in os.environ.items() if k not in gj.HIVE_STRIP_ENV and k not in ("GJ_TASK_ID", "GJ_SWARM")}
+        env["GJ_DB"] = str(smoke_db)
+        env["GJ_CODEX_BIN"] = fake_codex
+
+        def run_cli(*cli_args):
+            return subprocess.run(
+                [sys.executable, gj_bin, *cli_args],
+                capture_output=True, text=True, env=env, timeout=20,
+            )
+
+        # 1. MCP stdio creates swarm + subject builder task
+        reqs_init = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "swarm_create", "arguments": {"name": "smoke-sw", "goal": "cli smoke", "repo_root": str(smoke_repo)},
+            }},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "task_create", "arguments": {
+                    "swarm": "smoke-sw", "title": "Add calc", "spec": "Implement calc.add with validation",
+                    "harness": "codex", "status": "pr_open", "worktree": str(wt_b), "branch": "hive/builder-1",
+                },
+            }},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "hive_status", "arguments": {"swarm": "smoke-sw"},
+            }},
+        ]
+        p_mcp1 = subprocess.run(
+            [sys.executable, gj_bin, "mcp"],
+            input="\n".join(json.dumps(r) for r in reqs_init) + "\n",
+            capture_output=True, text=True, env=env, timeout=20,
+        )
+        self.assertEqual(p_mcp1.returncode, 0, p_mcp1.stderr)
+        resps1 = [json.loads(line) for line in p_mcp1.stdout.splitlines()]
+        subj_task = json.loads(resps1[2]["result"]["content"][0]["text"])
+        rev0 = int(json.loads(resps1[3]["result"]["content"][0]["text"])["swarms"][0]["activity_rev"])
+
+        # 2. CLI `gj spawn-judge` launches fake codex Judge in detached worktree which records FAIL via `gj judge-verdict`
+        p_sj = run_cli("spawn-judge", str(subj_task["id"]), "--harness", "codex", "--rubric", "Check calc.add")
+        self.assertEqual(p_sj.returncode, 0, p_sj.stderr + p_sj.stdout)
+        sj_data = json.loads(p_sj.stdout)
+        self.assertEqual(sj_data["judgement"]["head_sha"], head_sha)
+        j_wt = sj_data["judge_task"]["worktree"]
+
+        # 3. CLI `gj swarm-wait` wakes on finalized FAIL judgement from the supervised judge
+        p_sw = run_cli("swarm-wait", "smoke-sw", "--since-rev", str(rev0), "--timeout", "1", "--interval", "1", "--sync-interval", "0")
+        self.assertEqual(p_sw.returncode, 0, p_sw.stderr + p_sw.stdout)
+        self.assertIn("FAIL · r1 · " + head_sha[:7], p_sw.stdout)
+        self.assertIn("1 major", p_sw.stdout)
+        self.assertIn("Missing type check in calc.add", p_sw.stdout)
+
+        # Wait briefly for supervisor final cleanup if wake happened right when verdict committed
+        end = time.time() + 10.0
+        while time.time() < end and Path(j_wt).exists():
+            time.sleep(0.05)
+        self.assertFalse(Path(j_wt).exists())
+
+        # 4. CLI `gj judgements` and `gj hive` show the FAIL verdict
+        p_jl = run_cli("judgements", "--swarm", "smoke-sw", "--json")
+        self.assertEqual(p_jl.returncode, 0, p_jl.stderr)
+        jl = json.loads(p_jl.stdout)
+        self.assertEqual(len(jl), 1)
+        self.assertEqual(jl[0]["verdict"], "fail")
+
+        p_hv = run_cli("hive", "smoke-sw")
+        self.assertEqual(p_hv.returncode, 0, p_hv.stderr)
+        self.assertIn("[judge:fail]", p_hv.stdout)
+
+        # 5. CLI `gj judge-verdict` standalone PASS (round 2) + MCP stdio `judge_list` verification
+        p_pass = run_cli(
+            "judge-verdict", "--task-id", str(subj_task["id"]), "--verdict", "pass",
+            "--summary", "Validated cleanly in round 2",
+            "--evidence", "python3 -c 'import calc; assert calc.add(2, 3) == 5' -> ok",
+            "--checks", '{"diff_seams":"pass","live_verify":"pass","human_copy":"pass"}',
+            "--judge-agent", "gemini:smoke-judge",
+        )
+        self.assertEqual(p_pass.returncode, 0, p_pass.stderr + p_pass.stdout)
+        p_mcp2 = subprocess.run(
+            [sys.executable, gj_bin, "mcp"],
+            input=json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+                "name": "judge_list", "arguments": {"swarm": "smoke-sw", "task_id": subj_task["id"]},
+            }}) + "\n",
+            capture_output=True, text=True, env=env, timeout=20,
+        )
+        self.assertEqual(p_mcp2.returncode, 0, p_mcp2.stderr)
+        mcp_list = json.loads(json.loads(p_mcp2.stdout.splitlines()[0])["result"]["content"][0]["text"])
+        self.assertEqual([(x["round"], x["verdict"]) for x in mcp_list], [(2, "pass"), (1, "fail")])
+
+        p_hv2 = run_cli("hive", "smoke-sw")
+        self.assertEqual(p_hv2.returncode, 0, p_hv2.stderr)
+        self.assertIn("[judge:pass]", p_hv2.stdout)
 
 
 if __name__ == "__main__":

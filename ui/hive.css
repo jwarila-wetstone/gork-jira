@@ -298,10 +298,10 @@ body.view-hive:has(#drawer.on) .hive .z-portrait-box .z-still-twin { display: bl
 .hive .z-sep { color: var(--z-faint); }
 .hive .age { color: var(--z-faint); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .hive .z-caret { display: inline-block; width: 12px; flex: none; color: var(--z-faint); font-size: 11px; text-align: center; }
-.hive .z-flag { font-size: 12px; font-weight: 650; white-space: nowrap; }
-.hive .z-flag.ok { color: var(--z-acid); }
-.hive .z-flag.warn { color: var(--z-amber); }
-.hive .z-flag.bad { color: var(--z-blood-fg); }
+.hive .z-flag, aside.wide .z-flag { font-size: 12px; font-weight: 650; white-space: nowrap; }
+.hive .z-flag.ok, aside.wide .z-flag.ok { color: var(--z-acid); }
+.hive .z-flag.warn, aside.wide .z-flag.warn { color: var(--z-amber); }
+.hive .z-flag.bad, aside.wide .z-flag.bad { color: var(--z-blood-fg); }
 
 /* ---------------------------------------------------------------- team roster */
 .z-roster {
@@ -693,6 +693,15 @@ details.z-insp-section[open] > summary { color: var(--z-fg); }
 .z-insp-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 0 0 8px; font-size: 13px; line-height: 18px; }
 .z-insp-kv dt { color: var(--z-mut); }
 .z-insp-kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); }
+.z-judge-list { display: flex; flex-direction: column; gap: 10px; padding: 0 0 8px; }
+.z-judge-card { padding: 8px 10px; border-radius: 5px; background: var(--z-surface-2); border: 1px solid var(--z-border); }
+.z-judge-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: var(--z-mut); margin-bottom: 4px; }
+.z-judge-head code { font: 12px var(--mono); color: var(--z-fg); }
+.z-judge-checks { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 4px 0; font-size: 12px; color: var(--z-mut); }
+.z-judge-findings { margin: 6px 0; padding-left: 18px; font-size: 12.5px; line-height: 18px; }
+.z-judge-findings li { margin: 3px 0; overflow-wrap: anywhere; }
+.z-judge-findings code { font: 11.5px var(--mono); color: var(--z-mut); }
+.z-judge-ev { margin: 6px 0 0; padding: 6px 8px; max-height: 220px; overflow: auto; border-radius: 4px; background: var(--z-well); font: 12px/18px var(--mono); color: var(--z-fg); white-space: pre-wrap; overflow-wrap: anywhere; }
 .z-insp-logsec { margin-top: 8px; border-top: 1px solid var(--z-border); padding-top: 8px; }
 aside.wide .tabs.z-insp-tabs { display: inline-flex; gap: 2px; padding: 2px; margin: 0 0 8px; border-radius: 6px; background: var(--z-well); }
 aside.wide .z-insp-tabs .tab { min-height: 32px; padding: 0 12px; border: 0; border-radius: 5px; background: none; color: var(--z-mut); font-size: 13px; font-weight: 600; }
