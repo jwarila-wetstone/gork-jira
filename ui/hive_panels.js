@@ -403,6 +403,7 @@
     else if (prs.some(p => p.checks === 'fail')) ex = ['checks failed', 'bad'];
     else if (tasks.some(t => (t.live || {}).state === 'stalled')) ex = ['stalled', 'warn'];
     else if (tasks.some(t => t.status === 'blocked')) ex = ['blocked', 'bad'];
+    else if (tasks.some(t => t.status !== 'done' && t.status !== 'dropped' && (t.latest_judgement || {}).verdict === 'fail')) ex = ['judge failed', 'bad'];
     else if (prs.length) ex = ['PR pending', 'review'];
     else if (!live && GROUP_OF(s) === 'active') ex = ['idle', 'idle'];
     const bestRank = mine.length ? Math.min(...mine.map(i => i.rank)) : Infinity;
@@ -430,6 +431,8 @@
     const mt = swarmHit ? tasks : tasks.filter(t => has(
       ['#' + t.id, t.title, t.assignee, t.harness, t.model, t.branch, t.worktree, t.status, t.blocker, t.result_summary,
         t.live && t.live.doing, t.live && t.live.state,
+        t.latest_judgement && t.latest_judgement.verdict,
+        t.latest_judgement && t.latest_judgement.summary,
         ...(t.prs || []).map(p => '#' + p.number + ' ' + (p.title || ''))], q));
     const ms = swarmHit ? sigs : sigs.filter(sig => has([sig.kind, sig.body, sig.from_agent, sig.to_agent], q));
     return {hit: swarmHit || mt.length > 0 || ms.length > 0, swarmHit, tasks: mt, sigs: ms, count: mt.length + ms.length};
@@ -565,6 +568,22 @@
     return text.length > 90 ? text.slice(0, 89).trimEnd() + '…' : text;
   }
 
+  function judgeBadge(t, esc) {
+    const j = t && t.latest_judgement;
+    if (!j || !j.verdict) return '';
+    const v = String(j.verdict).toLowerCase();
+    let label = '', cls = '';
+    if (v === 'pending') { label = 'Judging'; cls = 'warn'; }
+    else if (j.stale) { label = 'Judge stale'; cls = 'warn'; }
+    else if (v === 'pass') { label = 'Judge pass'; cls = 'ok'; }
+    else if (v === 'fail') { label = 'Judge fail'; cls = 'bad'; }
+    else if (v === 'inconclusive') { label = 'Judge inconclusive'; cls = 'warn'; }
+    else return '';
+    const sha7 = j.head_sha ? String(j.head_sha).slice(0, 7) : '';
+    const title = `Judge round ${j.round || 1}${sha7 ? ' @ ' + sha7 : ''}: ${j.summary || v}`;
+    return `<span class="z-flag ${cls} z-judge-badge" title="${esc(title)}">${esc(label)}</span>`;
+  }
+
   function droneRow(t, host, icons, ctx) {
     const {esc, ago} = host;
     const id = esc(t.id);
@@ -580,7 +599,9 @@
     const prChip = typeof host.prChip === 'function' ? host.prChip : () => '';
     const {shown, more} = rowPrs(t);
     const gate = ctx.gateByTask.get(String(t.id));
-    const links = shown.map(p => prChip(p, {words: true, origin: `pool:${t.id}`})).join('')
+    const jbadge = judgeBadge(t, esc);
+    const links = jbadge
+      + shown.map(p => prChip(p, {words: true, origin: `pool:${t.id}`})).join('')
       + (more ? `<span class="z-more-n">+${more} PR${more === 1 ? '' : 's'}</span>` : '')
       + (gate && !shown.some(p => (p.ops_gates || []).some(x => String(x.id) === String(gate.id)))
         ? `<button type="button" class="z-gate-link ${gate.ops_state === 'authorized' ? 'ok' : 'bad'}" data-focus-origin="pool:${id}:gate:${esc(gate.id)}" data-evo-open="${esc(gate.id)}" title="${esc(`Manual Ops Gate #${gate.id}: ${gate.title || ''}`)}">Gate #${esc(gate.id)}</button>` : '');

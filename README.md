@@ -114,7 +114,14 @@ CLI calls auto-approve. `gj install --uninstall` removes everything cleanly.
     snapshot, and record evidence (`ops_gate_complete`).
     Park on `gj decision-wait <id>` or `gj swarm-wait <swarm> --since-rev <rev>` to wake immediately
     when the human replies in the **Hive** tab (`http://gj.localhost:7777/#hive`) or via `gj decide`.
-  - **Skills:** `gj install` symlinks `skills/{overlord,drone,queen,defiler}` into Claude, Codex,
+  - **Independent fresh-context Judges:** `spawn_judge` / `gj spawn-judge` hatches a read-only
+    `codex` or `claude` Judge in an isolated detached worktree pinned to the subject task's committed
+    `HEAD` (withholding the builder's rationale and enforcing anti-rubber-stamp + self-grading guards
+    in `judge_verdict`). Pass `--judge-harness` (`judge_harness` in `spawn_drone`) for opt-in
+    auto-judging on clean builder exit, or record standalone verdicts via `judge_verdict(task_id=...)`
+    from native fresh Gemini subagents. Verdicts wake `gj swarm-wait`, flag stale verdicts when `HEAD`
+    advances, and render in the Hive Spawning Pool and Drone Inspector.
+  - **Skills:** `gj install` symlinks `skills/{overlord,drone,judge,queen,defiler}` into Claude, Codex,
     and Gemini's global `skills/` directories.
 
 ## CLI
@@ -131,7 +138,10 @@ gj codex-wait [PR] [--request] [--timeout 40]   # wait for Codex's next review a
 gj ci-wait [PR] [--timeout 60]                 # wait for required checks; print failures and logs
 gj merge-wait [PR] [--timeout 4320]            # watch a PR until it merges or hands off to a human
 gj hive [SWARM] [--json]                       # show Swarms, supply, Drones, signals, and decisions
-gj spawn --swarm S --title T --spec .. --harness codex|claude [--assignee ..] [--model ..]
+gj spawn --swarm S --title T --spec .. --harness codex|claude [--assignee ..] [--model ..] [--judge-harness codex|claude]
+gj spawn-judge TASK_ID --harness codex|claude [--model ..] [--rubric ..] [--base-ref ..] [--head-sha ..] [--keep-worktree]
+gj judge-verdict [--judgement-id ID | --task-id ID] --verdict pass|fail|inconclusive --summary TEXT [--evidence TEXT] [--findings JSON] [--checks JSON]
+gj judgements [--swarm S] [--task-id N] [--json]
 gj resume-drone TASK_ID PROMPT [--model ..]    # continue a finished codex/claude Drone session
 gj kill-drone TASK_ID [--reason ..]            # stop a running codex/claude Drone process group
 gj decide DECISION_ID STATUS [--reply ..] [--ops-action authorize|complete|skip|discuss]  # Overmind reply
