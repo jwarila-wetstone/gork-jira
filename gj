@@ -12,6 +12,7 @@ import argparse
 import base64
 import concurrent.futures
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -1151,6 +1152,13 @@ def cmd_resume(args):
 
 WORKING_SECS = 120          # log written this recently + turn not finished = working
 _log_paths = {}
+_log_paths_lock = threading.Lock()
+_log_misses = {}
+_LOG_MISS_TTL = 15.0
+_LOG_CACHE_MAX = 1024
+_liveness_cache = {}        # (agent, path) -> (dev, ino, mtime_ns, size, done, doing)
+_liveness_lock = threading.Lock()
+_LIVENESS_CACHE_MAX = 1024
 
 
 def tail_lines(path, nbytes=262144):
@@ -1169,30 +1177,53 @@ def clip(s, n=160):
 
 
 def session_log(e):
-    key = (e["agent"], e["session_id"])
-    p = _log_paths.get(key)
-    if p and p.exists():
-        return p
-    p, sid, cwd = None, e["session_id"], e["cwd"]
+    agent, sid, cwd = e["agent"], e["session_id"], e["cwd"]
+    key = (agent, sid)
+    with _log_paths_lock:
+        p = _log_paths.get(key)
+    if p:
+        if p.exists():
+            return p
+        with _log_paths_lock:
+            if _log_paths.get(key) == p:
+                _log_paths.pop(key, None)
     if not sid:
         return None
-    if e["agent"] == "claude":
+    miss_key = None
+    if agent in ("claude", "codex", "grok"):
+        miss_key = (agent, sid, cwd, str(HOME))
+        with _log_paths_lock:
+            missed_at = _log_misses.get(miss_key)
+        if missed_at is not None and now() - missed_at < _LOG_MISS_TTL:
+            return None
+    p = None
+    if agent == "claude":
         p = HOME / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / (sid + ".jsonl")
         if not p.exists():
             p = next((HOME / ".claude/projects").glob("*/%s.jsonl" % sid), None)
-    elif e["agent"] == "codex":
+    elif agent == "codex":
         p = next((HOME / ".codex/sessions").glob("*/*/*/rollout-*%s.jsonl" % sid), None)
         if not p:
             p = next((HOME / ".codex/archived_sessions").glob("rollout-*%s.jsonl" % sid), None)
-    elif e["agent"] == "grok":
+    elif agent == "grok":
         p = HOME / ".grok/sessions" / urllib.parse.quote(cwd, safe="") / sid / "chat_history.jsonl"
         if not p.exists():
             p = next((HOME / ".grok/sessions").glob("*/%s/chat_history.jsonl" % sid), None)
-    elif e["agent"] == "gemini":
+    elif agent == "gemini":
         p = antigravity_dir() / "brain" / sid / ".system_generated/logs/transcript.jsonl"
     if p and p.exists():
-        _log_paths[key] = p
+        with _log_paths_lock:
+            if len(_log_paths) >= _LOG_CACHE_MAX:
+                _log_paths.clear()
+            _log_paths[key] = p
+            if miss_key is not None:
+                _log_misses.pop(miss_key, None)
         return p
+    if miss_key is not None:
+        with _log_paths_lock:
+            if len(_log_misses) >= _LOG_CACHE_MAX:
+                _log_misses.clear()
+            _log_misses[miss_key] = now()
     return None
 
 
@@ -1308,18 +1339,30 @@ def liveness(e):
     if not p:
         return {"seen": 0, "state": "", "doing": ""}
     try:
-        seen = p.stat().st_mtime
-        entries = []
-        for line in tail_lines(p):
-            try:
-                entries.append(json.loads(line))
-            except ValueError:
-                pass
+        st = p.stat()
+        seen = st.st_mtime
+        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        ckey = (e["agent"], str(p))
+        with _liveness_lock:
+            cached = _liveness_cache.get(ckey)
+        if cached is not None and cached[:4] == sig:
+            done, doing = cached[4], cached[5]
+        else:
+            entries = []
+            for line in tail_lines(p):
+                try:
+                    entries.append(json.loads(line))
+                except ValueError:
+                    pass
+            fn = {"claude": claude_turn, "codex": codex_turn, "grok": grok_turn,
+                  "gemini": gemini_turn}[e["agent"]]
+            done, doing = fn(entries)
+            with _liveness_lock:
+                if len(_liveness_cache) >= _LIVENESS_CACHE_MAX:
+                    _liveness_cache.clear()
+                _liveness_cache[ckey] = (*sig, done, doing)
     except OSError:
         return {"seen": 0, "state": "", "doing": ""}
-    fn = {"claude": claude_turn, "codex": codex_turn, "grok": grok_turn,
-          "gemini": gemini_turn}[e["agent"]]
-    done, doing = fn(entries)
     if done:
         state = "done"
     else:
@@ -1328,14 +1371,18 @@ def liveness(e):
         sub = subagent_live(p)   # the main log goes quiet while it waits on a subagent
         if sub:
             seen, state, doing = max(seen, sub[0]), "working", "Subagent · " + sub[1]
-        else:
+        elif now() - seen < _SHELL_MAX_AGE:
             shells = background_shells(p)   # or on a background shell it will be woken by
             if shells:
                 state, doing = "working", "Background shell · " + shells[-1][1]
     return {"seen": seen, "state": state, "doing": doing}
 
 
-_shells = {}   # log path -> [bytes read, {task id: (launched, description)}, {tool_use id: description}]
+_shells = {}   # log path -> [bytes read, {task id: (launched, description)}, {tool_use id: description}, (dev, ino)]
+_shells_lock = threading.Lock()
+_SHELL_STRIPES = tuple(threading.Lock() for _ in range(64))
+_SHELL_MAX_AGE = 6 * 3600
+_SHELL_CACHE_MAX = 256
 SHELL_LAUNCH = re.compile(r'"backgroundTaskId":"(\w+)"')
 SHELL_DONE = re.compile(r"<task-id>(\w+)</task-id>")
 MERGE_WATCH = re.compile(r"\s*(\S*/)?gj (?:merge-wait|decision-wait|swarm-wait)\b[^;&|\n]*")   # alone, not chained to other work
@@ -1345,41 +1392,83 @@ def background_shells(log):
     """[(launched, description)] for this Claude session's background shells still running.
     A launch records backgroundTaskId; the end arrives as a <task-notification> with its id.
     The log is read incrementally, since main logs run to megabytes."""
-    st = _shells.setdefault(str(log), [0, {}, {}])
+    key = str(log)
+    t_now = now()
     try:
-        with open(log, "rb") as f:
-            if f.seek(0, 2) < st[0]:   # rewritten: start over
-                st[:] = [0, {}, {}]
-            f.seek(st[0])
-            chunk = f.read()
+        file_st = os.stat(log)
     except OSError:
         return []
-    end = chunk.rfind(b"\n") + 1   # leave a half-written last line for next time
-    st[0] += end
-    for raw in chunk[:end].decode("utf-8", "replace").splitlines():
-        if '"run_in_background":true' in raw or SHELL_LAUNCH.search(raw):
-            try:
-                d = json.loads(raw)
-            except ValueError:
-                continue
-            for b in (d.get("message") or {}).get("content") or []:
-                if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "tool_use" and (b.get("input") or {}).get("run_in_background"):
-                    inp = b["input"]
-                    # a merge watch can sit for days waiting on a human: that's not the agent working
-                    st[2][b.get("id")] = None if MERGE_WATCH.fullmatch(inp.get("command") or "") else (
-                        inp.get("description") or clip(inp.get("command") or "", 80))
-                elif b.get("type") == "tool_result":
-                    tid = (d.get("toolUseResult") or {}).get("backgroundTaskId") if isinstance(
-                        d.get("toolUseResult"), dict) else None
-                    desc = st[2].get(b.get("tool_use_id"), "")
-                    if tid and desc is not None:
-                        st[1][tid] = (parse_ts(d.get("timestamp")) or now(), desc)
-        for tid in SHELL_DONE.findall(raw):
+    if t_now - file_st.st_mtime >= _SHELL_MAX_AGE:
+        with _shells_lock:
+            _shells.pop(key, None)
+        return []
+    with _SHELL_STRIPES[hash(key) % len(_SHELL_STRIPES)]:
+        with _shells_lock:
+            st = _shells.get(key)
+            if st is None:
+                if len(_shells) >= _SHELL_CACHE_MAX:
+                    for k in list(_shells):
+                        if k != key:
+                            _shells.pop(k, None)
+                            if len(_shells) < _SHELL_CACHE_MAX // 2:
+                                break
+                st = [0, {}, {}, None]
+                _shells[key] = st
+            elif len(st) < 4:
+                st.append(None)
+        try:
+            with open(log, "rb") as f:
+                fst = os.fstat(f.fileno())
+                file_id = (fst.st_dev, fst.st_ino)
+                size = fst.st_size
+                if size < st[0] or (st[3] is not None and st[3] != file_id):   # rewritten or replaced: start over
+                    st[:] = [0, {}, {}, file_id]
+                else:
+                    st[3] = file_id
+                start = st[0]
+                if size == start:
+                    chunk = b""
+                else:
+                    f.seek(start)
+                    chunk = f.read()
+        except OSError:
+            return []
+        if chunk:
+            end = chunk.rfind(b"\n") + 1   # leave a half-written last line for next time
+            st[0] = start + end
+            for raw in chunk[:end].decode("utf-8", "replace").splitlines():
+                if '"run_in_background":true' in raw or SHELL_LAUNCH.search(raw):
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    for b in (d.get("message") or {}).get("content") or []:
+                        if not isinstance(b, dict):
+                            continue
+                        if b.get("type") == "tool_use" and (b.get("input") or {}).get("run_in_background"):
+                            inp = b["input"]
+                            # a merge watch can sit for days waiting on a human: that's not the agent working
+                            st[2][b.get("id")] = None if MERGE_WATCH.fullmatch(inp.get("command") or "") else (
+                                inp.get("description") or clip(inp.get("command") or "", 80))
+                        elif b.get("type") == "tool_result":
+                            tid = (d.get("toolUseResult") or {}).get("backgroundTaskId") if isinstance(
+                                d.get("toolUseResult"), dict) else None
+                            desc = st[2].get(b.get("tool_use_id"), "")
+                            if tid and desc is not None:
+                                st[1][tid] = (parse_ts(d.get("timestamp")) or t_now, desc)
+                for tid in SHELL_DONE.findall(raw):
+                    st[1].pop(tid, None)
+        # a session that died never reports its shells; give up on them after 6 hours
+        live = []
+        expired = []
+        for tid, v in st[1].items():
+            if t_now - v[0] < _SHELL_MAX_AGE:
+                live.append(v)
+            else:
+                expired.append(tid)
+        for tid in expired:
             st[1].pop(tid, None)
-    # a session that died never reports its shells; give up on them after 6 hours
-    return sorted(v for v in st[1].values() if now() - v[0] < 6 * 3600)
+        return sorted(live)
 
 
 def subagent_live(log):
@@ -3663,15 +3752,34 @@ def pid_alive(pid):
         return True
 
 
-def supervisor_pid_state(pid, task_id, launch_token):
+def _batch_pid_cmdlines(pids):
+    """Return {pid: cmdline} for live PIDs in a single `ps` call."""
+    clean = sorted({int(p) for p in (pids or ()) if p and pid_alive(p)})
+    if not clean:
+        return {}
+    out = run(["ps", "-p", ",".join(str(p) for p in clean), "-o", "pid=,command="], timeout=5)
+    if out is None:
+        return {}
+    res = {}
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            res[int(parts[0])] = parts[1]
+    return res
+
+
+def supervisor_pid_state(pid, task_id, launch_token, cmdlines=None):
     """Return 'owned', 'orphaned_pg', 'dead', or 'unknown' (when ps is unavailable)."""
     if not pid or not launch_token:
         return "dead"
     if not pid_alive(pid):
         return "orphaned_pg" if pgid_alive(pid) else "dead"
-    cmdline = run(["ps", "-p", str(int(pid)), "-o", "command="], timeout=5)
-    if cmdline is None:
-        return "unknown"
+    if cmdlines is not None:
+        cmdline = cmdlines.get(int(pid), "")
+    else:
+        cmdline = run(["ps", "-p", str(int(pid)), "-o", "command="], timeout=5)
+        if cmdline is None:
+            return "unknown"
     if not cmdline.strip():
         if not pid_alive(pid):
             return "orphaned_pg" if pgid_alive(pid) else "dead"
@@ -5019,6 +5127,7 @@ DECISION_DOC_EXTS = frozenset({".md", ".markdown", ".txt"})
 DECISION_DOC_MAX_BYTES = 131072
 DECISION_DOC_HASH_MAX_BYTES = 1024 * 1024
 _DOC_HASH_CACHE = {}
+_DOC_HASH_LOCK = threading.Lock()
 _DOC_HASH_CACHE_MAX = 512
 DECISION_REF_KINDS = ("doc", "pr", "task", "commit", "url")
 DECISION_REPO_ROOTS = None  # optional tuple of Path/str overrides for server-trusted repo parents
@@ -5539,7 +5648,8 @@ def _display_doc_path(real_path, repo_root="", valid_repo=None, extra_roots=()):
     return real_path
 
 
-def _open_decision_doc_fd(real_path, repo_root="", extra_roots=(), worktree_repo_root="", worktree_branch=""):
+def _open_decision_doc_fd(real_path, repo_root="", extra_roots=(), worktree_repo_root="", worktree_branch="",
+                          entries=None):
     if not real_path or "\x00" in real_path:
         return None
     if not os.path.isabs(real_path) or ".." in Path(real_path).parts:
@@ -5550,7 +5660,7 @@ def _open_decision_doc_fd(real_path, repo_root="", extra_roots=(), worktree_repo
     allowed = decision_doc_entries(
         repo_root, extra_roots=extra_roots,
         worktree_repo_root=worktree_repo_root, worktree_branch=worktree_branch,
-    )
+    ) if entries is None else entries
     entry = _matching_entry(norm, allowed)
     if not entry:
         return None
@@ -5561,12 +5671,13 @@ def _open_decision_doc_fd(real_path, repo_root="", extra_roots=(), worktree_repo
 
 
 def _hash_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_HASH_MAX_BYTES, extra_roots=(),
-                       worktree_repo_root="", worktree_branch="", use_cache=True):
+                       worktree_repo_root="", worktree_branch="", use_cache=True, entries=None):
     if max_bytes <= 0:
         return None
     fd = _open_decision_doc_fd(
         real_path, repo_root=repo_root, extra_roots=extra_roots,
         worktree_repo_root=worktree_repo_root, worktree_branch=worktree_branch,
+        entries=entries,
     )
     if fd is None:
         return None
@@ -5576,7 +5687,8 @@ def _hash_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_HASH_MAX_
             return None
         cache_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
         if use_cache:
-            cached = _DOC_HASH_CACHE.get(cache_key)
+            with _DOC_HASH_LOCK:
+                cached = _DOC_HASH_CACHE.get(cache_key)
             if cached is not None:
                 return cached
         h = hashlib.sha256()
@@ -5590,9 +5702,10 @@ def _hash_decision_doc(real_path, repo_root="", max_bytes=DECISION_DOC_HASH_MAX_
                 return None
             h.update(chunk)
         digest = h.hexdigest()
-        if len(_DOC_HASH_CACHE) >= _DOC_HASH_CACHE_MAX:
-            _DOC_HASH_CACHE.clear()
-        _DOC_HASH_CACHE[cache_key] = digest
+        with _DOC_HASH_LOCK:
+            if len(_DOC_HASH_CACHE) >= _DOC_HASH_CACHE_MAX:
+                _DOC_HASH_CACHE.clear()
+            _DOC_HASH_CACHE[cache_key] = digest
         return digest
     except OSError:
         return None
@@ -5707,10 +5820,108 @@ def _parse_github_remote(remote):
     return ""
 
 
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+_repo_remote_cache = {}   # repo_real -> (cfg_sig, slug)
+_repo_remote_lock = threading.Lock()
+_REPO_REMOTE_CACHE_MAX = 256
+
+
+def _git_dir_paths(repo_path):
+    """Return (gitdir, commondir) for a git checkout or linked worktree, or (None, None)."""
+    dot_git = Path(repo_path) / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git, dot_git
+        if not dot_git.is_file():
+            return None, None
+        raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw.startswith("gitdir:"):
+            return None, None
+        gd_str = raw[len("gitdir:"):].strip()
+        if not gd_str:
+            return None, None
+        gitdir = Path(os.path.normpath(os.path.join(str(repo_path), gd_str)))
+        if not gitdir.is_dir():
+            return None, None
+        commondir = gitdir
+        cd_file = gitdir / "commondir"
+        if cd_file.is_file():
+            cd_str = cd_file.read_text(encoding="utf-8", errors="replace").strip()
+            if cd_str:
+                cand = Path(os.path.normpath(os.path.join(str(gitdir), cd_str)))
+                if cand.is_dir():
+                    commondir = cand
+        return gitdir, commondir
+    except OSError:
+        return None, None
+
+
+def _git_config_sig(repo_path):
+    gitdir, commondir = _git_dir_paths(repo_path)
+    if commondir is None:
+        return None
+    sigs = []
+    for p in (commondir / "config", gitdir / "config.worktree"):
+        try:
+            st = p.stat()
+            sigs.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+        except OSError:
+            sigs.append(None)
+    return tuple(sigs) if sigs[0] is not None else None
+
+
+def _fast_git_head_sha(wt):
+    """Resolve HEAD commit SHA from loose git refs without spawning git; '' means fall back."""
+    if os.environ.get("GIT_DIR"):
+        return ""
+    gitdir, commondir = _git_dir_paths(wt)
+    if gitdir is None:
+        return ""
+    try:
+        head = (gitdir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if _GIT_SHA_RE.match(head):
+        return head.lower()
+    if not head.startswith("ref:"):
+        return ""
+    ref = head[4:].strip()
+    if not ref or ref.startswith("/") or "\\" in ref or ".." in Path(ref).parts:
+        return ""
+    bases = (gitdir,) if gitdir == commondir else (gitdir, commondir)
+    for base in bases:
+        ref_path = base / ref
+        try:
+            if ref_path.is_file():
+                val = ref_path.read_text(encoding="utf-8", errors="replace").strip()
+                if _GIT_SHA_RE.match(val):
+                    return val.lower()
+        except OSError:
+            continue
+    return ""
+
+
 def _swarm_github_repo(repo_root, swarm_tasks=()):
     if repo_root and os.path.isdir(repo_root):
-        remote = run(["git", "remote", "get-url", "origin"], cwd=repo_root) or ""
-        slug = _parse_github_remote(remote)
+        try:
+            repo_real = os.path.realpath(repo_root)
+        except OSError:
+            repo_real = repo_root
+        sig = _git_config_sig(repo_real)
+        slug = None
+        if sig is not None:
+            with _repo_remote_lock:
+                cached = _repo_remote_cache.get(repo_real)
+            if cached is not None and cached[0] == sig:
+                slug = cached[1]
+        if slug is None:
+            remote = run(["git", "remote", "get-url", "origin"], cwd=repo_root) or ""
+            slug = _parse_github_remote(remote)
+            if sig is not None:
+                with _repo_remote_lock:
+                    if len(_repo_remote_cache) >= _REPO_REMOTE_CACHE_MAX:
+                        _repo_remote_cache.clear()
+                    _repo_remote_cache[repo_real] = (sig, slug)
         if slug:
             return slug
     repos = {}
@@ -5921,7 +6132,14 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
     doc_fallback_to_repo = True
     doc_repo_for_load = eff_repo_root
     if task_wt and d["kind"] == "ops":
-        wt_entry = _validated_task_worktree_entry(eff_repo_root, task_wt, expected_branch=task_branch)
+        wt_cache = ctx.setdefault("wt_entry_cache", {})
+        wt_ck = (eff_repo_root, task_wt, task_branch)
+        if use_doc_cache and wt_ck in wt_cache:
+            wt_entry = wt_cache[wt_ck]
+        else:
+            wt_entry = _validated_task_worktree_entry(eff_repo_root, task_wt, expected_branch=task_branch)
+            if use_doc_cache:
+                wt_cache[wt_ck] = wt_entry
         if wt_entry:
             primary_doc_roots = [wt_entry[2]]
             eff_valid_repo = ""
@@ -5965,7 +6183,7 @@ def _enrich_decision(row, swarm, swarm_tasks, prs_by_num, include_real_paths=Fal
             hashed = _hash_decision_doc(
                 real, repo_root=doc_repo_for_load, extra_roots=primary_doc_roots,
                 worktree_repo_root=eff_repo_root, worktree_branch=task_branch,
-                use_cache=use_doc_cache,
+                use_cache=use_doc_cache, entries=doc_entries,
             )
             if hashed:
                 doc_sha = hashed
@@ -7847,7 +8065,7 @@ def _worktree_head_sha(wt, cache=None):
         return ""
     if cache is not None and wt_s in cache:
         return cache[wt_s]
-    sha = run(["git", "rev-parse", "HEAD"], cwd=wt_s) or ""
+    sha = _fast_git_head_sha(wt_s) or (run(["git", "rev-parse", "HEAD"], cwd=wt_s) or "")
     if cache is not None:
         cache[wt_s] = sha
     return sha
@@ -8816,8 +9034,14 @@ def supervise_drone(task_id, token=""):
         _maybe_auto_judge(auto_judge_info, log_path)
 
 
-def task_liveness(task):
-    state = supervisor_pid_state(task.get("pid"), task["id"], task.get("launch_token") or "") if task.get("pid") else "dead"
+def task_liveness(task, pid_cmdlines=None):
+    if task.get("pid"):
+        if pid_cmdlines is not None:
+            state = supervisor_pid_state(task.get("pid"), task["id"], task.get("launch_token") or "", pid_cmdlines)
+        else:
+            state = supervisor_pid_state(task.get("pid"), task["id"], task.get("launch_token") or "")
+    else:
+        state = "dead"
     alive = state in ("owned", "orphaned_pg", "unknown")
     stale_pid = bool(task.get("pid") and state == "dead")
     live = {"seen": 0, "state": "", "doing": "", "pid_alive": alive, "stale_pid": stale_pid}
@@ -9169,6 +9393,8 @@ def _hive_status_data_tx(conn, swarm_ref=None):
                 judgement_activity_by_swarm.get(jr["swarm_id"], 0.0), j_ts
             )
 
+    live_flags = []
+    live_pids = []
     for t in raw_tasks:
         _reconcile_task_status(t, effort_status_by_id.get(t.get("effort_id")))
         need_live = (
@@ -9176,8 +9402,14 @@ def _hive_status_data_tx(conn, swarm_ref=None):
             or (t["status"] in ("claimed", "in_progress", "blocked", "pr_open")
                 and swarm_status_by_id.get(t["swarm_id"]) != "archived")
         )
+        live_flags.append(need_live)
+        if need_live and t.get("pid") and t.get("launch_token"):
+            live_pids.append(t["pid"])
+    pid_cmdlines = _batch_pid_cmdlines(live_pids) if live_pids else None
+
+    for t, need_live in zip(raw_tasks, live_flags):
         if need_live:
-            t["live"] = task_liveness(t)
+            t["live"] = task_liveness(t, pid_cmdlines=pid_cmdlines)
         else:
             t["live"] = {"seen": t.get("finished_at") or t.get("updated_at") or 0,
                          "state": "", "doing": "", "pid_alive": False, "stale_pid": False}
@@ -11883,37 +12115,44 @@ async function summary(kind, rerun) {
   b.disabled = false;
 }
 
+const startedAt = Date.now();
 function tick() {
-  const off = Date.now() - lastOk > 20000;
+  const off = Date.now() - (lastOk || startedAt) > 20000;
   $('live').classList.toggle('off', off);
-  $('live').title = !lastOk ? 'connecting…' : off ? 'disconnected, retrying' : 'live, refreshes every 5s';
+  $('live').title = !lastOk ? (off ? 'disconnected, retrying' : 'connecting…') : off ? 'disconnected, retrying' : 'live, refreshes every 5s';
 }
-let refreshSeq = 0, boardAppliedSeq = 0, hiveAppliedSeq = 0;
-async function refresh() {
-  const seq = ++refreshSeq;
-  const apply = () => { lastOk = Date.now(); if (data) render(); else if (hiveData) renderHive(); tick(); };
-  const loadBoard = fetch('/api/board', {cache: 'no-store'}).then(async r => {
-    if (!r.ok) return;
-    const next = await r.json();
-    if (seq <= boardAppliedSeq) return;
-    boardAppliedSeq = seq;
-    data = next;
-    apply();
-  }).catch(() => {});
-  const loadHive = fetch('/api/hive', {cache: 'no-store'}).then(async r => {
-    if (!r.ok) return;
-    const next = await r.json();
-    if (seq <= hiveAppliedSeq) return;
-    hiveAppliedSeq = seq;
-    hiveData = next;
-    const allOpenGates = [...(hiveData.open_decisions || []), ...(hiveData.open_ops_gates || [])];
-    const allRecentGates = [...(hiveData.recent_decisions || []), ...(hiveData.recent_ops_gates || [])];
-    if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(allOpenGates, allRecentGates);
-    if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(allOpenGates, allRecentGates);
-    apply();
-  }).catch(() => {});
-  await Promise.all([loadBoard, loadHive]);
-  tick();
+let refreshSeq = 0, boardAppliedSeq = 0, hiveAppliedSeq = 0, refreshPending = 0;
+async function refresh(opts) {
+  if (opts && opts.poll && refreshPending > 0) return;
+  refreshPending++;
+  try {
+    const seq = ++refreshSeq;
+    const apply = () => { lastOk = Date.now(); if (data) render(); else if (hiveData) renderHive(); tick(); };
+    const loadBoard = fetch('/api/board', {cache: 'no-store'}).then(async r => {
+      if (!r.ok) return;
+      const next = await r.json();
+      if (seq <= boardAppliedSeq) return;
+      boardAppliedSeq = seq;
+      data = next;
+      apply();
+    }).catch(() => {});
+    const loadHive = fetch('/api/hive', {cache: 'no-store'}).then(async r => {
+      if (!r.ok) return;
+      const next = await r.json();
+      if (seq <= hiveAppliedSeq) return;
+      hiveAppliedSeq = seq;
+      hiveData = next;
+      const allOpenGates = [...(hiveData.open_decisions || []), ...(hiveData.open_ops_gates || [])];
+      const allRecentGates = [...(hiveData.recent_decisions || []), ...(hiveData.recent_ops_gates || [])];
+      if (HiveUI.panels && HiveUI.panels.pruneDrafts) HiveUI.panels.pruneDrafts(allOpenGates, allRecentGates);
+      if (HiveUI.evolution && HiveUI.evolution.pruneDrafts) HiveUI.evolution.pruneDrafts(allOpenGates, allRecentGates);
+      apply();
+    }).catch(() => {});
+    await Promise.all([loadBoard, loadHive]);
+    tick();
+  } finally {
+    refreshPending--;
+  }
 }
 async function post(path, body) {
   const r = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
@@ -12210,8 +12449,8 @@ window.HiveHost = {
   closeDrawer,
 };
 document.addEventListener('change', () => { if (view === 'hive') syncActivityBtn(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh({poll: true}); });
+setInterval(() => { if (!document.hidden) refresh({poll: true}); }, 5000);
 setInterval(tick, 1000);
 </script>
 <script src="/static/hive/hive_icons.js"></script>
@@ -12273,17 +12512,50 @@ def load_ui_asset(rel_name):
             os.close(dir_fd)
 
 
+def _accepts_gzip(header):
+    for part in str(header or "").split(","):
+        pieces = [p.strip().lower() for p in part.split(";")]
+        if pieces[0] != "gzip":
+            continue
+        q = 1.0
+        for param in pieces[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        return q > 0
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
     def send(self, code, body, ctype="application/json", headers=None):
         data = body.encode() if isinstance(body, str) else body
+        extra = dict(headers or {})
+        compressible = ctype.startswith(("text/", "application/")) or ctype == "image/svg+xml"
+        if (
+            len(data) >= 2048
+            and compressible
+            and not any(k.lower() == "content-encoding" for k in extra)
+            and _accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        ):
+            gz = gzip.compress(data, compresslevel=1)
+            if len(gz) < len(data):
+                data = gz
+                extra["Content-Encoding"] = "gzip"
+                vary_key = next((k for k in extra if k.lower() == "vary"), None)
+                if vary_key is None:
+                    extra["Vary"] = "Accept-Encoding"
+                elif "accept-encoding" not in [p.strip().lower() for p in str(extra[vary_key]).split(",")]:
+                    extra[vary_key] = "%s, Accept-Encoding" % extra[vary_key]
         self.send_response(code)
-        full_ct = ctype + "; charset=utf-8" if (ctype.startswith(("text/", "application/")) or ctype == "image/svg+xml") else ctype
+        full_ct = ctype + "; charset=utf-8" if compressible else ctype
         self.send_header("Content-Type", full_ct)
         self.send_header("Content-Length", str(len(data)))
-        for k, v in (headers or {}).items():
+        for k, v in extra.items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
@@ -12300,6 +12572,12 @@ class Handler(BaseHTTPRequestHandler):
             cc = "public, max-age=86400" if ctype.startswith("image/") and ctype != "image/svg+xml" else "no-cache"
             return self.send(200, body, ctype, headers={"Cache-Control": cc})
         conn = db()
+        try:
+            self._handle_get_api(conn, u, q)
+        finally:
+            conn.close()
+
+    def _handle_get_api(self, conn, u, q):
         if u.path == "/api/board":
             self.send(200, json.dumps(board(conn), default=str))
         elif u.path == "/api/summary" and q.get("kind", [""])[0] in SUMMARY_PROMPTS:
@@ -12506,6 +12784,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, '{"ok":true}')
         except (KeyError, ValueError, TypeError) as ex:
             self.send(400, json.dumps({"error": str(ex)}))
+        finally:
+            conn.close()
 
 
 def add_pr_checked(conn, eid, url):
@@ -12999,6 +13279,7 @@ def service_plist(port, script=None, python=None, path=None):
         "EnvironmentVariables": env,
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ProcessType": "Interactive",
         "ThrottleInterval": 10,
         "StandardOutPath": str(LOG_PATH),
         "StandardErrorPath": str(LOG_PATH),

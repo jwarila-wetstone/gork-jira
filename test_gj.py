@@ -148,6 +148,7 @@ class Misc(unittest.TestCase):
         self.assertEqual(p["ProgramArguments"],
                          ["/usr/bin/python3", "/x/gj", "serve", "--port", "8080"])
         self.assertTrue(p["RunAtLoad"] and p["KeepAlive"])
+        self.assertEqual(p["ProcessType"], "Interactive")
         self.assertEqual(p["EnvironmentVariables"]["PATH"], "/opt/homebrew/bin:/usr/bin")
         self.assertEqual(p["EnvironmentVariables"]["GJ_DB"], str(gj.DB_PATH))
 
@@ -4920,6 +4921,7 @@ open(out_path, "w").write(msg)
         for i in range(25):
             dm = gj.hive_decision_open(conn, "many-decs", "Hist %d" % i, "ctx")
             gj.hive_decision_reply(conn, dm["id"], "approved", reply="ok")
+        gj._repo_remote_cache.clear()
         git_calls = []
         real_run = gj.run
         def count_run(cmd, **kw):
@@ -10830,6 +10832,430 @@ print('{{"type":"thread.started","thread_id":"smoke-j1"}}')
         p_hv2 = run_cli("hive", "smoke-sw")
         self.assertEqual(p_hv2.returncode, 0, p_hv2.stderr)
         self.assertIn("[judge:pass]", p_hv2.stdout)
+
+
+class DashboardPerfTests(unittest.TestCase):
+    def setUp(self):
+        self.prev_db = gj.DB_PATH
+        self.tmp = Path(tempfile.mkdtemp())
+        gj.DB_PATH = self.tmp / "perf.db"
+
+    def tearDown(self):
+        gj.DB_PATH = self.prev_db
+
+    def _git(self, cwd, *args):
+        import subprocess
+        p = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+        if p.returncode != 0:
+            raise AssertionError(f"git {args} failed: {p.stderr or p.stdout}")
+        return p.stdout.strip()
+
+    def test_background_shells_concurrent_and_stale_cutoff(self):
+        import threading
+        d = Path(tempfile.mkdtemp())
+        log = d / "conc.jsonl"
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        lines = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu1", "name": "Bash",
+             "input": {"command": "pytest", "description": "Run pytest", "run_in_background": True}}]}},
+            {"type": "user", "timestamp": ts, "toolUseResult": {"backgroundTaskId": "b99"},
+             "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "running"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Running tests."}]}},
+        ]
+        # Pad file so concurrent threads overlap inside background_shells.
+        pad = json.dumps({"type": "progress", "pad": "x" * 1024}) + "\n"
+        log.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in lines) + pad * 400)
+        file_size = log.stat().st_size
+
+        barrier = threading.Barrier(8)
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait()
+                results.append(gj.background_shells(log))
+            except Exception as ex:
+                errors.append(ex)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 8)
+        for r in results:
+            self.assertEqual(len(r), 1)
+            self.assertEqual(r[0][1], "Run pytest")
+        st = gj._shells[str(log)]
+        self.assertEqual(st[0], file_size, "concurrent calls must never overshoot file size")
+
+        # Subsequent call on unchanged file must not reset offset or re-read.
+        self.assertEqual(len(gj.background_shells(log)), 1)
+        self.assertEqual(gj._shells[str(log)][0], file_size)
+
+        # Atomic replacement with a new inode of equal or larger size resets state cleanly.
+        tmp_new = d / "conc.jsonl.tmp"
+        tmp_new.write_text(pad * 500)
+        os.replace(tmp_new, log)
+        self.assertEqual(gj.background_shells(log), [])
+        self.assertEqual(gj._shells[str(log)][0], log.stat().st_size)
+
+        # Logs older than 6h are skipped without caching in _shells.
+        stale = d / "stale.jsonl"
+        stale.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in lines))
+        old_t = time.time() - 7 * 3600
+        os.utime(stale, (old_t, old_t))
+        self.assertEqual(gj.background_shells(stale), [])
+        self.assertNotIn(str(stale), gj._shells)
+
+    def test_liveness_cache_and_session_log_negative_cache(self):
+        d = Path(tempfile.mkdtemp())
+        log = d / "cached.jsonl"
+        log.write_text(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"description": "Step 1"}}]}}) + "\n")
+        gj._log_paths[("claude", "cache-sid")] = log
+        e = effort(agent="claude", session_id="cache-sid")
+
+        reads = []
+        orig_tail = gj.tail_lines
+        orig_now = gj.now
+        cur_t = [log.stat().st_mtime + 10]
+        gj.tail_lines = lambda p, *a, **kw: (reads.append(p), orig_tail(p, *a, **kw))[1]
+        gj.now = lambda: cur_t[0]
+        try:
+            lv1 = gj.liveness(e)
+            self.assertEqual((lv1["state"], lv1["doing"]), ("working", "Bash: Step 1"))
+            self.assertEqual(len(reads), 1)
+
+            # Second call hits cache with zero tail reads.
+            lv2 = gj.liveness(e)
+            self.assertEqual((lv2["state"], lv2["doing"]), ("working", "Bash: Step 1"))
+            self.assertEqual(len(reads), 1)
+
+            # Advancing time transitions working -> stalled without re-reading the file.
+            cur_t[0] += gj.WORKING_SECS + 5
+            lv3 = gj.liveness(e)
+            self.assertEqual(lv3["state"], "stalled")
+            self.assertEqual(len(reads), 1)
+
+            # Appending to the file invalidates the cache immediately.
+            with open(log, "a") as f:
+                f.write(json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "text", "text": "Finished."}]}}) + "\n")
+            lv4 = gj.liveness(e)
+            self.assertEqual((lv4["state"], lv4["doing"]), ("done", "Finished."))
+            self.assertEqual(len(reads), 2)
+
+            # Negative cache suppresses repeated globs for missing codex logs until TTL expires.
+            fake_home = Path(tempfile.mkdtemp())
+            (fake_home / ".codex/sessions/2026/12/31").mkdir(parents=True)
+            (fake_home / ".codex/archived_sessions").mkdir(parents=True)
+            prev_home = gj.HOME
+            gj.HOME = fake_home
+            try:
+                miss_e = effort(agent="codex", session_id="neg-sid-1", cwd=str(fake_home))
+                self.assertIsNone(gj.session_log(miss_e))
+                # Create the file while miss cache is warm -> still cached miss until TTL.
+                rollout = fake_home / ".codex/sessions/2026/12/31/rollout-neg-sid-1.jsonl"
+                rollout.write_text("{}\n")
+                self.assertIsNone(gj.session_log(miss_e))
+                cur_t[0] += gj._LOG_MISS_TTL + 1
+                self.assertEqual(gj.session_log(miss_e), rollout)
+            finally:
+                gj.HOME = prev_home
+        finally:
+            gj.tail_lines = orig_tail
+            gj.now = orig_now
+
+    def test_batched_ps_and_hive_status_single_ps_call(self):
+        my_pid = os.getpid()
+        batch = gj._batch_pid_cmdlines([my_pid])
+        self.assertIsInstance(batch, dict)
+        self.assertIn(my_pid, batch)
+        self.assertTrue(batch[my_pid].strip())
+
+        self.assertEqual(
+            gj.supervisor_pid_state(my_pid, 7, "tok-abc", {my_pid: "python gj _supervise 7 --token tok-abc"}),
+            "owned",
+        )
+        self.assertEqual(
+            gj.supervisor_pid_state(my_pid, 7, "tok-abc", {my_pid: "python unrelated.py"}),
+            "dead",
+        )
+        self.assertEqual(
+            gj.supervisor_pid_state(my_pid, 7, "tok-abc", {}),
+            "unknown",
+        )
+
+        # hive_status_data with 2 active PIDs invokes ps once instead of twice.
+        conn = gj.db()
+        ps_calls = []
+        orig_run = gj.run
+        gj.run = lambda cmd, *a, **kw: (ps_calls.append(cmd) if cmd and cmd[0] == "ps" else None, orig_run(cmd, *a, **kw))[1]
+        try:
+            gj.hive_swarm_create(conn, "sw-batch-ps", goal="batch ps", max_supply=4)
+            t1 = gj.hive_task_create(conn, "sw-batch-ps", "Task 1", harness="codex", status="in_progress")
+            t2 = gj.hive_task_create(conn, "sw-batch-ps", "Task 2", harness="codex", status="in_progress")
+            conn.execute("UPDATE hive_tasks SET pid = ?, launch_token = 'tok1' WHERE id = ?", (my_pid, t1["id"]))
+            conn.execute("UPDATE hive_tasks SET pid = ?, launch_token = 'tok2' WHERE id = ?", (os.getppid(), t2["id"]))
+            conn.commit()
+            ps_calls.clear()
+            gj.hive_status_data(conn, swarm_ref="sw-batch-ps")
+            self.assertEqual(len(ps_calls), 1, f"expected 1 batched ps call, got: {ps_calls}")
+        finally:
+            gj.run = orig_run
+            conn.close()
+
+    def test_fast_worktree_head_sha_and_repo_remote_cache(self):
+        tmp = Path(tempfile.mkdtemp())
+        repo = tmp / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-b", "master")
+        self._git(repo, "config", "user.email", "perf@example.com")
+        self._git(repo, "config", "user.name", "Perf")
+        self._git(repo, "remote", "add", "origin", "git@github.com:org/repo-one.git")
+        (repo / "a.txt").write_text("v1\n")
+        self._git(repo, "add", "a.txt")
+        self._git(repo, "commit", "-m", "v1")
+        sha1 = self._git(repo, "rev-parse", "HEAD")
+
+        wt = tmp / "wt-branch"
+        self._git(repo, "worktree", "add", "-b", "feat/x", str(wt), "HEAD")
+        (wt / "b.txt").write_text("b1\n")
+        self._git(wt, "add", "b.txt")
+        self._git(wt, "commit", "-m", "b1")
+        sha_wt = self._git(wt, "rev-parse", "HEAD")
+
+        wt_det = tmp / "wt-detach"
+        self._git(repo, "worktree", "add", "--detach", str(wt_det), sha1)
+
+        git_calls = []
+        orig_run = gj.run
+        gj.run = lambda cmd, *a, **kw: (git_calls.append(cmd) if cmd and cmd[0] == "git" else None, orig_run(cmd, *a, **kw))[1]
+        try:
+            # Loose refs & detached HEAD resolve with zero git subprocesses.
+            self.assertEqual(gj._worktree_head_sha(str(repo)), sha1)
+            self.assertEqual(gj._worktree_head_sha(str(wt)), sha_wt)
+            self.assertEqual(gj._worktree_head_sha(str(wt_det)), sha1)
+            self.assertEqual(git_calls, [])
+
+            # New commit is seen immediately with zero git subprocesses.
+            (wt / "b.txt").write_text("b2\n")
+            orig_run(["git", "add", "b.txt"], cwd=str(wt))
+            orig_run(["git", "commit", "-m", "b2"], cwd=str(wt))
+            sha_wt2 = orig_run(["git", "rev-parse", "HEAD"], cwd=str(wt))
+            self.assertNotEqual(sha_wt2, sha_wt)
+            self.assertEqual(gj._worktree_head_sha(str(wt)), sha_wt2)
+            self.assertEqual(git_calls, [])
+
+            # Packed refs fall back cleanly to git rev-parse HEAD.
+            orig_run(["git", "pack-refs", "--all"], cwd=str(repo))
+            self.assertEqual(gj._worktree_head_sha(str(wt)), sha_wt2)
+            self.assertEqual(len(git_calls), 1)
+            self.assertEqual(git_calls[0][:2], ["git", "rev-parse"])
+
+            # Subdirectory falls back cleanly to git rev-parse HEAD.
+            sub = repo / "sub"
+            sub.mkdir()
+            git_calls.clear()
+            self.assertEqual(gj._worktree_head_sha(str(sub)), sha1)
+            self.assertEqual(len(git_calls), 1)
+
+            # _swarm_github_repo caches origin slug by .git/config stat and invalidates on remote change.
+            git_calls.clear()
+            self.assertEqual(gj._swarm_github_repo(str(repo)), "org/repo-one")
+            self.assertEqual(gj._swarm_github_repo(str(repo)), "org/repo-one")
+            self.assertEqual(len(git_calls), 1)
+            orig_run(["git", "remote", "set-url", "origin", "https://github.com/org/repo-two.git"], cwd=str(repo))
+            self.assertEqual(gj._swarm_github_repo(str(repo)), "org/repo-two")
+            self.assertEqual(len(git_calls), 2)
+        finally:
+            gj.run = orig_run
+
+    def test_handler_closes_db_connections_and_gzip(self):
+        import gzip as gzip_mod, threading, urllib.error, urllib.request
+        from http.server import ThreadingHTTPServer
+
+        opened = []
+        closed = []
+        orig_db = gj.db
+
+        class TrackedConn:
+            def __init__(self, inner):
+                self._inner = inner
+                opened.append(self)
+
+            def close(self):
+                closed.append(self)
+                return self._inner.close()
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        # Populate enough Hive data so /api/hive exceeds the 2 KB gzip threshold.
+        c0 = orig_db()
+        try:
+            gj.hive_swarm_create(c0, "sw-gzip", goal="x" * 3000, max_supply=4)
+            gj.hive_task_create(c0, "sw-gzip", "Big task", spec="detail " * 600, harness="codex", status="queued")
+        finally:
+            c0.close()
+
+        gj.db = lambda: TrackedConn(orig_db())
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), gj.Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # Plain GET /api/hive
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/hive?swarm=sw-gzip", timeout=5) as r_plain:
+                self.assertIsNone(r_plain.headers.get("Content-Encoding"))
+                plain_bytes = r_plain.read()
+                plain_obj = json.loads(plain_bytes.decode())
+            self.assertGreaterEqual(len(plain_bytes), 2048)
+
+            # Gzipped GET /api/hive
+            req_gz = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/hive?swarm=sw-gzip",
+                headers={"Accept-Encoding": "deflate, gzip, br"},
+            )
+            with urllib.request.urlopen(req_gz, timeout=5) as r_gz:
+                self.assertEqual(r_gz.headers.get("Content-Encoding"), "gzip")
+                self.assertIn("Accept-Encoding", r_gz.headers.get("Vary", ""))
+                gz_bytes = r_gz.read()
+            self.assertLess(len(gz_bytes), len(plain_bytes))
+            self.assertEqual(json.loads(gzip_mod.decompress(gz_bytes).decode())["swarms"][0]["name"],
+                             plain_obj["swarms"][0]["name"])
+
+            # Accept-Encoding: gzip;q=0 opts out of compression.
+            req_no = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/hive?swarm=sw-gzip",
+                headers={"Accept-Encoding": "gzip;q=0"},
+            )
+            with urllib.request.urlopen(req_no, timeout=5) as r_no:
+                self.assertIsNone(r_no.headers.get("Content-Encoding"))
+                self.assertEqual(json.loads(r_no.read().decode())["swarms"][0]["name"], "sw-gzip")
+
+            # Early-return 404 GET and 400 POST also close their DB connections.
+            for url in (f"http://127.0.0.1:{port}/api/board", f"http://127.0.0.1:{port}/api/decision?id=999999"):
+                try:
+                    with urllib.request.urlopen(url, timeout=5) as resp:
+                        resp.read()
+                except urllib.error.HTTPError as he:
+                    he.read()
+                    he.close()
+            req_post = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/unknown",
+                data=b'{"id": 1}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req_post, timeout=5) as resp:
+                    resp.read()
+            except urllib.error.HTTPError as he:
+                he.read()
+                he.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            gj.db = orig_db
+
+        self.assertGreaterEqual(len(opened), 6)
+        self.assertEqual(len(closed), len(opened), "every Handler DB connection must be closed")
+
+    def test_ui_refresh_single_flight_and_tick_connecting(self):
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        ui_script = r"""
+const fs = require('fs'), vm = require('vm');
+const page = fs.readFileSync(process.argv[1], 'utf8').split('PAGE = r\"\"\"')[1].split('\"\"\"')[0];
+const els = {};
+const mkNode = () => ({
+  value: '', title: '', style: {}, innerHTML: '', hidden: false, scrollTop: 0, disabled: false,
+  classes: new Set(),
+  get classList() { const c = this.classes; return { add(...a){a.forEach(x=>c.add(x));}, remove(...a){a.forEach(x=>c.delete(x));}, toggle(k,b){if(b)c.add(k);else c.delete(k);} }; },
+  setAttribute() {}, removeAttribute() {}, addEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; }, contains() { return false; },
+});
+const elem = id => (els[id] ||= mkNode());
+let nowMs = 1_700_000_000_000;
+const FakeDate = { now: () => nowMs };
+const intervals = [];
+const pending = [];
+const fetched = [];
+const sandbox = {
+  console, Date: FakeDate, AbortController,
+  document: { hidden: false, getElementById: elem, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, body: elem('body'), activeElement: null },
+  location: { hash: '#hive' }, history: { replaceState() {} },
+  setInterval(fn, ms) { intervals.push({fn, ms}); return intervals.length; },
+  clearInterval() {}, setTimeout() {},
+  fetch(url) {
+    fetched.push(url);
+    return new Promise(resolve => pending.push({url, resolve}));
+  },
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+for (const tag of page.matchAll(/<script(?: src="\/static\/hive\/([^"]+)")?>([\s\S]*?)<\/script>/g)) {
+  if (tag[1]) continue;
+  vm.runInContext(tag[2], sandbox);
+}
+(async () => {
+  const tickIv = intervals.find(x => x.ms === 1000);
+  const pollIv = intervals.find(x => x.ms === 5000);
+  if (!tickIv || !pollIv) throw new Error('missing tick/poll intervals');
+  if (fetched.length !== 2) throw new Error('expected 2 initial fetches, got ' + fetched.length);
+
+  // At t=+5s with no response yet: connecting, NOT red dot (.off).
+  nowMs += 5000;
+  tickIv.fn();
+  if (els.live.classes.has('off')) throw new Error('dot turned red during cold connect at 5s');
+  if (els.live.title !== 'connecting…') throw new Error('unexpected title at 5s: ' + els.live.title);
+
+  // Periodic polls while in flight do not stack requests.
+  pollIv.fn();
+  pollIv.fn();
+  pollIv.fn();
+  if (fetched.length !== 2) throw new Error('poll stacked fetches while in flight: ' + fetched.length);
+
+  // At t=+25s with still no response: dot turns red.
+  nowMs += 20000;
+  tickIv.fn();
+  if (!els.live.classes.has('off')) throw new Error('dot did not turn red after 25s without response');
+  if (els.live.title !== 'disconnected, retrying') throw new Error('unexpected title at 25s: ' + els.live.title);
+
+  // Explicit refresh() (e.g. post-mutation) runs immediately without blocking behind a slow poll,
+  // and periodic polling resumes once all in-flight refreshes finish.
+  const finishAll = () => {
+    while (pending.length) {
+      const p = pending.shift();
+      const body = p.url.includes('board')
+        ? { efforts: [], synced: 0 }
+        : { summary: { open_decisions: 0, open_signals: 0, open_ops_gates: 0, unread_reports: 0 }, swarms: [], open_decisions: [], open_ops_gates: [], recent_decisions: [], recent_ops_gates: [], open_signals: [], reports: [] };
+      p.resolve({ ok: true, status: 200, json: async () => body });
+    }
+  };
+  const manualP = sandbox.refresh();
+  if (fetched.length !== 4) throw new Error('explicit refresh did not start immediately: ' + fetched.length);
+  pollIv.fn();
+  if (fetched.length !== 4) throw new Error('poll stacked while explicit refresh was pending: ' + fetched.length);
+  finishAll();
+  await manualP;
+  await new Promise(r => setImmediate(r));
+  if (els.live.classes.has('off')) throw new Error('dot stayed red after successful refresh');
+  pollIv.fn();
+  if (fetched.length !== 6) throw new Error('poll did not resume after in-flight refreshes settled: ' + fetched.length);
+  finishAll();
+  await new Promise(r => setImmediate(r));
+  console.log('OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        p = subprocess.run([node, "-e", ui_script, str(HERE / "gj")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(p.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":
